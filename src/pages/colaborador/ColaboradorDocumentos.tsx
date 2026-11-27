@@ -34,7 +34,7 @@ const CATEGORIES = [
 export default function ColaboradorDocumentos() {
   const { data: sent, isLoading } = usePromotorInboundDocuments();
   const sendDoc = usePromotorSendDocument();
-  const { uploadFile, isUploading, progress } = useUpload(() => localStorage.getItem("n"));
+  const { uploadFile, isUploading, progress } = useUpload(() => localStorage.getItem("promotor_token"));
   const { toast } = useToast();
 
   const [category, setCategory] = useState<string>("");

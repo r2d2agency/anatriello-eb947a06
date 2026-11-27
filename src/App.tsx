@@ -141,6 +141,7 @@ import ColaboradorEspelho from "./pages/colaborador/ColaboradorEspelho";
 import ColaboradorSolicitacoes from "./pages/colaborador/ColaboradorSolicitacoes";
 import ColaboradorFerias from "./pages/colaborador/ColaboradorFerias";
 import ColaboradorHolerite from "./pages/colaborador/ColaboradorHolerite";
+import ColaboradorComunicados from "./pages/colaborador/ColaboradorComunicados";
 import ColaboradorDocumentos from "./pages/colaborador/ColaboradorDocumentos";
 import ColaboradorBeneficios from "./pages/colaborador/ColaboradorBeneficios";
 import ColaboradorPerfil from "./pages/colaborador/ColaboradorPerfil";
@@ -499,6 +500,7 @@ const App = () => (
             <Route path="/colaborador/solicitacoes" element={<ColabProtectedRoute><RequireCap cap="requests.view"><ColaboradorSolicitacoes /></RequireCap></ColabProtectedRoute>} />
             <Route path="/colaborador/ferias" element={<ColabProtectedRoute><RequireCap cap="vacations.view"><ColaboradorFerias /></RequireCap></ColabProtectedRoute>} />
             <Route path="/colaborador/holerite" element={<ColabProtectedRoute><RequireCap cap="payslip.view"><ColaboradorHolerite /></RequireCap></ColabProtectedRoute>} />
+            <Route path="/colaborador/comunicados" element={<ColabProtectedRoute><RequireCap cap="announcements.view"><ColaboradorComunicados /></RequireCap></ColabProtectedRoute>} />
             <Route path="/colaborador/documentos" element={<ColabProtectedRoute><RequireCap cap="documents.view"><ColaboradorDocumentos /></RequireCap></ColabProtectedRoute>} />
             <Route path="/colaborador/beneficios" element={<ColabProtectedRoute><RequireCap cap="benefits.view"><ColaboradorBeneficios /></RequireCap></ColabProtectedRoute>} />
             <Route path="/colaborador/perfil" element={<ColabProtectedRoute><RequireCap cap="profile.view"><ColaboradorPerfil /></RequireCap></ColabProtectedRoute>} />

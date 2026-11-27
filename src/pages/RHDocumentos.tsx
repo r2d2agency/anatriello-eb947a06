@@ -16,7 +16,8 @@ import { useEmployees } from "@/hooks/use-rh";
 import { useDocumentDeliveries, useSendDocumentDelivery, useInboundDocumentsRH, useDocumentTypes, useSendNotice } from "@/hooks/use-promotor";
 import { useDocumentCategories, useDocumentLibrary, useCreateDocumentLibrary, useAddDocumentVersion, useSendDocumentLibrary, useCreateDocumentCategory, useUpdateDocumentLibrary, useDeleteDocumentLibrary, useUpdateDocumentCategory, useDeleteDocumentCategory, useUpdateDocumentLibraryById, useDeleteDocumentLibraryById } from "@/hooks/use-document-library";
 import { FileUploadInput } from "@/components/ui/file-upload-input";
-import { FileText, Send, Search, Megaphone, Loader2, Users, Plus, LibraryBig, History, Tag, FolderOpen, Upload, RefreshCw, Archive, CheckCircle2 } from "lucide-react";
+import { resolveMediaUrl } from "@/lib/media";
+import { FileText, Send, Search, Megaphone, Loader2, Users, Plus, LibraryBig, History, Tag, FolderOpen, Upload, RefreshCw, Archive, CheckCircle2, ExternalLink, Paperclip } from "lucide-react";
 import { format } from "date-fns";
 
 const STATUS_MAP: Record<string, { label: string; variant: string }> = {
@@ -53,6 +54,16 @@ export default function RHDocumentos() {
   const sendDelivery = useSendDocumentDelivery();
   const sendNotice = useSendNotice();
   const { toast } = useToast();
+
+  function ArquivoLink({ url }: { url?: string | null }) {
+    const resolved = resolveMediaUrl(url);
+    if (!resolved) return <span className="text-xs text-muted-foreground">—</span>;
+    return (
+      <a href={resolved} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline">
+        <Paperclip className="h-3.5 w-3.5" /> Abrir <ExternalLink className="h-3 w-3" />
+      </a>
+    );
+  }
 
   // Central de Documentos
   const { data: docCategories } = useDocumentCategories();
@@ -217,6 +228,7 @@ export default function RHDocumentos() {
                     <TableHead>Enviado em</TableHead>
                     <TableHead>Visualizado</TableHead>
                     <TableHead>Assinado</TableHead>
+                    <TableHead>Arquivo</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -228,9 +240,10 @@ export default function RHDocumentos() {
                       <TableCell className="text-xs">{parseSafe(d.sent_at, 'dd/MM/yy HH:mm')}</TableCell>
                       <TableCell className="text-xs">{parseSafe(d.viewed_at, 'dd/MM/yy HH:mm')}</TableCell>
                       <TableCell className="text-xs">{parseSafe(d.signed_at, 'dd/MM/yy HH:mm')}</TableCell>
+                      <TableCell><ArquivoLink url={d.file_url} /></TableCell>
                     </TableRow>
                   ))}
-                  {filteredDeliveries.length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-8">Nenhum documento encontrado</TableCell></TableRow>}
+                  {filteredDeliveries.length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">Nenhum documento encontrado</TableCell></TableRow>}
                 </TableBody>
               </Table>
             </Card>
@@ -246,6 +259,7 @@ export default function RHDocumentos() {
                     <TableHead>Título</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead>Recebido em</TableHead>
+                    <TableHead>Arquivo</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -256,9 +270,10 @@ export default function RHDocumentos() {
                       <TableCell>{d.title}</TableCell>
                       <TableCell><Badge variant="outline">{d.status}</Badge></TableCell>
                       <TableCell className="text-xs">{parseSafe(d.created_at, 'dd/MM/yy HH:mm')}</TableCell>
+                      <TableCell><ArquivoLink url={d.file_url} /></TableCell>
                     </TableRow>
                   ))}
-                  {(inboundDocs || []).length === 0 && <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground py-8">Nenhum documento recebido</TableCell></TableRow>}
+                  {(inboundDocs || []).length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-8">Nenhum documento recebido</TableCell></TableRow>}
                 </TableBody>
               </Table>
             </Card>
@@ -301,6 +316,7 @@ export default function RHDocumentos() {
                     <TableHead>Documento</TableHead>
                     <TableHead>Categoria</TableHead>
                     <TableHead>Versão</TableHead>
+                    <TableHead>Arquivo</TableHead>
                     <TableHead>Última atualização</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead className="text-right">Ações</TableHead>
@@ -325,6 +341,7 @@ export default function RHDocumentos() {
                       </TableCell>
                       <TableCell>{d.category_name ? <Badge style={{ backgroundColor: d.category_color || '#6366f1', color: 'white' }}>{d.category_name}</Badge> : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell>{d.current_version_number ? `v${d.current_version_number}` : '—'}</TableCell>
+                      <TableCell><ArquivoLink url={d.current_file_url || d.file_url} /></TableCell>
                       <TableCell className="text-xs">{parseSafe(d.last_updated_at || d.updated_at, 'dd/MM/yy HH:mm')}</TableCell>
                       <TableCell><Badge variant={d.status === 'ativo' ? 'default' : d.status === 'arquivado' ? 'secondary' : 'outline'}>{d.status}</Badge></TableCell>
                       <TableCell className="text-right space-x-1">
@@ -343,7 +360,7 @@ export default function RHDocumentos() {
                       </TableCell>
                     </TableRow>
                   ))}
-                  {(libraryDocs || []).length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">Nenhum documento no acervo. Crie o primeiro documento.</TableCell></TableRow>}
+                  {(libraryDocs || []).length === 0 && <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-8">Nenhum documento no acervo. Crie o primeiro documento.</TableCell></TableRow>}
                 </TableBody>
               </Table>
             </Card>

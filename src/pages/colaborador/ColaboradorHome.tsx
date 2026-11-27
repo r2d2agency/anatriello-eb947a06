@@ -472,7 +472,7 @@ export default function ColaboradorHome() {
               <BigAction icon={Calendar} label="Agenda" sub="Compromissos" onClick={() => nav("/colaborador/jornada")} />
             )}
             {can("announcements.view") && (
-              <BigAction icon={Megaphone} label="Comunicados" sub="Avisos e notícias" onClick={() => nav("/colaborador/perfil")} />
+              <BigAction icon={Megaphone} label="Comunicados" sub="Avisos e notícias" onClick={() => nav("/colaborador/comunicados")} />
             )}
             {can("payslip.view") && (
               <BigAction icon={DollarSign} label="Pagamentos" sub="Holerites e recibos" onClick={() => nav("/colaborador/holerite")} />
