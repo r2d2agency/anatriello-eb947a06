@@ -38,6 +38,7 @@ export const DEFAULT_TEMPLATES = [
     caps: [
       'punch.register', 'punch.facial_required', 'punch.view_history', 'journey.view',
       'payslip.view', 'payslip.download_pdf',
+      'documents.view', 'documents.upload',
       'announcements.view', 'notifications.receive',
       'profile.view', 'profile.change_password',
     ],
@@ -104,7 +105,28 @@ export async function seedDefaultTemplates(query, organizationId) {
     `SELECT COUNT(*)::int AS c FROM app_access_templates WHERE organization_id = $1`,
     [organizationId]
   );
-  if (existing.rows[0].c > 0) return;
+  if (existing.rows[0].c > 0) {
+    // Organizações criadas antes de documentos.view/upload entrarem no template
+    // Operacional ficaram sem a aba "Enviar ao RH". Garante as caps essenciais
+    // também nos templates já existentes (idempotente).
+    for (const tpl of DEFAULT_TEMPLATES) {
+      if (tpl.name === 'Visitante / Terceirizado') continue;
+      const existingTpl = await query(
+        `SELECT id FROM app_access_templates WHERE organization_id = $1 AND name = $2`,
+        [organizationId, tpl.name]
+      ).catch(() => ({ rows: [] }));
+      const tplId = existingTpl.rows[0]?.id;
+      if (!tplId) continue;
+      for (const cap of ['documents.view', 'documents.upload', 'announcements.view']) {
+        await query(
+          `INSERT INTO app_access_template_caps (template_id, capability) VALUES ($1, $2)
+           ON CONFLICT DO NOTHING`,
+          [tplId, cap]
+        ).catch(() => {});
+      }
+    }
+    return;
+  }
 
   for (const tpl of DEFAULT_TEMPLATES) {
     const r = await query(

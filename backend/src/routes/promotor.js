@@ -933,8 +933,19 @@ router.post('/inbound-documents', authenticatePromotor, async (req, res) => {
       [req.organizationId, req.employeeId, category, title || category, file_url, observation, req.ip, req.headers['user-agent']]
     );
     // Notify RH
-    await query(`INSERT INTO collaborator_notifications (organization_id, employee_id, title, message, type, reference_type, reference_id) SELECT $1, e.id, 'Documento recebido do colaborador', $3, 'document', 'inbound', $4 FROM employees e WHERE e.organization_id = $1 AND e.worker_profile IN ('administrativo','supervisor') LIMIT 5`,
+    // Avisa administradores/supervisores e também usuários RH da organização
+    // (antes só notificava perfis 'administrativo'/'supervisor' de employees).
+    await query(`INSERT INTO collaborator_notifications (organization_id, employee_id, title, message, type, reference_type, reference_id)
+      SELECT $1, e.id, 'Documento recebido do colaborador', $3, 'document', 'inbound', $4 FROM employees e
+       WHERE e.organization_id = $1 AND e.worker_profile IN ('administrativo','supervisor') LIMIT 5`,
       [req.organizationId, req.employeeId, `${category} enviado`, result.rows[0].id]);
+    await query(`INSERT INTO collaborator_notifications (organization_id, employee_id, title, message, type, reference_type, reference_id)
+      SELECT $1, e.id, 'Documento recebido do colaborador', $3, 'document', 'inbound', $4
+       FROM organization_members om JOIN employees e ON e.email = om.email
+       WHERE om.organization_id = $1 AND om.role IN ('owner','admin','rh')
+         AND e.id NOT IN (SELECT employee_id FROM collaborator_notifications WHERE reference_type = 'inbound' AND reference_id = $4)
+       LIMIT 5`,
+      [req.organizationId, req.employeeId, `${category} enviado`, result.rows[0].id]).catch(() => {});
     res.json(result.rows[0]);
   } catch (err) {
     logError('promotor.inbound-doc', err);
@@ -1569,8 +1580,10 @@ router.post('/rh/document-deliveries', async (req, res) => {
           d.signature_deadline, d.block_until_signed || false, req.userId, batch_id]
       );
       await query(`INSERT INTO rh_document_delivery_events (delivery_id, event_type, actor_type, actor_id) VALUES ($1, 'enviado', 'rh', $2)`, [result.rows[0].id, req.userId]);
-      await query(`INSERT INTO collaborator_notifications (organization_id, employee_id, title, message, type, reference_type, reference_id) VALUES ($1,$2,'Novo documento','${d.title}','document','delivery',$3)`,
-        [orgId, empId, result.rows[0].id]);
+      // Título vinha interpolado na string SQL: qualquer aspas quebrava o INSERT
+      // e o documento não chegava ao colaborador (500 genérico).
+      await query(`INSERT INTO collaborator_notifications (organization_id, employee_id, title, message, type, reference_type, reference_id) VALUES ($1,$2,'Novo documento',$3,'document','delivery',$4)`,
+        [orgId, empId, String(d.title || 'Novo documento'), result.rows[0].id]);
       results.push(result.rows[0]);
     }
     res.json(results.length === 1 ? results[0] : results);

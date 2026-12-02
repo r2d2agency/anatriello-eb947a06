@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { ColaboradorLayout } from "./ColaboradorLayout";
 import { usePromotorHome, usePromotorPunch, usePromotorNotifications } from "@/hooks/use-promotor";
-import { useColabAnnouncements, useColabMeFull, useColabAgenda } from "@/hooks/use-promotor";
+import { useColabMeFull, useColabAgenda } from "@/hooks/use-promotor";
 import { useCaps } from "@/hooks/use-colab-capabilities";
 import { FaceVerifyDialog } from "@/components/facial-recognition/FaceVerifyDialog";
 import { useToast } from "@/hooks/use-toast";
@@ -103,7 +103,6 @@ export default function ColaboradorHome() {
   const { toast } = useToast();
   const { data, isLoading } = usePromotorHome();
   const { data: meFull } = useColabMeFull();
-  const { data: announcements } = useColabAnnouncements();
   const { data: notifications } = usePromotorNotifications();
   const { data: agenda } = useColabAgenda();
   const punch = usePromotorPunch();
@@ -131,6 +130,18 @@ export default function ColaboradorHome() {
         pending_local: true,
       }));
   }, [], [] as any[]);
+
+  const { data: facialConfig } = useQuery({
+    queryKey: ["promotor-facial-config"],
+    queryFn: async () => {
+      const token = localStorage.getItem("promotor_token");
+      const url = `${(import.meta.env.VITE_API_URL || "").replace(/\/$/, "")}/api/promotor/facial-config`;
+      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!r.ok) return null;
+      return r.json() as Promise<{ min_confidence?: number }>;
+    },
+    staleTime: 300000,
+  });
 
   const { data: faceStatus } = useQuery({
     queryKey: ["colab-face-status"],
@@ -591,23 +602,23 @@ export default function ColaboradorHome() {
         </div>
 
         {/* Comunicados recentes */}
-        {can("announcements.view") && !!announcements?.length && (
+        {can("announcements.view") && !!notifications?.length && (
           <div className="bg-white rounded-2xl p-4 shadow-sm">
             <div className="flex items-center justify-between mb-3">
               <p className="text-[15px] font-bold text-slate-800">Comunicados</p>
-              <button className="text-xs text-[#f97316] font-semibold" onClick={() => nav("/colaborador/perfil")}>Ver todos</button>
+              <button className="text-xs text-[#f97316] font-semibold" onClick={() => nav("/colaborador/comunicados")}>Ver todos</button>
             </div>
-            {(announcements || []).slice(0, 2).map((a: any) => (
-              <div key={a.id} className="flex items-start gap-3 py-2 border-t border-slate-100 first:border-0">
+            {notifications!.slice(0, 2).map((a: any) => (
+              <button key={a.id} onClick={() => nav("/colaborador/comunicados")} className="w-full flex items-start gap-3 py-2 border-t border-slate-100 first:border-0 text-left">
                 <div className="h-10 w-10 rounded-full bg-orange-100 text-[#f97316] flex items-center justify-center flex-shrink-0">
                   <Megaphone className="h-5 w-5" />
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-semibold truncate">{a.title}</p>
-                  <p className="text-xs text-slate-500 truncate">{a.body}</p>
-                  <p className="text-[10px] text-slate-400 mt-0.5">{safeDateTimeBR(a.published_at)}</p>
+                  <p className="text-xs text-slate-500 truncate">{a.message}</p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">{safeDateTimeBR(a.created_at)}</p>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         )}
@@ -620,6 +631,7 @@ export default function ColaboradorHome() {
           open={showFace}
           onOpenChange={setShowFace}
           storedDescriptor={faceDescriptor}
+          threshold={Number(facialConfig?.min_confidence) || 70}
           onResult={(r) => { setShowFace(false); if (r.match) doPunch(true, r.imageDataUrl); else toast({ title: "Falha na validação facial", variant: "destructive" }); }}
         />
       )}

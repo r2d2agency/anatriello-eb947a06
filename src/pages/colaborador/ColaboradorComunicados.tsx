@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ColaboradorLayout } from "./ColaboradorLayout";
 import { usePromotorNotifications, usePromotorDocuments } from "@/hooks/use-promotor";
-import { promotorApi } from "@/lib/api";
+import { promotorApi } from "@/hooks/use-promotor";
 import { resolveMediaUrl } from "@/lib/media";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
@@ -63,8 +63,13 @@ export default function ColaboradorComunicados() {
     if (n.file_url) {
       const url = resolveMediaUrl(n.file_url);
       if (url) {
-        if (n.reference_type === "delivery" || String(n.id).startsWith("doc-")) {
-          promotorApi(`/api/promotor/documents/${n.reference_id || n.id}/view`, { method: "POST" }).catch(() => {});
+        // O ID da notificação não é o ID da entrega: usar n.id aqui marcava
+        // como vista a entrega errada (ou falhava em silêncio).
+        const deliveryId = String(n.id).startsWith("doc-") ? n.reference_id : n.reference_type === "delivery" ? n.reference_id : null;
+        if (deliveryId) {
+          promotorApi(`/api/promotor/documents/${deliveryId}/view`, { method: "POST" })
+            .then(() => qc.invalidateQueries({ queryKey: ["promotor-documents"] }))
+            .catch(() => {});
         }
         window.open(url, "_blank", "noopener,noreferrer");
       } else {

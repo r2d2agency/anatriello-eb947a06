@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Loader2, CheckCircle2, XCircle, AlertTriangle, RotateCcw, ScanFace, ShieldCheck } from "lucide-react";
-import { loadFaceModels, detectFace, captureVideoFrame, compareFaces, drawLandmarks, facesMatch } from "@/lib/facial-recognition";
+import { loadFaceModels, detectFace, captureVideoFrame, drawLandmarks, verifyDistance } from "@/lib/facial-recognition";
 
 interface Props {
   open: boolean;
@@ -22,6 +22,7 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number>(0);
   const animFrameRef = useRef<number>(0);
   const detectTimeoutRef = useRef<number>(0);
   const detectSessionRef = useRef(0);
@@ -39,9 +40,30 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
   const stopCamera = useCallback(() => {
     detectSessionRef.current += 1;
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
     if (detectTimeoutRef.current) window.clearTimeout(detectTimeoutRef.current);
     streamRef.current?.getTracks().forEach(t => t.stop());
     streamRef.current = null;
+  }, []);
+
+  /** Espera o vídeo ter dimensões reais antes de iniciar a detecção.
+   *  Em WebView Android/Safari iOS, play() resolve antes do quadro existir. */
+  const waitForVideoReady = useCallback((video: HTMLVideoElement, timeoutMs = 10000) => {
+    if (video.videoWidth > 0 && video.videoHeight > 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const started = Date.now();
+      const check = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) { cleanup(); resolve(); return; }
+        if (Date.now() - started > timeoutMs) { cleanup(); resolve(); return; }
+        rafRef.current = requestAnimationFrame(check);
+      };
+      const cleanup = () => {
+        if (rafRef.current) cancelAnimationFrame(rafRef.current);
+        video.removeEventListener("loadedmetadata", check);
+      };
+      video.addEventListener("loadedmetadata", check);
+      check();
+    });
   }, []);
 
   const startCamera = useCallback(async () => {
@@ -78,6 +100,7 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
 
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
+      await waitForVideoReady(videoRef.current);
       setStatus("detecting");
     } catch (err: any) {
       const name = err?.name || "";
@@ -96,7 +119,7 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
       }
       setStatus("error");
     }
-  }, []);
+  }, [waitForVideoReady]);
 
   useEffect(() => {
     if (!open) {
@@ -139,14 +162,30 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
     if (!videoRef.current || status !== "detecting" || detectSessionRef.current !== sessionId) return;
 
     try {
-      const result = await detectFace(videoRef.current);
+      // Detectar no <video> diretamente pode devolver quadro preto em WebView
+      // Android/Safari iOS. Desenhar num canvas antes garante um quadro real —
+      // mesma correção já aplicada no cadastro facial.
+      const video = videoRef.current;
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      let result = null as Awaited<ReturnType<typeof detectFace>>;
+      if (w > 0 && h > 0) {
+        const frame = document.createElement("canvas");
+        frame.width = w;
+        frame.height = h;
+        const ctx = frame.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, w, h);
+          result = await detectFace(frame);
+        }
+      }
 
       if (detectSessionRef.current !== sessionId) return;
 
       if (result && canvasRef.current) {
         const canvas = canvasRef.current;
-        canvas.width = videoRef.current.videoWidth;
-        canvas.height = videoRef.current.videoHeight;
+        canvas.width = w;
+        canvas.height = h;
         const ctx = canvas.getContext("2d");
         if (ctx) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -159,9 +198,13 @@ export const FaceVerifyDialog = ({ open, onOpenChange, storedDescriptor, storedP
         // NaN passava pela comparação e disparava a confirmação com lixo.
         if (Number.isFinite(result.confidence) && result.confidence > 60) {
           setStatus("verifying");
-          const matchScore = compareFaces(storedDescriptor, result.descriptor);
-          const isMatch = facesMatch(storedDescriptor, result.descriptor, threshold);
-          const imageDataUrl = captureVideoFrame(videoRef.current);
+          // Mesma régua do backend (backend/src/services/face-match.js):
+          // compareFaces/facesMatch usavam uma curva linear mais rígida e
+          // reprovavam rostos legítimos que o servidor aceitaria.
+          const verification = verifyDistance(storedDescriptor, result.descriptor, threshold);
+          const matchScore = verification.score;
+          const isMatch = verification.ok;
+          const imageDataUrl = captureVideoFrame(video);
 
           setScore(matchScore);
           setMatched(isMatch);
