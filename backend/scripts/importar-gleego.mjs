@@ -9,22 +9,25 @@
 // RH, ponto, SmartRoute, financeiro e tudo que não está em TABELAS ficam como estão: no fim o programa
 // confere a quantidade de linhas das outras tabelas e, se alguma mudou sem previsão, desfaz tudo.
 // Arquivos (/uploads) não são copiados aqui: as mensagens continuam com o endereço de origem.
+// Só vêm conexões da UAZAPI, com as conversas delas. Outros provedores e páginas do Facebook/Instagram
+// ficam de fora e aparecem nos avisos (o Gleego cria uma conexão para cada página que a conta administra).
 import pg from 'pg';
 
 const APLICAR = process.argv.includes('--aplicar');
+const PROVEDOR = 'uazapi';
 const LOTE = 1000;
 
 // Ordem: a tabela-mãe vem antes. 'org' = coluna organization_id; 'coluna>tabela' = pela tabela-mãe.
 const TABELAS = [
   ['departments', 'org'], ['department_members', 'department_id>departments'],
-  ['connections', 'org'], ['connection_members', 'connection_id>connections'],
+  ['connections', 'especial'], ['connection_members', 'connection_id>connections'],
   ['connection_lead_distribution', 'connection_id>connections'],
   ['access_groups', 'org'], ['access_group_members', 'access_group_id>access_groups'],
   ['access_group_connections', 'access_group_id>access_groups'],
-  ['contact_lists', 'org'], ['contacts', 'list_id>contact_lists'],
+  ['contact_lists', 'especial'], ['contacts', 'especial'],
   ['flow_categories', 'org'], ['flows', 'org'], ['flow_members', 'flow_id>flows'],
   ['flow_nodes', 'flow_id>flows'], ['flow_edges', 'flow_id>flows'], ['flow_versions', 'flow_id>flows'],
-  ['campaigns', 'org'], ['message_templates', 'modelos'],
+  ['campaigns', 'especial'], ['message_templates', 'especial'],
   ['campaign_messages', 'campaign_id>campaigns'], ['campaign_dispatch_logs', 'campaign_id>campaigns'],
   ['chat_contacts', 'connection_id>connections'], ['conversation_tags', 'org'],
   ['contact_tag_links', 'contact_id>chat_contacts'],
@@ -160,19 +163,40 @@ async function acharEmpresa(db, procura, onde, variavel) {
 }
 
 // Linhas da empresa em cada tabela. "org" vem do próprio banco e é sempre um uuid.
-function filtro(tabela, org) {
+// "listas" (só neste sistema) são as listas de contatos trazidas antes ou agora, pelo código de origem.
+function filtro(tabela, org, listas) {
   const regra = REGRA.get(tabela);
   const id = `'${org}'::uuid`;
   if (regra === 'org') return `organization_id = ${id}`;
-  if (regra === 'modelos') {
-    // Modelos de mensagem não têm empresa: entram os das campanhas dela e os de quem só participa dela
-    return `(id IN (SELECT message_id FROM campaigns WHERE organization_id = ${id})
-      OR (user_id IN (SELECT user_id FROM organization_members WHERE organization_id = ${id})
-        AND user_id NOT IN (SELECT user_id FROM organization_members WHERE organization_id <> ${id})))`;
-  }
+  if (regra === 'especial') return ESPECIAIS[tabela](id, org, listas);
   const [coluna, mae] = regra.split('>');
-  return `${q(coluna)} IN (SELECT id FROM ${q(mae)} WHERE ${filtro(mae, org)})`;
+  return `${q(coluna)} IN (SELECT id FROM ${q(mae)} WHERE ${filtro(mae, org, listas)})`;
 }
+
+const daEmpresa = (id) => `SELECT user_id FROM organization_members WHERE organization_id = ${id}`;
+const deOutras = (id) => `SELECT user_id FROM organization_members WHERE organization_id <> ${id}`;
+const dosNegocios = (id) => `SELECT contact_id FROM crm_deal_contacts WHERE deal_id IN (SELECT id FROM crm_deals WHERE organization_id = ${id})`;
+// O sistema cria listas sem marcar a empresa: valem a conexão dela ou quem só participa dela
+const listasDaEmpresa = (id) => `(organization_id = ${id} OR (organization_id IS NULL AND (
+  connection_id IN (SELECT id FROM connections WHERE organization_id = ${id})
+  OR (connection_id IS NULL AND user_id IN (${daEmpresa(id)}) AND user_id NOT IN (${deOutras(id)})))))`;
+const emLista = (listas) => (listas.length ? `ANY('{${listas.join(',')}}'::uuid[])` : "ANY('{}'::uuid[])");
+
+const ESPECIAIS = {
+  connections: (id, org, listas) => `organization_id = ${id}${listas ? '' : ` AND provider = '${PROVEDOR}'`}`,
+  campaigns: (id, org, listas) => `(organization_id = ${id} OR (organization_id IS NULL
+    AND connection_id IN (SELECT id FROM connections WHERE ${filtro('connections', org, listas)})))`,
+  // Listas de quem participa de várias empresas: só vêm se tiverem contato ligado a negócio desta
+  contact_lists: (id, org, listas) => (listas
+    ? `(${listasDaEmpresa(id)} OR id = ${emLista(listas)})`
+    : `(${listasDaEmpresa(id)} OR id IN (SELECT list_id FROM contacts WHERE id IN (${dosNegocios(id)})))`),
+  contacts: (id, org, listas) => (listas
+    ? `list_id IN (SELECT id FROM contact_lists WHERE ${filtro('contact_lists', org, listas)})`
+    : `(list_id IN (SELECT id FROM contact_lists WHERE ${listasDaEmpresa(id)}) OR id IN (${dosNegocios(id)}))`),
+  // Modelos de mensagem não têm empresa: entram os das campanhas dela e os de quem só participa dela
+  message_templates: (id, org, listas) => `(id IN (SELECT message_id FROM campaigns WHERE ${filtro('campaigns', org, listas)})
+    OR (user_id IN (${daEmpresa(id)}) AND user_id NOT IN (${deOutras(id)})))`,
+};
 
 // Liga as pessoas pelo e-mail e cria aqui as contas que só existem no Gleego
 async function copiarPessoas({ origem, destino, orgO, orgD, eO, eD }) {
@@ -217,7 +241,9 @@ async function copiarTabela({ origem, destino, orgO, eO, eD }, tabela, trocas) {
   for (const c of Object.keys(eO[tabela])) {
     if (eD[tabela][c]) { cols.push(c); continue; }
     const perdidas = await contar(origem, `${q(tabela)} WHERE ${where} AND ${q(c)} IS NOT NULL`);
-    if (perdidas) avisar(`${tabela}: a coluna "${c}" não existe aqui e ficou de fora (${n(perdidas)} linhas).`);
+    // Opção antiga com o mesmo valor "desligado" em tudo não é perda
+    const desligada = eO[tabela][c].tipo === 'bool' && !(await contar(origem, `${q(tabela)} WHERE ${where} AND ${q(c)}`));
+    if (perdidas && !desligada) avisar(`${tabela}: a coluna "${c}" não existe aqui e ficou de fora (${n(perdidas)} linhas).`);
   }
   const lista = cols.map(q).join(', ');
   await origem.query(`DECLARE leitura NO SCROLL CURSOR FOR
@@ -283,6 +309,23 @@ async function copiar(ctx) {
     AND user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)`, [orgO.id]);
   if (semEmpresa) avisar(`${semEmpresa} conexão(ões) de pessoas da empresa não estão ligadas a nenhuma empresa no Gleego e não vieram.`);
 
+  const fora = (await origem.query(`SELECT c.name, c.provider, count(v.id) conversas, to_char(max(v.last_message_at), 'DD/MM/YYYY') ultima
+    FROM connections c LEFT JOIN conversations v ON v.connection_id = c.id
+    WHERE c.organization_id = $1 AND c.provider <> $2 GROUP BY c.id, c.name, c.provider ORDER BY 3 DESC, 1`, [orgO.id, PROVEDOR])).rows;
+  if (fora.length) {
+    const comConversa = fora.filter((c) => Number(c.conversas));
+    avisar(`${n(fora.length)} conexão(ões) que não são da UAZAPI não vieram. ${comConversa.length
+      ? `Ficam de fora as conversas de: ${comConversa.map((c) => `${c.name} (${c.provider}): ${n(c.conversas)}${c.ultima ? `, última em ${c.ultima}` : ''}`).join('; ')}.`
+      : 'Nenhuma delas tem conversas.'}`);
+  }
+  if (!(await contar(origem, `connections WHERE ${filtro('connections', orgO.id)}`))) {
+    throw new Parar(`A empresa ${orgO.name} não tem nenhuma conexão da UAZAPI no Gleego.`);
+  }
+  const divididas = await contar(origem, `contact_lists WHERE organization_id IS NULL AND connection_id IS NULL
+    AND user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
+    AND user_id IN (SELECT user_id FROM organization_members WHERE organization_id <> $1)`, [orgO.id]);
+  if (divididas) avisar(`${n(divididas)} lista(s) de contatos são de pessoas que participam de mais de uma empresa: só vieram os contatos ligados a negócios desta.`);
+
   // Conversas cuja conexão foi apagada: nenhum sistema mostra, mas o histórico é avisado para não sumir em silêncio
   const semConexao = await contar(origem, `conversations c WHERE connection_id IS NULL AND (
     COALESCE(assigned_to, accepted_by) IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
@@ -290,10 +333,13 @@ async function copiar(ctx) {
     OR id IN (SELECT l.conversation_id FROM conversation_tag_links l JOIN conversation_tags e ON e.id = l.tag_id WHERE e.organization_id = $1))`, [orgO.id]);
   if (semConexao) avisar(`${n(semConexao)} conversa(s) são de conexões já apagadas no Gleego, não aparecem nem lá e não vieram.`);
 
+  const listas = (await origem.query(`SELECT id FROM contact_lists WHERE ${filtro('contact_lists', orgO.id)}`)).rows.map((r) => r.id);
+  const aqui = (t) => filtro(t, orgD.id, listas);
+
   // 1. Marca tudo o que sai antes de apagar, porque os filtros dependem das tabelas-mãe
   await destino.query('CREATE TEMP TABLE _ids_antigos (tabela text, id uuid) ON COMMIT DROP');
   for (const [i, t] of ativas.entries()) {
-    await destino.query(`CREATE TEMP TABLE _apagar_${i} ON COMMIT DROP AS SELECT ctid c FROM ${q(t)} WHERE ${filtro(t, orgD.id)}`);
+    await destino.query(`CREATE TEMP TABLE _apagar_${i} ON COMMIT DROP AS SELECT ctid c FROM ${q(t)} WHERE ${aqui(t)}`);
     if (eD[t].id?.tipo === 'uuid' && t !== 'chat_messages') {
       await destino.query(`INSERT INTO _ids_antigos SELECT $1, id FROM ${q(t)} WHERE ctid IN (SELECT c FROM _apagar_${i})`, [t]);
     }
@@ -311,6 +357,11 @@ async function copiar(ctx) {
   const pessoas = await copiarPessoas(ctx);
   const modelosCriados = await contar(destino, 'permission_templates') - modelosAntes;
   const trocas = new Map(pessoas.trocas).set(orgO.id, orgD.id);
+  // Motivos de perda padrão existem nos dois sistemas com códigos diferentes: valem pelo nome
+  const padroes = new Map((await destino.query('SELECT id, name FROM crm_loss_reasons WHERE organization_id IS NULL')).rows.map((r) => [r.name, r.id]));
+  for (const r of (await origem.query('SELECT id, name FROM crm_loss_reasons WHERE organization_id IS NULL')).rows) {
+    if (padroes.has(r.name)) trocas.set(r.id, padroes.get(r.name));
+  }
   const copiadas = {};
   for (const [t] of TABELAS) {
     if (!eO[t]) continue;
@@ -319,8 +370,8 @@ async function copiar(ctx) {
     if (c) avisar(`${t}: não existe neste sistema; ${n(c)} linha(s) ficaram de fora.`);
   }
 
-  for (const t of Object.keys(copiadas).filter((x) => REGRA.get(x) !== 'modelos')) {
-    const r = await contar(destino, `${q(t)} WHERE ${filtro(t, orgD.id)}`);
+  for (const t of Object.keys(copiadas).filter((x) => x !== 'message_templates')) {
+    const r = await contar(destino, `${q(t)} WHERE ${aqui(t)}`);
     if (r !== copiadas[t]) throw new Parar(`${t}: eram esperadas ${n(copiadas[t])} linhas e há ${n(r)}.`);
   }
 
@@ -336,7 +387,7 @@ async function copiar(ctx) {
     if (removidas[t]) avisar(`${t}: ${n(removidas[t])} linha(s) saíram, porque dependiam de conexões, agentes ou tarefas antigas.`);
   }
   const finais = {};
-  for (const t of Object.keys(copiadas)) finais[t] = await contar(destino, `${q(t)} WHERE ${filtro(t, orgD.id)}`);
+  for (const t of Object.keys(copiadas)) finais[t] = await contar(destino, `${q(t)} WHERE ${aqui(t)}`);
 
   // Referências sem ligação formal, em telas que não foram copiadas
   for (const t of outras) {
@@ -345,10 +396,10 @@ async function copiar(ctx) {
       for (const x of rows) avisar(`${t}.${c.c}: ${n(x.c)} linha(s) apontam para itens antigos de ${x.tabela}, que saíram.`);
     }
   }
-  return { apagadas, copiadas, finais, pessoas };
+  return { apagadas, copiadas, finais, pessoas, aqui };
 }
 
-async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas, finais, pessoas }) {
+async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas, finais, pessoas, aqui }) {
   console.log(`${'Tabela'.padEnd(32)}${'saiu'.padStart(10)}${'entrou'.padStart(12)}`);
   for (const [t] of TABELAS) {
     const sai = apagadas[t] || 0;
@@ -360,8 +411,11 @@ async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas
   const total = pessoas.idsMembros.length;
   console.log(`\nPessoas da empresa no Gleego: ${total}. Já tinham conta aqui: ${total - pessoas.criadas.length}. Contas criadas: ${pessoas.criadas.length}.`);
   for (const p of pessoas.criadas) console.log(`   + ${p}`);
-  for (const c of (await destino.query('SELECT name, provider FROM connections WHERE organization_id = $1 ORDER BY name', [orgD.id])).rows) {
-    console.log(`Conexão copiada: ${c.name} (${c.provider})`);
+  console.log('\nConexões copiadas (conversas e data da última mensagem)');
+  for (const c of (await destino.query(`SELECT c.name, c.provider, count(v.id) conversas, to_char(max(v.last_message_at), 'DD/MM/YYYY') ultima
+    FROM connections c LEFT JOIN conversations v ON v.connection_id = c.id WHERE c.organization_id = $1
+    GROUP BY c.id, c.name, c.provider ORDER BY 3 DESC, 1`, [orgD.id])).rows) {
+    console.log(`   ${c.name} (${c.provider}): ${n(c.conversas)}${c.ultima ? `, ${c.ultima}` : ''}`);
   }
 
   if (pessoas.semVinculo.length) avisar(`Têm conta aqui, mas não participam da empresa ${orgD.name}: ${pessoas.semVinculo.join(', ')}.`);
@@ -373,7 +427,7 @@ async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas
   }
   for (const [t, condicao] of Object.entries(PENDENTES)) {
     if (!copiadas[t]) continue;
-    const c = await contar(destino, `${q(t)} WHERE (${condicao}) AND ${filtro(t, orgD.id)}`);
+    const c = await contar(destino, `${q(t)} WHERE (${condicao}) AND ${aqui(t)}`);
     if (c) avisar(`${t}: ${n(c)} item(ns) ainda por executar. Revise antes de desligar o modo teste.`);
   }
   const deFora = [];
