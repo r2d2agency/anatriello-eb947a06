@@ -113,7 +113,7 @@ import healthRoutes from './routes/health.js';
 import surveyRoutes from './routes/surveys.js';
 import surveyResultsRoutes from './routes/survey-results.js';
 import { handleAutoReplies } from './lib/auto-reply-service.js';
-import { executeFlow, continueFlowWithInput } from './lib/flow-executor.js';
+import { executeFlow, continueFlowWithInput, continueFlowWithAttachment } from './lib/flow-executor.js';
 import { processIncomingWithAgent } from './lib/ai-agent-processor.js';
 import supervisorRoutes from './routes/supervisor.js';
 import agentModesRoutes from './routes/agent-modes.js';
@@ -1032,6 +1032,10 @@ app.post('/api/meta/webhook', async (req, res) => {
                   console.error('[Meta][Flow/AI] Error continuing flow or processing AI:', flowErr.message);
                 }
               })();
+            } else if (effectiveType !== 'text') {
+              continueFlowWithAttachment(conversationId, effectiveType, content).catch((err) => {
+                console.error('[Meta][Flow] Error continuing flow with attachment:', err.message);
+              });
             }
           } catch (msgErr) {
             logMetaEvent('message_error', {

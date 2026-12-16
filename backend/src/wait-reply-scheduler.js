@@ -27,12 +27,49 @@ async function endSession(conversationId) {
 }
 
 /**
+ * Last check before the "no reply" path: did the contact send anything since the
+ * wait started? Covers a reply that reached the chat but never reached the flow.
+ */
+async function findReplySinceWait(session, replyTypes) {
+  const result = await query(
+    `SELECT m.content, m.message_type
+     FROM chat_messages m
+     WHERE m.conversation_id = $1 AND m.from_me = false
+       AND m.message_type = ANY($3::text[])
+       AND m.timestamp > (
+         SELECT MAX(e.created_at) FROM flow_session_events e
+         WHERE e.conversation_id = $1 AND e.node_id = $2 AND e.type = 'waiting_input'
+           AND e.created_at >= $4::timestamptz
+       )
+     ORDER BY m.timestamp ASC
+     LIMIT 1`,
+    [session.conversation_id, session.current_node_id, replyTypes, session.started_at]
+  );
+  return result.rows[0] || null;
+}
+
+/**
  * Resume a flow from the timeout handle of a wait_reply node
  */
 async function resumeFlowTimeout(session) {
   const { flow_id: flowId, conversation_id: conversationId, current_node_id: currentNodeId } = session;
-  const { continueFlowAfterTimeout, addExecutionLog } = await loadExecutor();
+  const { continueFlowAfterTimeout, continueFlowWithInput, addExecutionLog, FLOW_REPLY_TYPES } = await loadExecutor();
   try {
+    const reply = await findReplySinceWait(session, FLOW_REPLY_TYPES).catch((err) => {
+      console.error('[WaitReply] Could not check for replies:', err.message);
+      return null;
+    });
+    if (reply) {
+      const isText = reply.message_type === 'text';
+      const result = await continueFlowWithInput(
+        conversationId,
+        isText && reply.content ? reply.content : '[Anexo]',
+        { claimed: true }
+      );
+      console.log(`[WaitReply] Contact had replied (${reply.message_type}) in conversation ${conversationId}:`, result?.success ? 'success' : result?.error);
+      return;
+    }
+
     const variables = parseVariables(session);
     console.log(`[WaitReply] Timeout triggered for conversation ${conversationId}, current node ${currentNodeId}, flow ${flowId}`);
 

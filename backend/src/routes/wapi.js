@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { getSendAttempts, clearSendAttempts, getEndpointDiscoveryAttempts, clearEndpointDiscoveryAttempts, downloadMedia as wapiDownloadMedia, getChats as wapiGetChats, getGroupInfo as wapiGetGroupInfo, getGroups as wapiGetGroups, fetchContacts as wapiFetchContacts, getChatMessages as wapiGetChatMessages, getProfilePicture as wapiGetProfilePicture, checkNumbersBulk as wapiCheckNumbersBulk } from '../lib/wapi-provider.js';
-import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
+import { executeFlow, continueFlowWithInput, continueFlowWithAttachment } from '../lib/flow-executor.js';
 import { pauseNurturingOnReply } from './nurturing.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
 import { processIncomingWithAgent } from '../lib/ai-agent-processor.js';
@@ -2204,6 +2204,9 @@ async function handleIncomingMessage(connection, payload) {
         const flowTriggered = await checkAndTriggerFlow(connection, conversationId, content);
         if (flowTriggered) flowHandled = true;
       }
+    } else if (payload.fromMe !== true) {
+      const attachmentResult = await continueFlowWithAttachment(conversationId, messageType, content);
+      if (attachmentResult.success) flowHandled = true;
     }
 
     // AI agent processing - supports text, audio, image, document, video, sticker

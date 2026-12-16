@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
-import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
+import { executeFlow, continueFlowWithInput, continueFlowWithAttachment } from '../lib/flow-executor.js';
 import { logError, logInfo } from '../logger.js';
 import { pauseNurturingOnReply } from './nurturing.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
@@ -2247,6 +2247,9 @@ async function handleMessageUpsert(connection, data) {
             const flowTriggered = await checkAndTriggerFlow(connection, conversationId, content);
             if (flowTriggered) flowHandled = true;
           }
+        } else if (!fromMe) {
+          const attachmentResult = await continueFlowWithAttachment(conversationId, messageType, content);
+          if (attachmentResult.success) flowHandled = true;
         }
 
         // Auto-replies (Away / Out of Office)

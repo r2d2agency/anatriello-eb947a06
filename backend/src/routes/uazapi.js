@@ -6,6 +6,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
 import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
+import { phoneVariants } from '../lib/crm-conversation.js';
 import crypto from 'crypto';
 import { isTemporaryUazapiUrl, saveUazapiMedia } from '../lib/uazapi-media.js';
 import { detectSalesSeoLead, updateSalesSeoEvolution } from '../lib/sales-seo-service.js';
@@ -106,6 +107,20 @@ async function findExistingConversationForUazapi(connectionId, message) {
        LIMIT 1`,
       [connectionId, message.phone]
     );
+
+    // O WhatsApp pode devolver o número sem o 9º dígito: aí os 9 finais não batem.
+    const variants = conversationResult.rows.length === 0 ? phoneVariants(message.phone) : [];
+    if (variants.length > 0) {
+      conversationResult = await query(
+        `SELECT id FROM conversations
+         WHERE connection_id = $1
+           AND COALESCE(is_group, false) = false
+           AND (remote_jid = ANY($2::text[]) OR contact_phone = ANY($3::text[]))
+         ORDER BY last_message_at DESC NULLS LAST, updated_at DESC NULLS LAST
+         LIMIT 1`,
+        [connectionId, variants.map((v) => `${v}@s.whatsapp.net`), variants]
+      );
+    }
   }
 
   return conversationResult;
@@ -974,16 +989,32 @@ async function persistIncomingMessage(connection, payload, options = {}) {
  * Crucial para nó "Aguardar Resposta" — quando o usuário responde,
  * o fluxo segue imediatamente pelo handle "replied" (sem esperar timeout).
  */
-async function continueActiveFlow(conversationId, userInput) {
+async function continueActiveFlow(conversationId, userInput, { connectionId = null, phone = null } = {}) {
   try {
-    const sessionResult = await query(
-      `SELECT id, flow_id, current_node_id FROM flow_sessions
+    let sessionResult = await query(
+      `SELECT id, flow_id, current_node_id, conversation_id FROM flow_sessions
        WHERE conversation_id = $1 AND is_active = true LIMIT 1`,
       [conversationId]
     );
+    // O mesmo contato pode ter outra conversa nesta conexão, com/sem o 9º dígito:
+    // o disparo iniciou o fluxo em uma e a resposta chegou na outra.
+    const variants = sessionResult.rows.length === 0 && connectionId ? phoneVariants(phone) : [];
+    if (variants.length > 0) {
+      sessionResult = await query(
+        `SELECT fs.id, fs.flow_id, fs.current_node_id, fs.conversation_id
+         FROM flow_sessions fs
+         JOIN conversations c ON c.id = fs.conversation_id
+         WHERE fs.is_active = true AND c.connection_id = $1
+           AND COALESCE(c.is_group, false) = false
+           AND (c.remote_jid = ANY($2::text[]) OR c.contact_phone = ANY($3::text[]))
+         ORDER BY fs.started_at DESC
+         LIMIT 1`,
+        [connectionId, variants.map((v) => `${v}@s.whatsapp.net`), variants]
+      );
+    }
     if (sessionResult.rows.length === 0) return { continued: false };
     console.log('[UAZAPI Flow Continue] Active session, node:', sessionResult.rows[0].current_node_id);
-    const result = await continueFlowWithInput(conversationId, userInput);
+    const result = await continueFlowWithInput(sessionResult.rows[0].conversation_id, userInput);
     return { continued: !!result?.success, result };
   } catch (error) {
     console.error('[UAZAPI Flow Continue] Error:', error);
@@ -1164,7 +1195,10 @@ async function handleWebhook(req, res, routeMeta = {}) {
           let flowHandled = false;
           if (message.content && typeof message.content === 'string') {
             console.log(`[UAZAPI Webhook] Attempting to continue flow for conversation ${persistence.conversationId}`);
-            const cont = await continueActiveFlow(persistence.conversationId, message.content);
+            const cont = await continueActiveFlow(persistence.conversationId, message.content, {
+              connectionId: connection.id,
+              phone: message.isGroup ? null : message.phone,
+            });
             console.log(`[UAZAPI Webhook] Flow continuation result: ${cont.continued ? 'Success' : 'Not continued'}`);
             flowHandled = !!cont.continued;
             

@@ -393,9 +393,7 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
       }
 
       // For now, follow the first edge (or handle specific routing based on node type)
-      const nextEdge = result.nextHandle 
-        ? outgoingEdges.find(e => e.source_handle === result.nextHandle) || outgoingEdges[0]
-        : outgoingEdges[0];
+      const nextEdge = pickNextEdge(outgoingEdges, result.nextHandle);
 
       const previousNodeId = currentNodeId;
       currentNodeId = nextEdge?.target_node_id;
@@ -1098,6 +1096,42 @@ function getVariableValue(variables, path) {
 }
 
 /**
+ * Edge to follow after a node. A condition whose result has no edge connected ends the
+ * flow: it must not fall into the opposite path. Edges without a handle still count.
+ */
+function pickNextEdge(outgoingEdges, nextHandle) {
+  if (!nextHandle) return outgoingEdges[0];
+  return outgoingEdges.find(e => e.source_handle === nextHandle)
+    || outgoingEdges.find(e => !e.source_handle);
+}
+
+/**
+ * Reply received during a scheduled delay: which wait_reply node does it answer?
+ * - the delay leads straight to a wait_reply; or
+ * - the delay is on the "no reply" path of a wait_reply that already expired.
+ * Any other delay returns null and the reply does not change the schedule.
+ */
+async function findWaitNodeForDelayReply(session) {
+  const result = await query(
+    `SELECT n.node_id FROM flow_nodes n
+     WHERE n.flow_id = $1 AND n.node_type = 'wait_reply' AND (
+       n.node_id = $2
+       OR n.node_id = (
+         SELECT CASE WHEN e.type = 'timeout' THEN e.node_id END
+         FROM flow_session_events e
+         WHERE e.conversation_id = $3 AND e.flow_id = $1
+           AND e.type IN ('timeout', 'replied') AND e.created_at >= $4::timestamptz
+         ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+       )
+     )
+     ORDER BY (n.node_id = $2) DESC
+     LIMIT 1`,
+    [session.flow_id, session.current_node_id, session.conversation_id, session.started_at]
+  );
+  return result.rows[0]?.node_id || null;
+}
+
+/**
  * Update flow session state
  */
 async function updateFlowSession(flowId, conversationId, currentNodeId, variables) {
@@ -1136,10 +1170,49 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// Anexos que valem como resposta no nó "Aguardar Resposta" (reação não vale).
+const ATTACHMENT_LABELS = {
+  image: '[Imagem]',
+  video: '[Vídeo]',
+  audio: '[Áudio]',
+  document: '[Documento]',
+  sticker: '[Figurinha]',
+  contact: '[Contato]',
+  location: '[Localização]',
+};
+export const FLOW_REPLY_TYPES = ['text', ...Object.keys(ATTACHMENT_LABELS)];
+
 /**
- * Continue a paused flow with user input
+ * Continue a flow when the contact answers with an attachment instead of text.
+ * Only "wait_reply" accepts it: menu and input nodes keep waiting for text.
  */
-export async function continueFlowWithInput(conversationId, userInput) {
+export async function continueFlowWithAttachment(conversationId, messageType, caption) {
+  const label = ATTACHMENT_LABELS[messageType];
+  if (!label) return { success: false, ignored: true };
+  try {
+    const waiting = await query(
+      `SELECT 1 FROM flow_sessions fs
+       JOIN flow_nodes n ON n.flow_id = fs.flow_id AND n.node_id = fs.current_node_id
+       WHERE fs.conversation_id = $1 AND fs.is_active = true
+         AND (fs.resume_at IS NOT NULL OR n.node_type = 'wait_reply')
+       LIMIT 1`,
+      [conversationId]
+    );
+    if (waiting.rows.length === 0) return { success: false, ignored: true };
+    // O conteúdo de contato é JSON interno do chat: não serve como texto de resposta.
+    const input = messageType === 'contact' ? label : (String(caption || '').trim() || label);
+    return await continueFlowWithInput(conversationId, input);
+  } catch (error) {
+    console.error('Flow executor: Continue with attachment error:', error);
+    return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Continue a paused flow with user input.
+ * options.claimed: the caller (scheduler) already took this wait for itself.
+ */
+export async function continueFlowWithInput(conversationId, userInput, options = {}) {
   try {
     console.log(`Flow executor: Continuing flow for conversation ${conversationId} with input:`, userInput?.substring(0, 50));
     
@@ -1160,13 +1233,27 @@ export async function continueFlowWithInput(conversationId, userInput) {
 
     const session = sessionResult.rows[0];
     const flowId = session.flow_id;
-    const currentNodeId = session.current_node_id;
+    let currentNodeId = session.current_node_id;
+    let claimed = options.claimed === true;
     const variables = typeof session.variables === 'string' 
       ? JSON.parse(session.variables || '{}') 
       : (session.variables || {});
 
-    // O fluxo está num atraso agendado: a resposta não pula a espera.
-    if (session.resume_at) {
+    // Atraso ligado a um "Aguardar Resposta": quem responde cancela o envio agendado
+    // e segue pelo caminho "respondeu".
+    const answeredNodeId = session.resume_at ? await findWaitNodeForDelayReply(session) : null;
+    if (answeredNodeId) {
+      const claim = await query(
+        `UPDATE flow_sessions SET resume_at = NULL, current_node_id = $2, updated_at = NOW()
+         WHERE id = $1 AND is_active = true AND resume_at IS NOT NULL
+         RETURNING id`,
+        [session.id, answeredNodeId]
+      );
+      if (claim.rows.length === 0) return { success: true, alreadyContinued: true };
+      currentNodeId = answeredNodeId;
+      claimed = true;
+    } else if (session.resume_at) {
+      // O fluxo está num atraso comum: a resposta não pula a espera.
       addExecutionLog(conversationId, {
         type: 'reply_during_delay',
         flowId,
@@ -1220,12 +1307,19 @@ export async function continueFlowWithInput(conversationId, userInput) {
       }
       nextHandle = 'replied';
       
-      // Clear wait_reply metadata
-      await query(
+      // Clear wait_reply metadata. Whoever clears it continues the flow: several photos
+      // arriving together (or a reply right at the deadline) must not continue it twice.
+      const claim = await query(
         `UPDATE flow_sessions SET wait_reply_expires_at = NULL, wait_reply_variable = NULL, updated_at = NOW()
-         WHERE conversation_id = $1 AND is_active = true`,
-        [conversationId]
+         WHERE conversation_id = $1 AND is_active = true AND current_node_id = $2
+           AND ($3::boolean OR wait_reply_expires_at IS NOT NULL OR updated_at < NOW() - INTERVAL '1 minute')
+         RETURNING id`,
+        [conversationId, currentNodeId, claimed]
       );
+      if (claim.rows.length === 0) {
+        console.log('Flow executor: Wait reply already being continued, ignoring');
+        return { success: true, alreadyContinued: true };
+      }
       console.log('Flow executor: Wait reply - user responded, following "replied" handle');
       addExecutionLog(conversationId, {
         type: 'replied',
@@ -1318,7 +1412,8 @@ export async function continueFlowWithInput(conversationId, userInput) {
         const nonTimeout = edges.filter(e => e.source_handle !== 'timeout');
         if (nonTimeout.length >= 1) nextEdge = nonTimeout[0];
       }
-      if (!nextEdge) {
+      // Quem respondeu nunca cai no caminho "não respondeu": sem saída "respondeu" ligada, o fluxo termina.
+      if (!nextEdge && nextHandle !== 'replied') {
         nextEdge = edges.find(e => e.source_handle === 'default') || edges[0];
       }
     } else {
@@ -1333,7 +1428,9 @@ export async function continueFlowWithInput(conversationId, userInput) {
         type: 'flow_complete',
         flowId,
         nodeId: currentNodeId,
-        message: 'Fluxo finalizado - próximo nó não encontrado',
+        message: nextHandle === 'replied'
+          ? 'Contato respondeu; o nó não tem caminho de "respondeu", fluxo encerrado'
+          : 'Fluxo finalizado - próximo nó não encontrado',
       });
       await completeFlowSession(conversationId);
       return { success: true, flowComplete: true };
@@ -1534,9 +1631,7 @@ async function resumeFlowFromNode(flowId, conversationId, startNodeId, variables
         break;
       }
 
-      const nextEdge = result.nextHandle 
-        ? outgoingEdges.find(e => e.source_handle === result.nextHandle) || outgoingEdges[0]
-        : outgoingEdges[0];
+      const nextEdge = pickNextEdge(outgoingEdges, result.nextHandle);
 
       const previousNodeId = currentNodeId;
       currentNodeId = nextEdge?.target_node_id;
