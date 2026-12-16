@@ -1,5 +1,5 @@
 -- ================================================
--- Schema RH - Módulo de Recursos Humanos Ayratech
+-- Schema RH - Módulo de Recursos Humanos Anatriello
 -- ================================================
 
 -- Enum: tipo de vínculo

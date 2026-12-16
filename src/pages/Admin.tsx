@@ -848,7 +848,7 @@ export default function Admin() {
               <Bot className="h-4 w-4" />
               IA Global
             </TabsTrigger>
-            <TabsTrigger value="ayratech-ai" className="flex items-center gap-2">
+            <TabsTrigger value="anatriello-ai" className="flex items-center gap-2">
               <Sparkles className="h-4 w-4" />
               IA Validação
             </TabsTrigger>
@@ -870,14 +870,14 @@ export default function Admin() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="ayratech-ai" className="space-y-4">
+          <TabsContent value="anatriello-ai" className="space-y-4">
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2"><Sparkles className="h-5 w-5" /> IA de Validação de Promotores</CardTitle>
                 <CardDescription>Configure o provedor e modelo usados para validar documentos de promotores (CNH, contrato, selfie, etc).</CardDescription>
               </CardHeader>
               <CardContent>
-                <Button onClick={() => navigate('/admin/ayratech-ai')}>
+                <Button onClick={() => navigate('/admin/anatriello-ai')}>
                   <Sparkles className="h-4 w-4 mr-2" /> Abrir configurações
                 </Button>
               </CardContent>

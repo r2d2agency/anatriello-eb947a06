@@ -6,13 +6,13 @@ export async function resolveTemplatesForStop(stopId, organizationId) {
   const s = await query(
     `SELECT s.id, s.pdv_id, s.order_id, s.template_snapshot_id,
             p.pdv_type, p.channel, p.category, p.region, p.state, p.city,
-            p.client_id
+            p.client_id, p.has_freezer, p.checklist_template_id, s.route_id
      FROM smartroute_route_stops s
      LEFT JOIN smartroute_pdvs p ON p.id = s.pdv_id
      WHERE s.id = $1`, [stopId]
   );
   const stop = s.rows[0];
-  if (!stop) return { templates: [], items: [] };
+  if (!stop) return { templates: [], items: [], ask_freezer: false };
 
   const assigns = await query(
     `SELECT a.*, t.name, t.description
@@ -33,11 +33,34 @@ export async function resolveTemplatesForStop(stopId, organizationId) {
       inArr(sc.categories, stop.category) &&
       inArr(sc.regions, stop.region) &&
       inArr(sc.states, stop.state) &&
-      inArr(sc.cities, stop.city);
+      inArr(sc.cities, stop.city) &&
+      (sc.has_freezer == null || sc.has_freezer === stop.has_freezer);
     if (ok) matches.push(a);
   }
+  // Checklist escolhido no cadastro do cliente
+  if (stop.checklist_template_id && !matches.some((m) => m.template_id === stop.checklist_template_id)) {
+    const own = await query(
+      `SELECT id AS template_id, name, description, priority FROM smartroute_checklist_templates
+        WHERE id=$1 AND organization_id=$2 AND active=true`, [stop.checklist_template_id, organizationId]);
+    matches.push(...own.rows);
+  }
+  // Só pergunta do freezer se existir checklist de freezer e ninguém tiver respondido ainda
+  const ask_freezer = stop.pdv_id != null && stop.has_freezer == null
+    && assigns.rows.some((a) => a.scope?.has_freezer === true);
 
-  if (!matches.length) return { templates: [], items: [] };
+  // Duas vendas para o mesmo cliente na mesma rota: o freezer só é conferido uma vez
+  if (matches.some((m) => m.scope?.has_freezer === true)) {
+    const done = await query(
+      `SELECT DISTINCT r.template_id FROM smartroute_stop_checklist_responses r
+         JOIN smartroute_route_stops s ON s.id=r.stop_id
+        WHERE s.route_id=$1 AND s.pdv_id=$2 AND s.id<>$3 AND s.status='concluida'`, [stop.route_id, stop.pdv_id, stopId]);
+    const ids = new Set(done.rows.map((r) => r.template_id));
+    for (let i = matches.length - 1; i >= 0; i--) {
+      if (matches[i].scope?.has_freezer === true && ids.has(matches[i].template_id)) matches.splice(i, 1);
+    }
+  }
+
+  if (!matches.length) return { templates: [], items: [], ask_freezer };
 
   const tplIds = [...new Set(matches.map((m) => m.template_id))];
   const items = await query(
@@ -47,11 +70,11 @@ export async function resolveTemplatesForStop(stopId, organizationId) {
     [tplIds]
   );
 
-  const templates = matches.map((m) => ({
+  const templates = tplIds.map((id) => matches.find((m) => m.template_id === id)).map((m) => ({
     id: m.template_id, name: m.name, description: m.description, priority: m.priority,
   }));
 
-  return { templates, items: items.rows };
+  return { templates, items: items.rows, ask_freezer };
 }
 
 function inArr(arr, val) {
@@ -61,7 +84,8 @@ function inArr(arr, val) {
 
 // Retorna itens obrigatórios ainda sem resposta
 export async function getPendingRequiredItems(stopId, organizationId) {
-  const { items } = await resolveTemplatesForStop(stopId, organizationId);
+  const { items, ask_freezer } = await resolveTemplatesForStop(stopId, organizationId);
+  if (ask_freezer) return ['informe se o cliente tem freezer'];
   const required = items.filter((i) => i.required);
   if (!required.length) return [];
   const responses = await query(
@@ -74,12 +98,33 @@ export async function getPendingRequiredItems(stopId, organizationId) {
 
 // ============ OCR via provedor configurado (OpenAI / Gemini / OpenRouter) ============
 // Usa a configuração global da Anatriello (Superadmin → IA Anatriello).
-import { loadDocValidationConfig } from '../routes/ayratech-ai.js';
+import { loadDocValidationConfig } from '../routes/anatriello-ai.js';
 
 const OCR_PROMPT =
   'Você é um extrator de dados de embalagens de produtos. Analise a imagem e retorne APENAS um JSON válido no formato:\n' +
   '{"product":"","brand":"","code":"","ean":"","batch":"","manufactured_at":"YYYY-MM-DD","expires_at":"YYYY-MM-DD","confidence":0.0}\n' +
-  'Use null para campos ausentes. Não escreva nada fora do JSON.';
+  'As datas da embalagem estão no formato brasileiro, dia antes do mês. Se a validade tiver só mês e ano, use o último dia do mês. ' +
+  'Não confunda fabricação (FAB) com validade (VAL) nem com lote (L, LOTE). ' +
+  'Use null para o que não estiver legível: nunca adivinhe. Não escreva nada fora do JSON.';
+
+/** Data real no formato AAAA-MM-DD, ou null. */
+export function isoDate(v) {
+  const s = String(v ?? '').slice(0, 10);
+  if (!/^20\d\d-\d\d-\d\d$/.test(s)) return null;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s) ? s : null;
+}
+
+/** Só os campos esperados, curtos e com datas válidas. Serve para a resposta da IA e para o que o motorista corrige. */
+export function cleanProduct(p) {
+  const text = (v) => (v == null ? null : String(v).trim().slice(0, 120) || null);
+  const c = p?.confidence == null ? NaN : Number(p.confidence);
+  return {
+    product: text(p?.product), brand: text(p?.brand), code: text(p?.code), ean: text(p?.ean), batch: text(p?.batch),
+    manufactured_at: isoDate(p?.manufactured_at), expires_at: isoDate(p?.expires_at),
+    confidence: Number.isFinite(c) ? Math.min(1, Math.max(0, c)) : null,
+  };
+}
 
 function parseJsonLoose(content) {
   try { return JSON.parse(content); }
@@ -89,7 +134,7 @@ function parseJsonLoose(content) {
   }
 }
 
-export async function ocrProductImage(imageDataUrl, { model: overrideModel } = {}) {
+export async function ocrProductImage(imageDataUrl) {
   const cfg = await loadDocValidationConfig();
   if (!cfg?.apiKey) {
     throw new Error('IA não configurada. Configure em Superadmin → IA Anatriello (OpenAI recomendado para OCR).');
@@ -97,7 +142,7 @@ export async function ocrProductImage(imageDataUrl, { model: overrideModel } = {
   if (cfg.enabled === false) throw new Error('IA desativada nas configurações da Anatriello');
 
   const provider = cfg.provider || 'openai';
-  const model = overrideModel || cfg.model || (provider === 'openai' ? 'gpt-4o' : provider === 'gemini' ? 'gemini-2.5-pro' : 'openai/gpt-4o');
+  const model = cfg.model || (provider === 'openai' ? 'gpt-4o' : provider === 'gemini' ? 'gemini-2.5-pro' : 'openai/gpt-4o');
 
   let url, headers, body;
   if (provider === 'openai') {
@@ -146,7 +191,7 @@ export async function ocrProductImage(imageDataUrl, { model: overrideModel } = {
     throw new Error(`Provedor de IA não suportado: ${provider}`);
   }
 
-  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(40000) });
   if (!res.ok) {
     const txt = await res.text();
     throw new Error(`${provider} ${res.status}: ${txt.slice(0, 300)}`);
@@ -155,5 +200,5 @@ export async function ocrProductImage(imageDataUrl, { model: overrideModel } = {
   const content = provider === 'gemini'
     ? (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
     : (data.choices?.[0]?.message?.content || '{}');
-  return parseJsonLoose(content);
+  return cleanProduct(parseJsonLoose(content));
 }

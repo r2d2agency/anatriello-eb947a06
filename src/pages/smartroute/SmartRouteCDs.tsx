@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -84,7 +85,7 @@ export default function SmartRouteCDs() {
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><Warehouse className="w-6 h-6" /> Centros de Distribuição</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><Warehouse className="w-6 h-6" /> Centros de Distribuição <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Pontos de partida (armazéns) das rotas. O CD padrão é usado automaticamente.</p>
           </div>
           <Button onClick={() => { setForm({}); setOpen(true); }}><Plus className="w-4 h-4 mr-1" /> Novo CD</Button>

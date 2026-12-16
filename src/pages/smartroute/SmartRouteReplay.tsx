@@ -1,10 +1,12 @@
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useParams, Link } from "react-router-dom";
 import { useSRReplay } from "@/hooks/use-smartroute";
+import { StopDetailBody } from "@/components/smartroute/StopDetailBody";
 import { useRouteJourneyEvents, useSRStopSummary } from "@/hooks/use-smartroute-checklists";
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
@@ -21,7 +23,7 @@ export default function SmartRouteReplay() {
   const cursorRef = useRef<L.CircleMarker | null>(null);
   const [idx, setIdx] = useState(0);
   const [selectedStop, setSelectedStop] = useState<string | null>(null);
-  const { data: stopDetail } = useSRStopSummary(selectedStop || undefined);
+  const { data: stopDetail, error: stopError } = useSRStopSummary(selectedStop || undefined);
 
   const [playing, setPlaying] = useState(false);
 
@@ -75,7 +77,7 @@ export default function SmartRouteReplay() {
         <div className="flex items-center gap-3">
           <Link to="/smartroute/rotas"><Button variant="ghost" size="icon"><ArrowLeft className="w-4 h-4" /></Button></Link>
           <div className="flex-1">
-            <h1 className="text-2xl font-bold">Replay · {data?.route?.code || "..."}</h1>
+            <h1 className="text-2xl font-bold">Replay · {data?.route?.code || "..."} <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">{data?.route?.driver_name} · {data?.route?.vehicle_plate}</p>
           </div>
           <Badge>{geoEvents.length} pontos</Badge>
@@ -119,49 +121,7 @@ export default function SmartRouteReplay() {
       <Dialog open={!!selectedStop} onOpenChange={(o) => !o && setSelectedStop(null)}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
           <DialogHeader><DialogTitle>Detalhes da parada</DialogTitle></DialogHeader>
-          {stopDetail?.stop ? (
-            <div className="space-y-4 text-sm">
-              <div>
-                <div className="font-medium">#{stopDetail.stop.sequence} · {stopDetail.stop.pdv_name}</div>
-                <div className="text-xs text-muted-foreground">{stopDetail.stop.pdv_address} · {stopDetail.stop.pdv_city}</div>
-                <Badge variant="outline" className="mt-1">{stopDetail.stop.status}</Badge>
-              </div>
-              {stopDetail.checklist?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Checklist</div>
-                  {stopDetail.checklist.map((c: any) => (
-                    <div key={c.id} className="flex items-start gap-2 text-xs border rounded p-2 mb-1">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                      <div className="flex-1">
-                        <div className="font-medium">{c.label}</div>
-                        <div className="text-muted-foreground">{JSON.stringify(c.value)}</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {stopDetail.occurrences?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Ocorrências</div>
-                  {stopDetail.occurrences.map((o: any) => (
-                    <div key={o.id} className="text-xs border-l-2 border-red-500 pl-2 mb-1"><b>{o.type}</b> — {o.reason}</div>
-                  ))}
-                </div>
-              )}
-              {stopDetail.media?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Mídias ({stopDetail.media.length})</div>
-                  <div className="grid grid-cols-4 gap-2">
-                    {stopDetail.media.map((m: any) => (
-                      <a key={m.id} href={m.url} target="_blank" rel="noreferrer">
-                        <img src={m.url} alt="" className="w-full h-20 object-cover rounded" />
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : <p className="text-sm text-muted-foreground">Carregando…</p>}
+          <StopDetailBody detail={stopDetail} error={stopError} />
         </DialogContent>
       </Dialog>
     </MainLayout>

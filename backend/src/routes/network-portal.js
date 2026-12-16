@@ -387,7 +387,7 @@ router.post('/inauguration-requests', authenticateNetwork, async (req, res) => {
   } catch (e) { console.error('create inaug request', e); res.status(500).json({ error: 'Erro' }); }
 });
 
-// ---------- admin endpoints (Ayratech main app) ----------
+// ---------- admin endpoints (Anatriello main app) ----------
 // List + review inauguration requests
 router.get('/admin/inauguration-requests', authenticate, async (req, res) => {
   try {

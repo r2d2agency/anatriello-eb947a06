@@ -55,7 +55,7 @@ export default function PromoterAppLogin() {
         </CardContent>
       </Card>
       <p className="text-xs text-muted-foreground mt-4">
-        App de controle de acesso · ayratech
+        App de controle de acesso · Anatriello
       </p>
       <InstallPwaPrompt
         storageKey="promoter_app_install_dismissed_at"

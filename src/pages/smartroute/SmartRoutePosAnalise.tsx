@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -68,6 +69,7 @@ export default function SmartRoutePosAnalise() {
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <Sparkles className="w-6 h-6 text-primary" /> Análise Pós-Rota (IA)
+            <ScreenInfo />
           </h1>
           <p className="text-sm text-muted-foreground">
             Relatório inteligente da execução: produtividade, gargalos, cumprimento de checklist, ocorrências e recomendações.

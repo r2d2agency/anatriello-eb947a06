@@ -1,5 +1,6 @@
 // SmartRoute AI - Admin routes
 import express from 'express';
+import { isoDate } from '../lib/sr-checklists.js';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
 import pdfParse from 'pdf-parse';
@@ -506,6 +507,54 @@ export async function ensureSmartRouteTables() {
     ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS geocode_tried_at TIMESTAMPTZ;
     ALTER TABLE smartroute_org_operation_settings ADD COLUMN IF NOT EXISTS route_start_time TIME DEFAULT '08:00';
 
+    -- NULL = ainda não sabemos; o motorista responde na primeira visita
+    ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS has_freezer BOOLEAN;
+
+    -- Registros feitos pelo app do motorista
+    CREATE TABLE IF NOT EXISTS smartroute_driver_timeclock (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL,
+      driver_id UUID NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('entrada','pausa','retorno','saida')),
+      punched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
+      photo_url TEXT, notes TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_srdt_driver_day ON smartroute_driver_timeclock(driver_id, punched_at);
+
+    CREATE TABLE IF NOT EXISTS smartroute_cargo_damages (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL,
+      driver_id UUID NOT NULL,
+      route_id UUID, stop_id UUID,
+      damage_type TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'media',
+      description TEXT,
+      photos JSONB DEFAULT '[]'::jsonb,
+      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
+      status TEXT NOT NULL DEFAULT 'aberto',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_srcd_driver ON smartroute_cargo_damages(driver_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_srcd_org ON smartroute_cargo_damages(organization_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS smartroute_delivery_returns (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL,
+      driver_id UUID NOT NULL,
+      route_id UUID, stop_id UUID,
+      reason TEXT NOT NULL,
+      items JSONB DEFAULT '[]'::jsonb,
+      photos JSONB DEFAULT '[]'::jsonb,
+      receiver_name TEXT,
+      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
+      status TEXT NOT NULL DEFAULT 'registrada',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_srdr_driver ON smartroute_delivery_returns(driver_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_srdr_org ON smartroute_delivery_returns(organization_id, created_at DESC);
+
     CREATE INDEX IF NOT EXISTS idx_sr_rday ON smartroute_route_days(route_id, date);
     CREATE INDEX IF NOT EXISTS idx_sr_orders_route_date ON smartroute_orders(route_id, delivery_date, sequence);
   `);
@@ -891,9 +940,9 @@ router.post('/pdvs', async (req, res) => {
   try {
     const b = req.body || {};
     const r = await query(
-      `INSERT INTO smartroute_pdvs (organization_id, name, cnpj, address, city, state, zip, lat, lng, contact_name, contact_phone, delivery_window_start, delivery_window_end, notes, active, delivery_window, allowed_weekdays, service_time_min, checklist_template_id, route_template_id, contacts)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15,true),COALESCE($16,'qualquer'),COALESCE($17,'{0,1,2,3,4,5,6}'::int[]),COALESCE($18,15),$19,$20,COALESCE($21::jsonb,'[]'::jsonb)) RETURNING *`,
-      [orgId(req), b.name, b.cnpj, b.address, b.city, b.state, b.zip, b.lat, b.lng, b.contact_name, b.contact_phone, b.delivery_window_start, b.delivery_window_end, b.notes, b.active, b.delivery_window, b.allowed_weekdays, b.service_time_min, b.checklist_template_id, b.route_template_id || null, b.contacts ? JSON.stringify(b.contacts) : null]
+      `INSERT INTO smartroute_pdvs (organization_id, name, cnpj, address, city, state, zip, lat, lng, contact_name, contact_phone, delivery_window_start, delivery_window_end, notes, active, delivery_window, allowed_weekdays, service_time_min, checklist_template_id, route_template_id, contacts, has_freezer)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15,true),COALESCE($16,'qualquer'),COALESCE($17,'{0,1,2,3,4,5,6}'::int[]),COALESCE($18,15),$19,$20,COALESCE($21::jsonb,'[]'::jsonb),$22) RETURNING *`,
+      [orgId(req), b.name, b.cnpj, b.address, b.city, b.state, b.zip, b.lat, b.lng, b.contact_name, b.contact_phone, b.delivery_window_start, b.delivery_window_end, b.notes, b.active, b.delivery_window, b.allowed_weekdays, b.service_time_min, b.checklist_template_id, b.route_template_id || null, b.contacts ? JSON.stringify(b.contacts) : null, b.has_freezer ?? null]
     );
     res.json(r.rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -908,11 +957,23 @@ router.put('/pdvs/:id', async (req, res) => {
         delivery_window_start=$13, delivery_window_end=$14, notes=COALESCE($15,notes), active=COALESCE($16,active),
         delivery_window=COALESCE($17,delivery_window), allowed_weekdays=COALESCE($18,allowed_weekdays),
         service_time_min=COALESCE($19,service_time_min), checklist_template_id=$20, route_template_id=$21,
-        contacts=COALESCE($22::jsonb, contacts), updated_at=NOW(), geocode_tried_at=NULL,
+        contacts=COALESCE($22::jsonb, contacts), has_freezer=CASE WHEN $23 THEN $24::boolean ELSE has_freezer END,
+        updated_at=NOW(), geocode_tried_at=NULL,
         geocode_precision=CASE WHEN lat IS DISTINCT FROM $9 OR lng IS DISTINCT FROM $10 THEN 'manual' ELSE geocode_precision END
        WHERE id=$1 AND organization_id=$2 RETURNING *`,
-      [req.params.id, orgId(req), b.name, b.cnpj, b.address, b.city, b.state, b.zip, b.lat, b.lng, b.contact_name, b.contact_phone, b.delivery_window_start, b.delivery_window_end, b.notes, b.active, b.delivery_window, b.allowed_weekdays, b.service_time_min, b.checklist_template_id, b.route_template_id || null, b.contacts ? JSON.stringify(b.contacts) : null]
+      [req.params.id, orgId(req), b.name, b.cnpj, b.address, b.city, b.state, b.zip, b.lat, b.lng, b.contact_name, b.contact_phone, b.delivery_window_start, b.delivery_window_end, b.notes, b.active, b.delivery_window, b.allowed_weekdays, b.service_time_min, b.checklist_template_id, b.route_template_id || null, b.contacts ? JSON.stringify(b.contacts) : null, 'has_freezer' in b, b.has_freezer ?? null]
     );
+    res.json(r.rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Marca rápida, direto na lista: true | false | null (não sei)
+router.put('/pdvs/:id/freezer', async (req, res) => {
+  try {
+    const v = req.body?.has_freezer;
+    if (![true, false, null].includes(v)) return res.status(400).json({ error: 'Informe sim, não ou não sei' });
+    const r = await query(`UPDATE smartroute_pdvs SET has_freezer=$3, updated_at=NOW() WHERE id=$1 AND organization_id=$2 RETURNING id, has_freezer`,
+      [req.params.id, orgId(req), v]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Cliente não encontrado' });
     res.json(r.rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1452,6 +1513,37 @@ router.post('/checklist-templates', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Modelo pronto do freezer: só aparece para clientes marcados com freezer
+router.post('/checklist-templates/freezer', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const org = orgId(req);
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`sr-freezer:${org}`]);
+    const has = await client.query(
+      `SELECT template_id AS id FROM smartroute_checklist_assignments WHERE organization_id=$1 AND scope->>'has_freezer'='true' LIMIT 1`, [org]);
+    if (has.rows[0]) { await client.query('ROLLBACK'); return res.json({ ...has.rows[0], already: true }); }
+    const t = (await client.query(
+      `INSERT INTO smartroute_checklist_templates (organization_id, name, description, priority)
+       VALUES ($1,'Freezer','Aparece sozinho na entrega de clientes que têm freezer',10) RETURNING *`, [org])).rows[0];
+    const items = [
+      ['photo', 'Foto do freezer aberto', true], ['yes_no', 'O freezer está ligado e gelando?', true],
+      ['temperature', 'Temperatura marcada no freezer', true], ['yes_no', 'Está limpo e organizado?', true],
+      ['yes_no', 'Só tem produto nosso dentro?', true], ['ocr', 'Foto do produto, com lote e validade', true], ['text', 'Observação sobre o freezer', false],
+    ];
+    for (let i = 0; i < items.length; i++) {
+      await client.query(`INSERT INTO smartroute_checklist_template_items (template_id, seq, field_type, label, required) VALUES ($1,$2,$3,$4,$5)`,
+        [t.id, i + 1, ...items[i]]);
+    }
+    await client.query(`INSERT INTO smartroute_checklist_assignments (organization_id, template_id, scope, priority) VALUES ($1,$2,'{"has_freezer":true}',10)`, [org, t.id]);
+    await client.query('COMMIT');
+    res.json(t);
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    logError('sr.checklist.freezer', e); res.status(500).json({ error: e.message });
+  } finally { client.release(); }
+});
+
 router.put('/checklist-templates/:id', async (req, res) => {
   try {
     const b = req.body || {};
@@ -1473,22 +1565,34 @@ router.delete('/checklist-templates/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Substitui todos os itens do template (edição em lote)
+// Salva a lista de itens. Item que já existia mantém o id, para não perder as respostas já dadas.
 router.put('/checklist-templates/:id/items', async (req, res) => {
+  const client = await pool.connect();
   try {
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
-    await query(`DELETE FROM smartroute_checklist_template_items WHERE template_id=$1`, [req.params.id]);
+    await client.query('BEGIN');
+    const t = await client.query(`SELECT id FROM smartroute_checklist_templates WHERE id=$1 AND organization_id=$2 FOR UPDATE`, [req.params.id, orgId(req)]);
+    if (!t.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Checklist não encontrado' }); }
+    const keep = items.map((i) => i.id).filter(Boolean);
+    await client.query(`DELETE FROM smartroute_checklist_template_items WHERE template_id=$1 AND NOT (id = ANY($2::uuid[]))`, [req.params.id, keep]);
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      await query(
-        `INSERT INTO smartroute_checklist_template_items
-           (template_id, seq, field_type, label, required, config)
-         VALUES ($1,$2,$3,$4,COALESCE($5,true),$6)`,
-        [req.params.id, i + 1, it.field_type, it.label, it.required,
-          JSON.stringify(it.config || {})]);
+      const vals = [req.params.id, i + 1, it.field_type, it.label, it.required, JSON.stringify(it.config || {})];
+      const up = it.id ? await client.query(
+        `UPDATE smartroute_checklist_template_items SET seq=$2, field_type=$3, label=$4, required=COALESCE($5,true), config=$6
+          WHERE template_id=$1 AND id=$7`, [...vals, it.id]) : null;
+      if (!up?.rowCount) {
+        await client.query(
+          `INSERT INTO smartroute_checklist_template_items (template_id, seq, field_type, label, required, config)
+           VALUES ($1,$2,$3,$4,COALESCE($5,true),$6)`, vals);
+      }
     }
+    await client.query('COMMIT');
     res.json({ ok: true, count: items.length });
-  } catch (e) { logError('sr.checklist.items.put', e); res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    logError('sr.checklist.items.put', e); res.status(500).json({ error: e.message });
+  } finally { client.release(); }
 });
 
 router.get('/checklist-assignments', async (req, res) => {
@@ -1571,9 +1675,10 @@ router.get('/ops-metrics', async (req, res) => {
     const failedItems = await query(
       `SELECT i.label, COUNT(*)::int AS n
        FROM smartroute_checklist_template_items i
+       JOIN smartroute_checklist_templates t ON t.id=i.template_id AND t.organization_id=$1
        LEFT JOIN smartroute_stop_checklist_responses r ON r.item_id=i.id
        WHERE i.required=true AND r.id IS NULL
-       GROUP BY i.label ORDER BY n DESC LIMIT 5`);
+       GROUP BY i.label ORDER BY n DESC LIMIT 5`, [org]);
     res.json({
       avg_stop_ms: avg.rows[0]?.avg_ms || 0,
       stops_today_by_state: byState.rows,
@@ -1588,12 +1693,12 @@ router.get('/ops-metrics', async (req, res) => {
 router.get('/monitor', async (req, res) => {
   try {
     const org = orgId(req);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = spDate();
     const staleGpsMin = Number(req.query.stale_gps_min) || 5;
     const stopSlaMin = Number(req.query.stop_sla_min) || 30;
     const routeSlaHrs = Number(req.query.route_sla_hrs) || 12;
 
-    const [drivers, activeStops, events, kpis] = await Promise.all([
+    const [drivers, activeStops, events, kpis, products] = await Promise.all([
       query(
         `SELECT d.id, d.full_name, d.current_lat, d.current_lng, d.current_status, d.last_location_at,
                 v.plate, v.model,
@@ -1618,7 +1723,7 @@ router.get('/monitor', async (req, res) => {
          JOIN smartroute_routes r ON r.id=s.route_id
          LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
          LEFT JOIN smartroute_drivers d ON d.id=r.driver_id
-         WHERE r.organization_id=$1 AND s.state='em_atendimento'
+         WHERE r.organization_id=$1 AND s.status='em_atendimento'
          ORDER BY s.arrived_at ASC NULLS LAST`,
         [org]
       ),
@@ -1639,10 +1744,23 @@ router.get('/monitor', async (req, res) => {
       query(
         `SELECT
            (SELECT COUNT(*)::int FROM smartroute_drivers WHERE organization_id=$1 AND current_status='em_rota' AND active=true) AS drivers_em_rota,
-           (SELECT COUNT(*)::int FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id WHERE r.organization_id=$1 AND s.state='em_atendimento') AS stops_em_atendimento,
+           (SELECT COUNT(*)::int FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id WHERE r.organization_id=$1 AND s.status='em_atendimento') AS stops_em_atendimento,
            (SELECT COUNT(*)::int FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id WHERE r.organization_id=$1 AND r.planned_date=$2 AND s.status='concluida') AS stops_concluidas_hoje,
            (SELECT COUNT(*)::int FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id WHERE r.organization_id=$1 AND r.planned_date=$2 AND s.status='nao_entregue') AS stops_nao_entregues_hoje,
-           (SELECT COUNT(*)::int FROM smartroute_stop_occurrences WHERE organization_id=$1 AND created_at::date=$2) AS occ_hoje`,
+           (SELECT COUNT(*)::int FROM smartroute_stop_occurrences WHERE organization_id=$1 AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date=$2) AS occ_hoje`,
+        [org, today]
+      ),
+      // produto vencido ou perto de vencer, lido nas entregas de hoje
+      query(
+        `SELECT c.stop_id, c.value->>'product' AS product, c.value->>'batch' AS batch, c.value->>'expires_at' AS expires_at,
+                r.id AS route_id, r.code AS route_code, d.full_name AS driver_name, p.name AS pdv_name
+         FROM smartroute_stop_checklist_responses c
+         JOIN smartroute_checklist_template_items i ON i.id=c.item_id AND i.field_type='ocr'
+         JOIN smartroute_route_stops s ON s.id=c.stop_id
+         JOIN smartroute_routes r ON r.id=s.route_id
+         LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
+         LEFT JOIN smartroute_drivers d ON d.id=r.driver_id
+         WHERE r.organization_id=$1 AND r.planned_date=$2 AND c.value->>'expires_at' IS NOT NULL`,
         [org, today]
       ),
     ]);
@@ -1678,6 +1796,16 @@ router.get('/monitor', async (req, res) => {
         });
       }
     }
+    for (const p of products.rows) {
+      const expires = isoDate(p.expires_at);
+      const days = expires ? (Date.parse(expires) - Date.parse(today)) / 864e5 : Infinity;
+      if (days > 30) continue;
+      alerts.push({
+        type: 'product_expiry', severity: days < 0 ? 'high' : 'medium',
+        driver_name: p.driver_name, route_code: p.route_code, pdv_name: p.pdv_name, stop_id: p.stop_id, route_id: p.route_id,
+        message: `${p.product || 'Produto'}${p.batch ? ` (lote ${p.batch})` : ''}: ${days < 0 ? 'venceu' : 'vence'} em ${expires.split('-').reverse().join('/')}`,
+      });
+    }
     alerts.sort((a, b) => (b.severity === 'high' ? 1 : 0) - (a.severity === 'high' ? 1 : 0) || (b.elapsed_sec || 0) - (a.elapsed_sec || 0));
 
     res.json({
@@ -1707,7 +1835,7 @@ router.get('/stops/:id/summary', async (req, res) => {
          LEFT JOIN smartroute_drivers d ON d.id=r.driver_id
          WHERE s.id=$1 AND r.organization_id=$2`, [req.params.id, org]),
       query(
-        `SELECT r.*, i.label, i.kind, i.required
+        `SELECT r.*, i.label, i.field_type, i.required, i.config
          FROM smartroute_stop_checklist_responses r
          JOIN smartroute_checklist_template_items i ON i.id=r.item_id
          WHERE r.stop_id=$1 ORDER BY i.seq ASC`, [req.params.id]),
@@ -1734,7 +1862,7 @@ router.get('/stops/:id/summary', async (req, res) => {
 // ============ ONDA 4 — OCORRÊNCIAS & SLA ============
 
 // Seed default types for org if empty
-async function ensureDefaultOccurrenceTypes(org) {
+export async function ensureDefaultOccurrenceTypes(org) {
   const r = await query(`SELECT COUNT(*)::int AS n FROM smartroute_occurrence_types WHERE organization_id=$1`, [org]);
   if ((r.rows[0]?.n || 0) > 0) return;
   const seeds = [
@@ -1758,6 +1886,28 @@ async function ensureDefaultOccurrenceTypes(org) {
       [org, code, label, severity, sla, ph, desc, blocks, color]);
   }
 }
+
+// O que o motorista registrou pelo app: ponto, avarias e devoluções
+router.get('/driver-records', async (req, res) => {
+  try {
+    const org = orgId(req);
+    const days = Math.max(1, Math.min(Number(req.query.days) || 7, 90));
+    const from = spDate(1 - days);
+    const list = (table, cols, at) => query(
+      `SELECT x.id, ${cols}, x.${at} AS at, x.lat, x.lng, d.full_name AS driver_name
+         FROM ${table} x LEFT JOIN smartroute_drivers d ON d.id=x.driver_id
+        WHERE x.organization_id=$1 AND (x.${at} AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date
+        ORDER BY x.${at} DESC LIMIT 300`, [org, from]);
+    const extra = `x.photos, (SELECT code FROM smartroute_routes WHERE id=x.route_id) AS route_code,
+      (SELECT p.name FROM smartroute_route_stops s JOIN smartroute_pdvs p ON p.id=s.pdv_id WHERE s.id=x.stop_id) AS pdv_name`;
+    const [timeclock, damages, returns] = await Promise.all([
+      list('smartroute_driver_timeclock', 'x.kind', 'punched_at'),
+      list('smartroute_cargo_damages', `x.damage_type, x.severity, x.description, ${extra}`, 'created_at'),
+      list('smartroute_delivery_returns', `x.reason, x.items, x.receiver_name, ${extra}`, 'created_at'),
+    ]);
+    res.json({ timeclock: timeclock.rows, damages: damages.rows, returns: returns.rows });
+  } catch (e) { logError('sr.driver-records', e); res.status(500).json({ error: e.message }); }
+});
 
 // ----- Catálogo de tipos
 router.get('/occurrence-types', async (req, res) => {
@@ -1873,7 +2023,7 @@ router.get('/occurrences/:id', async (req, res) => {
         `SELECT * FROM smartroute_occurrence_comments
            WHERE occurrence_id=$1 ORDER BY created_at ASC`, [req.params.id]),
       query(
-        `SELECT s.id, s.sequence, s.state, s.status, s.arrived_at, s.checkin_at, s.completed_at
+        `SELECT s.id, s.sequence, s.state, s.status, s.arrived_at, s.checkin_at, s.checkout_at
            FROM smartroute_route_stops s
            JOIN smartroute_stop_occurrences o ON o.stop_id=s.id
            WHERE o.id=$1`, [req.params.id]),
@@ -1993,13 +2143,13 @@ router.get('/sla-metrics', async (req, res) => {
       query(
         `SELECT
            AVG(EXTRACT(EPOCH FROM (s.checkin_at - s.arrived_at)))::int AS avg_arrival_to_checkin_sec,
-           AVG(EXTRACT(EPOCH FROM (s.completed_at - s.checkin_at)))::int AS avg_service_sec,
-           AVG(EXTRACT(EPOCH FROM (s.completed_at - s.arrived_at)))::int AS avg_total_sec,
+           AVG(EXTRACT(EPOCH FROM (s.checkout_at - s.checkin_at)))::int AS avg_service_sec,
+           AVG(EXTRACT(EPOCH FROM (s.checkout_at - s.arrived_at)))::int AS avg_total_sec,
            COUNT(*)::int AS stops
          FROM smartroute_route_stops s
          JOIN smartroute_routes r ON r.id=s.route_id
          WHERE r.organization_id=$1 AND r.planned_date >= ${since}
-           AND s.arrived_at IS NOT NULL AND s.completed_at IS NOT NULL`, [org]),
+           AND s.arrived_at IS NOT NULL AND s.checkout_at IS NOT NULL`, [org]),
       query(
         `SELECT date_trunc('day', created_at)::date AS d,
                 COUNT(*)::int AS n,

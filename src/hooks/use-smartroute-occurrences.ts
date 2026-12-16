@@ -30,6 +30,14 @@ export function useOccurrences(filters: OccurrenceFilters = {}) {
   });
 }
 
+export function useDriverRecords(days: number) {
+  return useQuery<any>({
+    queryKey: ['sr-driver-records', days],
+    queryFn: () => api(`/api/smartroute/driver-records?days=${days}`),
+    refetchInterval: 60_000,
+  });
+}
+
 export function useOccurrence(id?: string) {
   return useQuery<any>({
     queryKey: ['sr-occurrence', id],

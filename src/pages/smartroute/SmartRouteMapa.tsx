@@ -1,4 +1,5 @@
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useSRLive, useSRAlerts, useSRResolveAlert } from "@/hooks/use-smartroute";
@@ -58,7 +59,7 @@ export default function SmartRouteMapa() {
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold">Mapa ao Vivo</h1>
+            <h1 className="text-2xl font-bold">Mapa ao Vivo <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Motoristas em campo · atualiza a cada 15s</p>
           </div>
           {alerts.length > 0 && (

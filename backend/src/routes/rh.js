@@ -14,7 +14,7 @@ import { parseWorkSchedule } from '../services/point-calculator.js';
 const router = express.Router();
 router.use(authenticate);
 
-const BR_GEOCODE_USER_AGENT = 'Ayratech/1.0 (suporte@ayratech.app.br)';
+const BR_GEOCODE_USER_AGENT = 'Anatriello/1.0';
 
 function splitAddressAndNumber(address = '') {
   const normalized = String(address || '').trim().replace(/\s+/g, ' ');
@@ -4464,7 +4464,7 @@ async function loadEmployerContext(companyId, orgId) {
 
 function buildIdeEvento(evtType, indRetif = 1) {
   const perApur = new Date().toISOString().slice(0, 7);
-  return `<ideEvento><indRetif>${indRetif}</indRetif><tpAmb>2</tpAmb><procEmi>1</procEmi><verProc>Ayratech-1.0</verProc>${['S-2200','S-2299','S-2230'].includes(evtType) ? '' : `<perApur>${perApur}</perApur>`}</ideEvento>`;
+  return `<ideEvento><indRetif>${indRetif}</indRetif><tpAmb>2</tpAmb><procEmi>1</procEmi><verProc>Anatriello-1.0</verProc>${['S-2200','S-2299','S-2230'].includes(evtType) ? '' : `<perApur>${perApur}</perApur>`}</ideEvento>`;
 }
 
 function buildIdeEmpregador(emp) {

@@ -6,7 +6,7 @@ import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logError } from '../logger.js';
-import { loadDocValidationConfig } from './ayratech-ai.js';
+import { loadDocValidationConfig } from './anatriello-ai.js';
 import { PlanError, bestOrder, loadPlan, planAlerts, simulate } from '../lib/sr-route-plan.js';
 
 const router = express.Router();

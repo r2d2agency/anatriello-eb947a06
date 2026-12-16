@@ -1,5 +1,5 @@
 -- ================================================
--- Schema Fase 2 - App do Promotor Ayratech
+-- Schema Fase 2 - App do Promotor Anatriello
 -- PDVs, Ponto com Geo, Documentos RH↔Colaborador
 -- ================================================
 

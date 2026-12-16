@@ -1,5 +1,6 @@
 // SmartRoute — Onda 4: Ocorrências & SLA
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +19,7 @@ import {
   CheckCircle2, XCircle, Filter, Search, MessageSquare, Plus, Trash2, Pencil,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { DriverRecords } from "@/components/smartroute/DriverRecords";
 import { toast } from "sonner";
 import {
   useOccurrences, useOccurrence, useUpdateOccurrence, useAddOccurrenceComment,
@@ -633,16 +635,19 @@ export default function SmartRouteOcorrencias() {
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <AlertTriangle className="w-6 h-6 text-amber-600" /> Ocorrências & SLA
+            <ScreenInfo />
           </h1>
           <p className="text-sm text-muted-foreground">Gerencie ocorrências das rotas, prazos de resolução e catálogo de tipos.</p>
         </div>
         <Tabs defaultValue="lista">
           <TabsList>
             <TabsTrigger value="lista"><Filter className="w-4 h-4 mr-1" /> Ocorrências</TabsTrigger>
+            <TabsTrigger value="motorista"><MessageSquare className="w-4 h-4 mr-1" /> Registros do motorista</TabsTrigger>
             <TabsTrigger value="sla"><Timer className="w-4 h-4 mr-1" /> SLA & KPIs</TabsTrigger>
             <TabsTrigger value="catalogo"><ShieldCheck className="w-4 h-4 mr-1" /> Catálogo</TabsTrigger>
           </TabsList>
           <TabsContent value="lista"><OcorrenciasTab /></TabsContent>
+          <TabsContent value="motorista"><DriverRecords /></TabsContent>
           <TabsContent value="sla"><SLATab /></TabsContent>
           <TabsContent value="catalogo"><CatalogoTab /></TabsContent>
         </Tabs>

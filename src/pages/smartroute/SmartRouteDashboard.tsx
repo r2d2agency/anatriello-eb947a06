@@ -1,4 +1,5 @@
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Route as RouteIcon, Truck, Users2, Package, Store, MapPin, CheckCircle2, Clock, AlertTriangle, Timer, ClipboardX } from "lucide-react";
@@ -43,7 +44,7 @@ export default function SmartRouteDashboard() {
             <RouteIcon className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold">SmartRoute AI</h1>
+            <h1 className="text-2xl font-bold">SmartRoute AI <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Torre de controle logística · Anatriello</p>
           </div>
         </div>

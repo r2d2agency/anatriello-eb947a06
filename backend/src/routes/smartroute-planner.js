@@ -128,7 +128,7 @@ router.post('/auto-plan', async (req, res) => {
       try {
         const q = [depot.address, depot.city, depot.state, depot.zip, 'Brasil'].filter(Boolean).join(', ');
         const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
-        const r = await fetch(url, { headers: { 'User-Agent': 'ayratech-smartroute/1.0' } });
+        const r = await fetch(url, { headers: { 'User-Agent': 'anatriello-smartroute/1.0' } });
         const j = await r.json();
         if (Array.isArray(j) && j[0]?.lat && j[0]?.lon) {
           depot.lat = Number(j[0].lat); depot.lng = Number(j[0].lon);

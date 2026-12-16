@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -29,7 +30,7 @@ export default function SmartRouteFrota() {
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><Truck className="w-6 h-6" /> Frota</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><Truck className="w-6 h-6" /> Frota <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Veículos disponíveis para distribuição.</p>
           </div>
           <Button onClick={() => { setForm({}); setOpen(true); }}><Plus className="w-4 h-4 mr-1" /> Novo veículo</Button>

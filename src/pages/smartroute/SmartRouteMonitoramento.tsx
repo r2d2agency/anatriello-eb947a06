@@ -1,9 +1,11 @@
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { StopDetailBody } from "@/components/smartroute/StopDetailBody";
 import { useSRMonitor, useSRStopSummary } from "@/hooks/use-smartroute-checklists";
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
@@ -55,6 +57,8 @@ const EVENT_LABELS: Record<string, string> = {
   stop_signed: "Assinatura",
   stop_checkout: "Check-out",
   journey_finished: "Jornada finalizada",
+  stop_failed: "Não entregue",
+  freezer_informed: "Informou se tem freezer",
 };
 
 export default function SmartRouteMonitoramento() {
@@ -63,7 +67,7 @@ export default function SmartRouteMonitoramento() {
   const layerRef = useRef<L.LayerGroup | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [selectedStop, setSelectedStop] = useState<string | null>(null);
-  const { data: stopDetail } = useSRStopSummary(selectedStop || undefined);
+  const { data: stopDetail, error: stopError } = useSRStopSummary(selectedStop || undefined);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -111,7 +115,7 @@ export default function SmartRouteMonitoramento() {
             <Radio className="w-6 h-6" />
           </div>
           <div className="flex-1">
-            <h1 className="text-2xl font-bold">Torre de Controle</h1>
+            <h1 className="text-2xl font-bold">Torre de Controle <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">
               Monitoramento ao vivo · atualiza a cada 15s
               {data?.generated_at && ` · última: ${new Date(data.generated_at).toLocaleTimeString("pt-BR")}`}
@@ -165,7 +169,7 @@ export default function SmartRouteMonitoramento() {
                     }`}>
                       <div className="flex items-center gap-2 mb-1">
                         <Badge variant={a.severity === "high" ? "destructive" : "secondary"} className="text-[10px]">
-                          {a.type === "stale_gps" ? "GPS" : a.type === "route_overtime" ? "JORNADA" : "PARADA"}
+                          {a.type === "stale_gps" ? "GPS" : a.type === "route_overtime" ? "JORNADA" : a.type === "product_expiry" ? "VALIDADE" : "PARADA"}
                         </Badge>
                         <span className="font-medium">{a.driver_name}</span>
                         {a.route_code && <span className="text-xs text-muted-foreground">· {a.route_code}</span>}
@@ -304,78 +308,7 @@ export default function SmartRouteMonitoramento() {
           <DialogHeader>
             <DialogTitle>Detalhes da parada</DialogTitle>
           </DialogHeader>
-          {stopDetail?.stop ? (
-            <div className="space-y-4 text-sm">
-              <div>
-                <div className="font-medium">#{stopDetail.stop.sequence} · {stopDetail.stop.pdv_name}</div>
-                <div className="text-xs text-muted-foreground">
-                  {stopDetail.stop.pdv_address} · {stopDetail.stop.pdv_city}
-                </div>
-                <div className="text-xs text-muted-foreground mt-1">
-                  {stopDetail.stop.driver_name} · {stopDetail.stop.route_code} ·
-                  <Badge variant="outline" className="ml-1">{stopDetail.stop.state || stopDetail.stop.status}</Badge>
-                </div>
-              </div>
-
-              {stopDetail.checklist?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Checklist ({stopDetail.checklist.length})</div>
-                  <div className="space-y-1">
-                    {stopDetail.checklist.map((c: any) => (
-                      <div key={c.id} className="flex items-start gap-2 text-xs border rounded p-2">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                        <div className="flex-1">
-                          <div className="font-medium">{c.label}</div>
-                          <div className="text-muted-foreground">{JSON.stringify(c.value)}</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {stopDetail.occurrences?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Ocorrências</div>
-                  {stopDetail.occurrences.map((o: any) => (
-                    <div key={o.id} className="text-xs border-l-2 border-red-500 pl-2 mb-1">
-                      <b>{o.type}</b> — {o.reason}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {stopDetail.media?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">Mídias ({stopDetail.media.length})</div>
-                  <div className="grid grid-cols-4 gap-2">
-                    {stopDetail.media.map((m: any) => (
-                      <a key={m.id} href={m.url} target="_blank" rel="noreferrer" className="block">
-                        {m.kind?.startsWith("image") || m.kind === "photo" ? (
-                          <img src={m.url} alt="" className="w-full h-20 object-cover rounded" />
-                        ) : (
-                          <div className="w-full h-20 flex items-center justify-center border rounded text-xs">{m.kind}</div>
-                        )}
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {stopDetail.ocr?.length > 0 && (
-                <div>
-                  <div className="font-medium text-xs uppercase text-muted-foreground mb-2">OCR</div>
-                  {stopDetail.ocr.map((o: any) => (
-                    <div key={o.id} className="text-xs border rounded p-2 mb-1">
-                      <b>{o.product}</b> {o.brand && `· ${o.brand}`} · Lote {o.batch || "—"} · Val {o.expires_at || "—"}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">Carregando…</p>
-          )}
+          <StopDetailBody detail={stopDetail} error={stopError} />
         </DialogContent>
       </Dialog>
     </MainLayout>

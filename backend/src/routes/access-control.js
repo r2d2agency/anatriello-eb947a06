@@ -254,7 +254,7 @@ const authenticateSupermarket = async (req, res, next) => {
 };
 
 // =====================================================================
-// ADMIN ROUTES (authenticated Ayratech users)
+// ADMIN ROUTES (authenticated Anatriello users)
 // =====================================================================
 
 // --- Supermarket Networks CRUD ---
@@ -2424,7 +2424,7 @@ router.post('/send-access', authenticate, async (req, res) => {
         senderUserId: req.userId,
         toEmail: recipient_email,
         toName: recipient_name || '',
-        subject: `Acesso ao ${portalLabel} — Ayratech`,
+        subject: `Acesso ao ${portalLabel} — Anatriello`,
         bodyHtml: `
           <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px;">
             <h2 style="color:#333;">Acesso ao ${portalLabel}</h2>
@@ -2437,7 +2437,7 @@ router.post('/send-access', authenticate, async (req, res) => {
             </p>
             <p><strong>E-mail de acesso:</strong> ${login_email || '(definido no cadastro)'}</p>
             <hr style="border:none;border-top:1px solid #eee;margin:24px 0;">
-            <p style="color:#999;font-size:12px;">Enviado por Ayratech</p>
+            <p style="color:#999;font-size:12px;">Enviado por Anatriello</p>
           </div>
         `,
         contextType: 'access_credentials',
@@ -4292,7 +4292,7 @@ router.post('/totem/register-freelance', async (req, res) => {
       }
     } catch {}
 
-    // If over limit, notify Ayratech admin for extra billing
+    // If over limit, notify Anatriello admin for extra billing
     if (isOverLimit && orgId) {
       try {
         // Log audit entry for billing

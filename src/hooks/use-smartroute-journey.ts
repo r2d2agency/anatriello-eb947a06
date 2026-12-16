@@ -51,7 +51,7 @@ export function useStopNavigate(stopId: string) {
 export function useStopCheckin(stopId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { lat?: number; lng?: number; photo?: string }) =>
+    mutationFn: (body: { lat?: number; lng?: number; accuracy?: number; photo?: string }) =>
       driverApi(`${BASE}/stops/${stopId}/checkin`, { method: 'POST', body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-stop', stopId] }),
   });
@@ -74,6 +74,31 @@ export function useStopOccurrence(stopId: string) {
       lat?: number; lng?: number; media_ids?: string[];
     }) => driverApi(`${BASE}/stops/${stopId}/occurrence`, { method: 'POST', body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-stop', stopId] }),
+  });
+}
+
+export function useOccurrenceCatalog(enabled = true) {
+  return useQuery<Array<{ code: string; label: string; require_photo: boolean; require_description: boolean }>>({
+    queryKey: ['sr-driver-occurrence-types'],
+    queryFn: () => driverApi(`${BASE}/occurrence-types`),
+    enabled,
+  });
+}
+
+export function useStopFail(stopId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { type: string; reason: string; photo?: string; lat?: number; lng?: number }) =>
+      driverApi(`${BASE}/stops/${stopId}/fail`, { method: 'POST', body }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-stop', stopId] }),
+  });
+}
+
+export function useAnswerFreezer(stopId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (has_freezer: boolean) => driverApi(`${BASE}/stops/${stopId}/freezer`, { method: 'POST', body: { has_freezer } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-stop-checklist', stopId] }),
   });
 }
 
@@ -108,7 +133,7 @@ export function useNextStop(stopId?: string) {
 
 // ============ CHECKLIST (Onda 2) ============
 export function useStopChecklist(stopId?: string) {
-  return useQuery<{ templates: any[]; items: any[] }>({
+  return useQuery<{ templates: any[]; items: any[]; ask_freezer: boolean }>({
     queryKey: ['sr-stop-checklist', stopId],
     queryFn: () => driverApi(`${BASE}/stops/${stopId}/checklist`),
     enabled: !!stopId,
@@ -130,36 +155,7 @@ export function useSaveChecklistItem(stopId: string) {
 
 export function useStopOcr(stopId: string) {
   return useMutation({
-    mutationFn: (body: { image: string; media_id?: string; model?: string }) =>
-      driverApi(`${BASE}/stops/${stopId}/ocr`, { method: 'POST', body }),
+    mutationFn: (body: { image: string }) =>
+      driverApi<{ parsed: any }>(`${BASE}/stops/${stopId}/ocr`, { method: 'POST', body }),
   });
-}
-
-// Utilidades
-export const getPos = () => new Promise<{ lat?: number; lng?: number }>((resolve) => {
-  if (!navigator.geolocation) return resolve({});
-  navigator.geolocation.getCurrentPosition(
-    (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
-    () => resolve({}),
-    { enableHighAccuracy: true, timeout: 8000 }
-  );
-});
-
-export const pickPhoto = (): Promise<string | null> => new Promise((resolve) => {
-  const input = document.createElement('input');
-  input.type = 'file'; input.accept = 'image/*'; (input as any).capture = 'environment';
-  input.onchange = () => {
-    const f = input.files?.[0];
-    if (!f) return resolve(null);
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.readAsDataURL(f);
-  };
-  input.click();
-});
-
-export function openNavLink(link?: { google: string; waze: string; preferred: string }) {
-  if (!link) return;
-  const target = link.preferred === 'waze' ? link.waze : link.google;
-  window.location.href = target;
 }

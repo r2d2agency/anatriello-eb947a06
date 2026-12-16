@@ -271,7 +271,7 @@ const AgenciesTab = () => {
         planName: contractAgency.plan_name || "Plano comercial vigente",
         contractedPromoters: Number(contractAgency.contracted_promoters || contractAgency.max_promoters || 0),
         pricePerPromoter: Number(contractAgency.price_per_promoter || 0),
-        organizationName: orgResponsible?.company_name || orgResponsible?.org_name || "Ayratech",
+        organizationName: orgResponsible?.company_name || orgResponsible?.org_name || "Anatriello",
         organizationCnpj: orgResponsible?.cnpj || "",
         organizationAddress: orgResponsible?.address || "",
         organizationCity: orgResponsible?.city || "",
@@ -320,7 +320,7 @@ const AgenciesTab = () => {
         },
       });
 
-      // Signer 2: Org responsible (Ayratech)
+      // Signer 2: Org responsible (Anatriello)
       let orgSigner: any = null;
       if (orgResponsible?.responsible_name && orgResponsible?.responsible_email && orgSignerCpf) {
         orgSigner = await api<any>(`/api/doc-signatures/${document.id}/signers`, {

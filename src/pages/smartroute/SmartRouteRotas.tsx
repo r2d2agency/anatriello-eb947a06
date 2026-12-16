@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Link } from "react-router-dom";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
@@ -110,7 +111,7 @@ export default function SmartRouteRotas() {
       <div className="space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Todas as Rotas</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Todas as Rotas <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Consulta de qualquer data. Para trocar motorista e ordem, use Rotas do Dia.</p>
           </div>
           <div className="flex gap-2 items-end">

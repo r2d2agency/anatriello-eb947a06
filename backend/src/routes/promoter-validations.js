@@ -5,7 +5,7 @@ import express from 'express';
 import pdfParse from 'pdf-parse';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
-import { loadDocValidationConfig } from './ayratech-ai.js';
+import { loadDocValidationConfig } from './anatriello-ai.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
 
 const router = express.Router();
@@ -78,7 +78,7 @@ function formatValidationMessage({ promoter, validation, status, reason, actorNa
   const score = validation?.score != null ? `\n📊 Score IA: ${Math.round(Number(validation.score))}` : '';
   const by = actorName ? `\n👤 Decisão por: ${actorName}` : '';
   const why = reason ? `\n📝 Motivo: ${reason}` : '';
-  return `🛡️ *Ayratech Access - Validação de Promotor*\n\n` +
+  return `🛡️ *Anatriello Access - Validação de Promotor*\n\n` +
     `👤 *Promotor:* ${promoter?.name || '-'}\n` +
     `📋 *CPF:* ${promoter?.cpf || '-'}\n` +
     `🏢 *Agência:* ${promoter?.agency_name || '-'}\n\n` +
@@ -548,7 +548,7 @@ export async function triggerValidation({ agency_promoter_id, rede_id, supermark
 
   // AI / hybrid mode: run AI
   const cfg = await loadDocValidationConfig();
-  if (!cfg?.apiKey || !cfg.enabled) throw new Error('IA Ayratech não configurada');
+  if (!cfg?.apiKey || !cfg.enabled) throw new Error('IA Anatriello não configurada');
 
   const insertR = await query(
     `INSERT INTO promoter_document_validations

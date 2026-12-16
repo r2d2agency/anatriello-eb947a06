@@ -4,12 +4,12 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
-import { ensureSmartRouteTables } from './smartroute.js';
+import { ensureSmartRouteTables, ensureDefaultOccurrenceTypes } from './smartroute.js';
 import {
   distanceMeters, getOperationSettings, computeCheckoutBlockers,
   logEvent, buildNavLink, effectivePodDocument,
 } from '../lib/sr-journey.js';
-import { resolveTemplatesForStop, ocrProductImage } from '../lib/sr-checklists.js';
+import { resolveTemplatesForStop, ocrProductImage, cleanProduct } from '../lib/sr-checklists.js';
 import { spDate } from '../lib/sr-route-plan.js';
 import { generatePodReceiptPDF } from '../lib/sr-pod-receipt.js';
 
@@ -23,16 +23,27 @@ const stopNavLink = (s, settings) => buildNavLink({
 
 router.use(async (req, res, next) => { try { await ensureSmartRouteTables(); next(); } catch (e) { next(e); } });
 
+// Sem localização, mantém a última conhecida no mapa do supervisor
+const setDriver = (id, status, lat, lng) => query(
+  `UPDATE smartroute_drivers SET current_status=COALESCE($2,current_status), current_lat=COALESCE($3,current_lat), current_lng=COALESCE($4,current_lng),
+     last_location_at=CASE WHEN $3::float8 IS NULL THEN last_location_at ELSE NOW() END WHERE id=$1`, [id, status ?? null, lat ?? null, lng ?? null]);
+
 const authDriver = async (req, res, next) => {
   const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Token não fornecido' });
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Entre de novo no aplicativo' });
+  let d;
   try {
-    const d = jwt.verify(h.replace('Bearer ', ''), process.env.JWT_SECRET);
-    if (d.appType !== 'smartroute_driver') return res.status(403).json({ error: 'Token inválido' });
-    req.driverId = d.driverId;
-    req.organizationId = d.organizationId;
-    next();
-  } catch { return res.status(401).json({ error: 'Token inválido' }); }
+    d = jwt.verify(h.replace('Bearer ', ''), process.env.JWT_SECRET);
+  } catch { return res.status(401).json({ error: 'Entre de novo no aplicativo' }); }
+  if (d.appType !== 'smartroute_driver') return res.status(403).json({ error: 'Token inválido' });
+  try {
+    // Motorista desativado no cadastro perde o acesso na hora, não só quando o token vence
+    const ok = await query(`SELECT 1 FROM smartroute_drivers WHERE id=$1 AND organization_id=$2 AND active`, [d.driverId, d.organizationId]);
+    if (!ok.rows[0]) return res.status(401).json({ error: 'Seu acesso foi desativado. Fale com o supervisor.' });
+  } catch (e) { return next(e); }
+  req.driverId = d.driverId;
+  req.organizationId = d.organizationId;
+  next();
 };
 
 // ============ LOGIN ============
@@ -43,13 +54,12 @@ router.post('/login', async (req, res) => {
     const cleaned = String(login).replace(/\D/g, '');
     const isCpf = cleaned.length === 11;
     const d = await query(
-      `SELECT * FROM smartroute_drivers WHERE active=true AND ${isCpf ? 'cpf=$1' : 'LOWER(email)=LOWER($1)'}`,
-      [isCpf ? cleaned : login]
+      `SELECT * FROM smartroute_drivers WHERE active=true AND ${isCpf ? "regexp_replace(cpf, '\\D', '', 'g')=$1" : 'LOWER(email)=LOWER($1)'} AND password_hash IS NOT NULL`,
+      [isCpf ? cleaned : String(login).trim()]
     );
-    const drv = d.rows[0];
-    if (!drv?.password_hash) return res.status(401).json({ error: 'Credenciais inválidas' });
-    const ok = await bcrypt.compare(password, drv.password_hash);
-    if (!ok) return res.status(401).json({ error: 'Credenciais inválidas' });
+    let drv = null;
+    for (const row of d.rows) if (await bcrypt.compare(String(password), row.password_hash)) { drv = row; break; }
+    if (!drv) return res.status(401).json({ error: 'CPF, e-mail ou senha incorretos' });
     const token = jwt.sign(
       { driverId: drv.id, organizationId: drv.organization_id, appType: 'smartroute_driver' },
       process.env.JWT_SECRET, { expiresIn: '30d' }
@@ -92,12 +102,14 @@ router.get('/routes/:id', async (req, res) => {
     const stops = await query(
       `SELECT s.*, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city,
               p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision, p.contact_name, p.contact_phone,
+              p.delivery_window, p.delivery_window_start, p.delivery_window_end, p.notes AS pdv_notes, p.has_freezer,
               o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
        LEFT JOIN smartroute_orders o ON o.id=s.order_id
        WHERE s.route_id=$1 ORDER BY s.sequence`, [req.params.id]);
-    res.json({ ...r.rows[0], stops: stops.rows });
+    // As fotos ficam no detalhe da entrega; aqui só pesariam no celular
+    res.json({ ...r.rows[0], stops: stops.rows.map(({ checkin_photo, signature_url, ...s }) => s) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -105,8 +117,8 @@ router.post('/routes/:id/start', async (req, res) => {
   try {
     const started = await query(
       `UPDATE smartroute_routes SET status='em_andamento', started_at=COALESCE(started_at,NOW()), updated_at=NOW()
-       WHERE id=$1 AND driver_id=$2 AND planned_date <= $3 RETURNING id`, [req.params.id, req.driverId, spDate()]);
-    if (!started.rows[0]) return res.status(409).json({ error: 'Esta rota ainda não pode ser iniciada. Confira a data.' });
+       WHERE id=$1 AND driver_id=$2 AND planned_date <= $3 AND status NOT IN ('concluida','cancelada') RETURNING id`, [req.params.id, req.driverId, spDate()]);
+    if (!started.rows[0]) return res.status(409).json({ error: 'Esta rota não pode ser iniciada: ou é de outro dia, ou já terminou, ou passou para outra pessoa.' });
     await query(`UPDATE smartroute_drivers SET current_status='em_rota' WHERE id=$1`, [req.driverId]);
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, event_type, event_data, lat, lng)
@@ -154,6 +166,25 @@ router.post('/journey/start', async (req, res) => {
   } catch (e) { logError('sr.driver.journey.start', e); res.status(500).json({ error: e.message }); }
 });
 
+// Toda ação em uma entrega passa por aqui: só mexe quem está com a rota, com ela iniciada e a entrega em aberto
+router.use('/stops/:id', async (req, res, next) => {
+  try {
+    const r = await query(
+      `SELECT s.status, r.status AS route_status, r.driver_id
+         FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id
+        WHERE s.id::text=$1 AND r.organization_id=$2 AND (r.planned_date <= $3 OR r.released_at IS NOT NULL)`,
+      [req.params.id, req.organizationId, spDate()]);
+    const s = r.rows[0];
+    if (!s) return res.status(404).json({ error: 'Esta entrega saiu da rota. Volte e atualize a lista.' });
+    if (s.driver_id !== req.driverId) return res.status(403).json({ error: 'Esta entrega passou para outra pessoa.' });
+    if (req.method !== 'GET') {
+      if (s.route_status !== 'em_andamento') return res.status(409).json({ error: s.route_status === 'concluida' ? 'Esta rota já foi concluída.' : 'Inicie a rota antes de mexer nas entregas.' });
+      if (['concluida', 'nao_entregue'].includes(s.status)) return res.status(409).json({ error: 'Esta entrega já foi finalizada.' });
+    }
+    next();
+  } catch (e) { next(e); }
+});
+
 router.post('/stops/:id/navigate', async (req, res) => {
   try {
     const { lat, lng } = req.body || {};
@@ -179,7 +210,7 @@ router.post('/stops/:id/navigate', async (req, res) => {
 
 router.post('/stops/:id/checkin', async (req, res) => {
   try {
-    const { lat, lng, photo } = req.body || {};
+    const { lat, lng, photo, accuracy } = req.body || {};
     const r = await query(
       `SELECT s.id, s.route_id, s.pdv_id, s.state, p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision
        FROM smartroute_route_stops s
@@ -192,13 +223,17 @@ router.post('/stops/:id/checkin', async (req, res) => {
     // Validação de distância
     let distance = null;
     let distanceOk = true;
-    // Se o mapa só achou a rua (ou nada), a distância não prova que o motorista está no lugar errado
+    // Se o mapa só achou a rua (ou nada), a distância não prova que o motorista está no lugar errado.
+    // Quando achou pelo número, costuma errar alguns quarteirões: aceita mais folga e aprende o lugar certo.
     const roughPlace = s.pdv_lat == null || s.geocode_precision === 'rua';
+    const guessed = s.geocode_precision === 'numero';
+    const max = settings.max_checkin_distance_m || 30;
+    const slack = (guessed ? Math.max(max, 500) : max) + Math.min(Math.max(Number(accuracy) || 0, 0), 100);
     if (roughPlace) {
       distanceOk = true;
     } else if (s.pdv_lat != null && s.pdv_lng != null && lat != null && lng != null) {
       distance = distanceMeters({ lat, lng }, { lat: s.pdv_lat, lng: s.pdv_lng });
-      distanceOk = distance != null && distance <= (settings.max_checkin_distance_m || 30);
+      distanceOk = distance != null && distance <= slack;
     } else if (s.pdv_lat != null && (lat == null || lng == null)) {
       distanceOk = false;
     }
@@ -208,10 +243,11 @@ router.post('/stops/:id/checkin', async (req, res) => {
         organizationId: req.organizationId, driverId: req.driverId, routeId: s.route_id, stopId: s.id,
         eventType: 'stop_checkin_denied', payload: { distance_m: distance, max: settings.max_checkin_distance_m }, lat, lng,
       });
+      if (distance == null) return res.status(422).json({ error: 'Não consegui ver onde você está. Ligue a localização do celular e tente de novo.' });
       return res.status(422).json({
-        error: 'Check-in bloqueado: você está fora do raio permitido do PDV.',
+        error: 'Você está longe do cliente.',
         distance_m: distance != null ? Math.round(distance) : null,
-        max_distance_m: settings.max_checkin_distance_m,
+        max_distance_m: Math.round(slack),
       });
     }
 
@@ -228,7 +264,7 @@ router.post('/stops/:id/checkin', async (req, res) => {
        WHERE id=$1`, [s.id, lat, lng, photo || null, distance, distanceOk]);
 
     // A primeira visita ensina onde o cliente fica de verdade
-    if (roughPlace && lat != null && lng != null) {
+    if ((roughPlace || guessed) && lat != null && lng != null) {
       await query(`UPDATE smartroute_pdvs SET lat=$2, lng=$3, geocode_precision='visita' WHERE id=$1`, [s.pdv_id, lat, lng]);
     }
 
@@ -239,8 +275,7 @@ router.post('/stops/:id/checkin', async (req, res) => {
         [req.organizationId, s.id, photo, lat, lng]);
     }
 
-    await query(`UPDATE smartroute_drivers SET current_status='em_pdv', current_lat=$2, current_lng=$3, last_location_at=NOW() WHERE id=$1`,
-      [req.driverId, lat, lng]);
+    await setDriver(req.driverId, 'em_pdv', lat, lng);
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, stop_id, event_type, lat, lng)
        VALUES ($1,$2,$3,$4,'stop_checkin',$5,$6)`,
@@ -264,6 +299,33 @@ router.post('/stops/:id/media', async (req, res) => {
       [req.organizationId, req.params.id, kind, url, lat ?? null, lng ?? null,
         JSON.stringify(metadata || {})]);
     res.json(r.rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Tipos configurados pelo supervisor em Ocorrências & SLA
+router.get('/occurrence-types', async (req, res) => {
+  try {
+    await ensureDefaultOccurrenceTypes(req.organizationId);
+    const r = await query(
+      `SELECT code, label, require_photo, require_description FROM smartroute_occurrence_types
+        WHERE organization_id=$1 AND active ORDER BY label`, [req.organizationId]);
+    res.json(r.rows);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Freezer: o motorista responde na primeira visita e o sistema guarda
+router.post('/stops/:id/freezer', async (req, res) => {
+  try {
+    const v = req.body?.has_freezer;
+    if (typeof v !== 'boolean') return res.status(400).json({ error: 'Responda sim ou não' });
+    const r = await query(
+      `UPDATE smartroute_pdvs p SET has_freezer=$2, updated_at=NOW() FROM smartroute_route_stops s
+        WHERE s.id=$1 AND p.id=s.pdv_id AND p.has_freezer IS NULL RETURNING p.id, s.route_id`, [req.params.id, v]);
+    if (r.rows[0]) {
+      await logEvent({ organizationId: req.organizationId, driverId: req.driverId, routeId: r.rows[0].route_id, stopId: req.params.id,
+        eventType: 'freezer_informed', payload: { has_freezer: v } });
+    }
+    res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -339,8 +401,8 @@ router.get('/stops/:id/next', async (req, res) => {
               p.city AS pdv_city, p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
-       WHERE s.route_id=$1 AND s.status='pendente' AND s.sequence > $2
-       ORDER BY s.sequence LIMIT 1`, [c.route_id, c.sequence]);
+       WHERE s.route_id=$1 AND s.status NOT IN ('concluida','nao_entregue') AND s.id<>$3
+       ORDER BY (s.sequence > $2) DESC, s.sequence LIMIT 1`, [c.route_id, c.sequence, req.params.id]);
     if (!nxt.rows[0]) return res.json({ done: true });
     const settings = await getOperationSettings(req.organizationId);
     const s = nxt.rows[0];
@@ -355,13 +417,14 @@ router.get('/stops/:id/next', async (req, res) => {
 // ============ CHECKLIST + OCR (Onda 2) ============
 router.get('/stops/:id/checklist', async (req, res) => {
   try {
-    const { templates, items } = await resolveTemplatesForStop(req.params.id, req.organizationId);
+    const { templates, items, ask_freezer } = await resolveTemplatesForStop(req.params.id, req.organizationId);
     const responses = await query(
       `SELECT * FROM smartroute_stop_checklist_responses WHERE stop_id=$1`, [req.params.id]
     );
     const byItem = new Map(responses.rows.map((r) => [r.item_id, r]));
     res.json({
       templates,
+      ask_freezer,
       items: items.map((it) => ({ ...it, response: byItem.get(it.id) || null })),
     });
   } catch (e) { logError('sr.driver.checklist.get', e); res.status(500).json({ error: e.message }); }
@@ -369,12 +432,18 @@ router.get('/stops/:id/checklist', async (req, res) => {
 
 router.post('/stops/:id/checklist/items/:itemId', async (req, res) => {
   try {
-    const { value, media_ids, ocr_json, lat, lng } = req.body || {};
+    const { media_ids, ocr_json, lat, lng } = req.body || {};
+    let { value } = req.body || {};
     const it = await query(
-      `SELECT template_id, required, field_type, label FROM smartroute_checklist_template_items WHERE id=$1`,
-      [req.params.itemId]
+      `SELECT i.template_id, i.required, i.field_type, i.label FROM smartroute_checklist_template_items i
+         JOIN smartroute_checklist_templates t ON t.id=i.template_id WHERE i.id=$1 AND t.organization_id=$2`,
+      [req.params.itemId, req.organizationId]
     );
     if (!it.rows[0]) return res.status(404).json({ error: 'Item não encontrado' });
+    if (it.rows[0].field_type === 'ocr') {
+      if (!value?.url) return res.status(400).json({ error: 'Tire a foto do produto' });
+      value = { url: value.url, ...cleanProduct(value) };
+    }
     const r = await query(
       `INSERT INTO smartroute_stop_checklist_responses
          (stop_id, template_id, item_id, value, media_ids, ocr_json, lat, lng, answered_at)
@@ -403,26 +472,22 @@ router.post('/stops/:id/checklist/items/:itemId', async (req, res) => {
 
 router.post('/stops/:id/ocr', async (req, res) => {
   try {
-    const { image, media_id, model } = req.body || {};
-    if (!image) return res.status(400).json({ error: 'image (data URL) obrigatório' });
-    const parsed = await ocrProductImage(image, { model });
-    const r = await query(
+    const { image } = req.body || {};
+    if (!image) return res.status(400).json({ error: 'Tire a foto do produto' });
+    const parsed = await ocrProductImage(image);
+    await query(
       `INSERT INTO smartroute_stop_ocr_results
-         (organization_id, stop_id, media_id, product, brand, code, ean, batch,
-          manufactured_at, expires_at, confidence, raw_json)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-      [req.organizationId, req.params.id, media_id || null,
-        parsed.product || null, parsed.brand || null, parsed.code || null,
-        parsed.ean || null, parsed.batch || null,
-        parsed.manufactured_at || null, parsed.expires_at || null,
-        parsed.confidence ?? null, JSON.stringify(parsed)]
+         (organization_id, stop_id, product, brand, code, ean, batch, manufactured_at, expires_at, confidence, raw_json)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [req.organizationId, req.params.id, parsed.product, parsed.brand, parsed.code, parsed.ean, parsed.batch,
+        parsed.manufactured_at, parsed.expires_at, parsed.confidence, JSON.stringify(parsed)]
     );
     await logEvent({
       organizationId: req.organizationId, driverId: req.driverId, stopId: req.params.id,
-      eventType: 'ocr_extracted', payload: { model, confidence: parsed.confidence },
+      eventType: 'ocr_extracted', payload: { confidence: parsed.confidence },
     });
-    res.json({ ok: true, result: r.rows[0], parsed });
-  } catch (e) { logError('sr.driver.ocr', e); res.status(500).json({ error: e.message }); }
+    res.json({ parsed });
+  } catch (e) { logError('sr.driver.ocr', e); res.status(503).json({ error: 'A leitura automática não funcionou agora' }); }
 });
 
 router.post('/stops/:id/checkout', async (req, res) => {
@@ -469,7 +534,7 @@ router.post('/stops/:id/checkout', async (req, res) => {
              duration_ms = CASE WHEN checkin_at IS NOT NULL
                THEN EXTRACT(EPOCH FROM (NOW() - checkin_at))*1000 ELSE duration_ms END,
              updated_at=NOW()
-       WHERE id=$1 RETURNING route_id, order_id, duration_ms`,
+       WHERE id=$1 AND status NOT IN ('concluida','nao_entregue') RETURNING route_id, order_id, duration_ms`,
       [req.params.id, lat, lng, signature_url || null, receiver_name || null, notes || null]);
     if (!s.rows[0]) return res.status(404).json({ error: 'not found' });
 
@@ -480,9 +545,7 @@ router.post('/stops/:id/checkout', async (req, res) => {
       `UPDATE smartroute_routes SET completed_stops = (
          SELECT COUNT(*) FROM smartroute_route_stops WHERE route_id=$1 AND status='concluida'
        ), updated_at=NOW() WHERE id=$1`, [s.rows[0].route_id]);
-    await query(`UPDATE smartroute_drivers SET current_status='em_rota',
-       current_lat=$2, current_lng=$3, last_location_at=NOW() WHERE id=$1`,
-      [req.driverId, lat, lng]);
+    await setDriver(req.driverId, 'em_rota', lat, lng);
 
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, stop_id, event_type, lat, lng)
@@ -518,6 +581,7 @@ router.get('/stops/:id', async (req, res) => {
     const r = await query(
       `SELECT s.*, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city,
               p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision, p.contact_name, p.contact_phone,
+              p.delivery_window, p.delivery_window_start, p.delivery_window_end, p.notes AS pdv_notes, p.has_freezer,
               o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes,
               r.code AS route_code, r.status AS route_status,
               r.pod_require_document AS route_pod_require_document
@@ -550,27 +614,47 @@ router.get('/stops/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Não entregue: encerra a parada e abre uma ocorrência para o supervisor
 router.post('/stops/:id/fail', async (req, res) => {
   try {
-    const { reason, lat, lng } = req.body || {};
+    const { type, reason, lat, lng, photo } = req.body || {};
+    const text = String(reason || '').trim();
+    if (!text) return res.status(400).json({ error: 'Conte por que não entregou' });
     const s = await query(
-      `UPDATE smartroute_route_stops SET status='nao_entregue', departed_at=NOW(), notes=$2, updated_at=NOW()
-       WHERE id=$1 RETURNING route_id, order_id`, [req.params.id, reason]);
-    if (s.rows[0]?.order_id) await query(`UPDATE smartroute_orders SET status='devolvido' WHERE id=$1`, [s.rows[0].order_id]);
+      `UPDATE smartroute_route_stops SET status='nao_entregue', state='EXCEPTION', departed_at=NOW(), checkout_at=NOW(),
+              checkout_lat=$3, checkout_lng=$4, notes=$2, updated_at=NOW()
+       WHERE id=$1 AND status NOT IN ('concluida','nao_entregue') RETURNING route_id, order_id`, [req.params.id, text, lat ?? null, lng ?? null]);
+    if (!s.rows[0]) return res.status(409).json({ error: 'Esta entrega já foi finalizada.' });
+    if (s.rows[0].order_id) await query(`UPDATE smartroute_orders SET status='devolvido', updated_at=NOW() WHERE id=$1`, [s.rows[0].order_id]);
+    const media = photo ? await query(
+      `INSERT INTO smartroute_stop_media (organization_id, stop_id, kind, url, lat, lng) VALUES ($1,$2,'photo',$3,$4,$5) RETURNING id`,
+      [req.organizationId, req.params.id, photo, lat ?? null, lng ?? null]) : { rows: [] };
+    await ensureDefaultOccurrenceTypes(req.organizationId);
+    await query(
+      `INSERT INTO smartroute_stop_occurrences (organization_id, stop_id, driver_id, type, code, description, severity, lat, lng, media_ids, sla_target_min, sla_deadline_at, status)
+       SELECT $1,$2,$3,x.code,x.code,$5,COALESCE(t.severity,'medium'),$6,$7,$8,t.sla_target_min,NOW() + make_interval(mins => t.sla_target_min),'aberta'
+         FROM (SELECT $4::text AS code) x LEFT JOIN smartroute_occurrence_types t ON t.organization_id=$1 AND t.code=x.code`,
+      [req.organizationId, req.params.id, req.driverId, type || 'outro', `Não entregue: ${text}`, lat ?? null, lng ?? null, media.rows.map((m) => m.id)]);
+    await setDriver(req.driverId, 'em_rota', lat, lng);
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, stop_id, event_type, event_data, lat, lng)
        VALUES ($1,$2,$3,$4,'stop_failed',$5,$6,$7)`,
-      [req.organizationId, s.rows[0].route_id, req.driverId, req.params.id, JSON.stringify({ reason }), lat, lng]);
+      [req.organizationId, s.rows[0].route_id, req.driverId, req.params.id, JSON.stringify({ reason: text }), lat, lng]);
+    await logEvent({ organizationId: req.organizationId, driverId: req.driverId, routeId: s.rows[0].route_id, stopId: req.params.id,
+      eventType: 'stop_failed', payload: { reason: text }, lat, lng });
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logError('sr.driver.fail', e); res.status(500).json({ error: e.message }); }
 });
 
 router.post('/routes/:id/finish', async (req, res) => {
   try {
-    await query(
-      `UPDATE smartroute_routes SET status='concluida', ended_at=NOW(), updated_at=NOW()
-       WHERE id=$1 AND driver_id=$2`, [req.params.id, req.driverId]);
-    await query(`UPDATE smartroute_drivers SET current_status='disponivel' WHERE id=$1`, [req.driverId]);
+    const r = await query(
+      `UPDATE smartroute_routes r SET status='concluida', ended_at=COALESCE(ended_at,NOW()), updated_at=NOW()
+       WHERE id=$1 AND driver_id=$2 AND status='em_andamento'
+         AND NOT EXISTS (SELECT 1 FROM smartroute_route_stops s WHERE s.route_id=r.id AND s.status NOT IN ('concluida','nao_entregue'))
+       RETURNING id`, [req.params.id, req.driverId]);
+    if (!r.rows[0]) return res.status(409).json({ error: 'Ainda há entrega em aberto nesta rota.' });
+    await setDriver(req.driverId, 'disponivel');
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, event_type)
        VALUES ($1,$2,$3,'route_finished')`, [req.organizationId, req.params.id, req.driverId]);
@@ -578,119 +662,18 @@ router.post('/routes/:id/finish', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Haversine in km
-function distKm(a, b) {
-  const R = 6371, toRad = (x) => (x * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
-}
-
 router.post('/location', async (req, res) => {
   try {
-    const { lat, lng, status } = req.body || {};
-    await query(
-      `UPDATE smartroute_drivers SET current_lat=$2, current_lng=$3, last_location_at=NOW(),
-        current_status=COALESCE($4,current_status) WHERE id=$1`,
-      [req.driverId, lat, lng, status]);
-
-    // Geofence deviation check — active route + next pending stop, alert if > 5km
-    if (lat != null && lng != null) {
-      try {
-        const rr = await query(
-          `SELECT r.id AS route_id, s.pdv_lat, s.pdv_lng FROM smartroute_routes r
-           JOIN smartroute_route_stops s ON s.route_id=r.id
-           LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
-           WHERE r.driver_id=$1 AND r.status='em_andamento' AND s.status='pendente'
-             AND p.lat IS NOT NULL AND p.lng IS NOT NULL
-           ORDER BY s.sequence LIMIT 1`, [req.driverId]);
-        // pdv_lat/lng aren't projected above from stops; fetch via join fix
-        const rr2 = await query(
-          `SELECT r.id AS route_id, p.lat AS pdv_lat, p.lng AS pdv_lng
-           FROM smartroute_routes r
-           JOIN smartroute_route_stops s ON s.route_id=r.id
-           JOIN smartroute_pdvs p ON p.id=s.pdv_id
-           WHERE r.driver_id=$1 AND r.status='em_andamento' AND s.status='pendente'
-           ORDER BY s.sequence LIMIT 1`, [req.driverId]);
-        const nxt = rr2.rows[0];
-        if (nxt) {
-          const km = distKm({ lat, lng }, { lat: nxt.pdv_lat, lng: nxt.pdv_lng });
-          if (km > 5) {
-            await query(`CREATE TABLE IF NOT EXISTS smartroute_alerts (
-              id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL,
-              route_id UUID, driver_id UUID, severity TEXT DEFAULT 'medium',
-              type TEXT NOT NULL, title TEXT NOT NULL, message TEXT,
-              dedupe_key TEXT UNIQUE, resolved BOOLEAN DEFAULT false, created_at TIMESTAMPTZ DEFAULT NOW())`);
-            const day = new Date().toISOString().slice(0, 10);
-            const dedupe = `geofence:${nxt.route_id}:${day}`;
-            await query(
-              `INSERT INTO smartroute_alerts (organization_id, route_id, driver_id, severity, type, title, message, dedupe_key)
-               VALUES ($1,$2,$3,'high','route_deviation',$4,$5,$6) ON CONFLICT (dedupe_key) DO NOTHING`,
-              [req.organizationId, nxt.route_id, req.driverId,
-               'Desvio de rota detectado', `Motorista a ${km.toFixed(1)}km da próxima parada`, dedupe]);
-          }
-        }
-      } catch { /* silent */ }
-    }
+    const { lat, lng } = req.body || {};
+    if (lat == null || lng == null) return res.status(400).json({ error: 'Localização vazia' });
+    await setDriver(req.driverId, null, lat, lng);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ============================================================
-// Bottom-nav features: Ponto (timeclock), Avarias, Devoluções
+// Ponto, avarias e devoluções
 // ============================================================
-async function ensureDriverOpsTables() {
-  await query(`
-    CREATE TABLE IF NOT EXISTS smartroute_driver_timeclock (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      organization_id UUID NOT NULL,
-      driver_id UUID NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('entrada','pausa','retorno','saida')),
-      punched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
-      photo_url TEXT, notes TEXT,
-      created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS idx_srdt_driver_day ON smartroute_driver_timeclock(driver_id, punched_at);
-
-    CREATE TABLE IF NOT EXISTS smartroute_cargo_damages (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      organization_id UUID NOT NULL,
-      driver_id UUID NOT NULL,
-      route_id UUID, stop_id UUID,
-      damage_type TEXT NOT NULL,
-      severity TEXT NOT NULL DEFAULT 'media',
-      description TEXT,
-      photos JSONB DEFAULT '[]'::jsonb,
-      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
-      status TEXT NOT NULL DEFAULT 'aberto',
-      created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS idx_srcd_driver ON smartroute_cargo_damages(driver_id, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_srcd_org ON smartroute_cargo_damages(organization_id, created_at DESC);
-
-    CREATE TABLE IF NOT EXISTS smartroute_delivery_returns (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      organization_id UUID NOT NULL,
-      driver_id UUID NOT NULL,
-      route_id UUID, stop_id UUID,
-      reason TEXT NOT NULL,
-      items JSONB DEFAULT '[]'::jsonb,
-      photos JSONB DEFAULT '[]'::jsonb,
-      receiver_name TEXT,
-      lat DOUBLE PRECISION, lng DOUBLE PRECISION,
-      status TEXT NOT NULL DEFAULT 'registrada',
-      created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS idx_srdr_driver ON smartroute_delivery_returns(driver_id, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_srdr_org ON smartroute_delivery_returns(organization_id, created_at DESC);
-  `);
-}
-let _driverOpsReady = false;
-router.use(async (_req, _res, next) => {
-  try { if (!_driverOpsReady) { await ensureDriverOpsTables(); _driverOpsReady = true; } next(); }
-  catch (e) { next(e); }
-});
 
 // -------- Timeclock --------
 router.post('/timeclock/punch', async (req, res) => {
@@ -698,6 +681,10 @@ router.post('/timeclock/punch', async (req, res) => {
     const { kind, lat, lng, photo_url, notes } = req.body || {};
     if (!['entrada','pausa','retorno','saida'].includes(kind))
       return res.status(400).json({ error: 'kind inválido' });
+    const last = await query(
+      `SELECT kind FROM smartroute_driver_timeclock
+        WHERE driver_id=$1 AND (punched_at AT TIME ZONE 'America/Sao_Paulo')::date=$2::date ORDER BY punched_at DESC LIMIT 1`, [req.driverId, spDate()]);
+    if (last.rows[0]?.kind === kind) return res.status(409).json({ error: 'Esse registro já foi feito.' });
     const r = await query(
       `INSERT INTO smartroute_driver_timeclock (organization_id, driver_id, kind, lat, lng, photo_url, notes)
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
@@ -719,8 +706,8 @@ router.get('/timeclock/today', async (req, res) => {
   try {
     const r = await query(
       `SELECT * FROM smartroute_driver_timeclock
-       WHERE driver_id=$1 AND punched_at::date = (NOW() AT TIME ZONE 'America/Sao_Paulo')::date
-       ORDER BY punched_at`, [req.driverId]);
+       WHERE driver_id=$1 AND (punched_at AT TIME ZONE 'America/Sao_Paulo')::date = $2::date
+       ORDER BY punched_at`, [req.driverId, spDate()]);
     res.json(r.rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -793,20 +780,25 @@ router.get('/returns/mine', async (req, res) => {
 // -------- Consolidated history --------
 router.get('/history', async (req, res) => {
   try {
-    const [tc, dm, rt] = await Promise.all([
+    const [en, tc, dm, rt] = await Promise.all([
+      query(`SELECT s.id, 'entrega'::text AS kind, CASE s.status WHEN 'concluida' THEN 'entregue' ELSE 'não entregue' END AS subtype,
+                    s.checkout_at AS at, p.name AS description
+             FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
+             WHERE r.driver_id=$1 AND s.status IN ('concluida','nao_entregue') AND s.checkout_at IS NOT NULL
+             ORDER BY s.checkout_at DESC LIMIT 60`, [req.driverId]),
       query(`SELECT id, 'ponto'::text AS kind, kind AS subtype, punched_at AS at, NULL::text AS description
              FROM smartroute_driver_timeclock WHERE driver_id=$1
              ORDER BY punched_at DESC LIMIT 30`, [req.driverId]),
       query(`SELECT id, 'avaria'::text AS kind, damage_type AS subtype, created_at AS at, description
              FROM smartroute_cargo_damages WHERE driver_id=$1
              ORDER BY created_at DESC LIMIT 30`, [req.driverId]),
-      query(`SELECT id, 'devolucao'::text AS kind, reason AS subtype, created_at AS at, reason AS description
+      query(`SELECT id, 'devolucao'::text AS kind, reason AS subtype, created_at AS at, NULL::text AS description
              FROM smartroute_delivery_returns WHERE driver_id=$1
              ORDER BY created_at DESC LIMIT 30`, [req.driverId]),
     ]);
-    const all = [...tc.rows, ...dm.rows, ...rt.rows]
+    const all = [...en.rows, ...tc.rows, ...dm.rows, ...rt.rows]
       .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())
-      .slice(0, 60);
+      .slice(0, 100);
     res.json(all);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });

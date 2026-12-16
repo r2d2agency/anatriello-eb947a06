@@ -7,7 +7,6 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { API_URL } from "@/lib/api";
 import { toast } from "sonner";
-import ayratechLogo from "@/assets/ayratech-logo.jpg";
 import {
   Menu, X, Loader2, ArrowRight, CheckCircle2,
   Smartphone, Brain, MessageSquare, BarChart3,
@@ -80,7 +79,7 @@ function Hero({ onCta }: { onCta: () => void }) {
       <div className="mx-auto max-w-6xl px-6 text-center relative z-10">
         <Reveal>
           <div className="flex justify-center mb-8">
-            <img src={ayratechLogo} alt="Anatriello Gestão" className="h-28 md:h-36 rounded-2xl shadow-2xl shadow-violet-500/20" />
+            <img src="/icons/icon-512.png" alt="Anatriello Gestão" className="h-28 md:h-36 rounded-2xl shadow-2xl shadow-violet-500/20" />
           </div>
         </Reveal>
 

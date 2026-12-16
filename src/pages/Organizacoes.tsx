@@ -769,7 +769,7 @@ export default function Organizacoes() {
                     onChange={(e) => setNewOrgSlug(e.target.value)}
                   />
                   <p className="text-xs text-muted-foreground">
-                    Usado na URL: ayratech.app/{newOrgSlug || 'slug'}
+                    Usado na URL: anatriello.r2d2.agency/{newOrgSlug || 'slug'}
                   </p>
                 </div>
               </div>

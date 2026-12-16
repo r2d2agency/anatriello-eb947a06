@@ -107,7 +107,7 @@ import MaintenancePage from "./pages/MaintenancePage";
 import SupermarketLandingPage from "./pages/SupermarketLandingPage";
 import TotemAccess from "./pages/TotemAccess";
 import AccessControlAdmin from "./pages/AccessControlAdmin";
-import AyratechAIConfig from "./pages/admin/AyratechAIConfig";
+import AnatrielloAIConfig from "./pages/admin/AnatrielloAIConfig";
 import { AgencyAuthProvider } from "./contexts/AgencyAuthContext";
 import AgencyLogin from "./pages/agency/AgencyLogin";
 import AgencyLayout from "./pages/agency/AgencyLayout";
@@ -367,7 +367,7 @@ const App = () => (
             <Route path="/cobranca" element={<ProtectedRoute><Cobranca /></ProtectedRoute>} />
             <Route path="/organizacoes" element={<ProtectedRoute><Organizacoes /></ProtectedRoute>} />
             <Route path="/admin" element={<ProtectedRoute><Admin /></ProtectedRoute>} />
-            <Route path="/admin/ayratech-ai" element={<ProtectedRoute><AyratechAIConfig /></ProtectedRoute>} />
+            <Route path="/admin/anatriello-ai" element={<ProtectedRoute><AnatrielloAIConfig /></ProtectedRoute>} />
             <Route path="/admin/access-control/dashboard" element={<ProtectedRoute><AccessControlDashboard /></ProtectedRoute>} />
             <Route path="/admin/meta-saas" element={<ProtectedRoute><AdminMetaSaas /></ProtectedRoute>} />
             <Route path="/conectar-meta" element={<ProtectedRoute><MetaConnect /></ProtectedRoute>} />
@@ -513,7 +513,7 @@ const App = () => (
               <Route path="auditoria" element={<NetworkAudit />} />
               <Route path="configuracoes" element={<NetworkSettings />} />
             </Route>
-            {/* External Promoter PWA (agencies without Ayratech) */}
+            {/* External Promoter PWA (agencies without Anatriello) */}
             <Route path="/p" element={<PromoterAppAuthProvider><PromoterAppHome /></PromoterAppAuthProvider>} />
             <Route path="/p/login" element={<PromoterAppAuthProvider><PromoterAppLogin /></PromoterAppAuthProvider>} />
             <Route path="/p/home" element={<PromoterAppAuthProvider><PromoterAppHome /></PromoterAppAuthProvider>} />
@@ -556,7 +556,7 @@ const App = () => (
 
 
 
-            {/* Ayratech Access (Access Only App) */}
+            {/* Anatriello Access (Access Only App) */}
             <Route path="/acesso/promotor/login" element={<AccessLogin />} />
             <Route path="/acesso/promotor/home" element={<AccessOnlyHome />} />
             {/* SmartRoute AI - Admin */}

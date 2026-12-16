@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Navigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -52,7 +53,7 @@ export default function EntregadorDevolucao() {
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
 
-  const addPhoto = async () => { const p = await pickPhoto(); if (p) setPhotos((prev) => [...prev, p]); };
+  const addPhoto = async () => { try { const p = await pickPhoto(); if (p) setPhotos((prev) => [...prev, p]); } catch (e: any) { toast.error(e.message); } };
   const updItem = (i: number, patch: Partial<Item>) => setItems((prev) => prev.map((x, j) => j === i ? { ...x, ...patch } : x));
 
   const submit = async () => {
@@ -81,6 +82,7 @@ export default function EntregadorDevolucao() {
         <div className="flex items-center gap-3">
           <RotateCcw className="w-6 h-6" />
           <div><div className="text-sm opacity-80">Registrar</div><div className="font-bold">Devolução</div></div>
+          <ScreenInfo className="ml-auto text-white hover:bg-white/10" />
         </div>
       </div>
 

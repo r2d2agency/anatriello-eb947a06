@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -72,7 +73,7 @@ export default function SmartRouteMotoristas() {
       <div className="space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><Users2 className="w-6 h-6" /> Motoristas</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><Users2 className="w-6 h-6" /> Motoristas <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Cadastro e acesso ao app do entregador.</p>
           </div>
           <div className="flex gap-2">

@@ -9,7 +9,7 @@ export const FIELD_TYPES = [
   { v: 'number', l: 'Número' },
   { v: 'temperature', l: 'Temperatura' },
   { v: 'stock_count', l: 'Contagem de estoque' },
-  { v: 'ocr', l: 'OCR (foto do produto)' },
+  { v: 'ocr', l: 'Foto do produto (IA lê lote e validade)' },
   { v: 'qr', l: 'QR Code' },
   { v: 'barcode', l: 'Código de barras' },
   { v: 'signature', l: 'Assinatura' },
@@ -41,6 +41,26 @@ export function useSaveChecklistTemplate() {
       ? api(`/api/smartroute/checklist-templates/${t.id}`, { method: 'PUT', body: t })
       : api(`/api/smartroute/checklist-templates`, { method: 'POST', body: t }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-checklist-templates'] }),
+  });
+}
+
+export function useCreateFreezerChecklist() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api<any>('/api/smartroute/checklist-templates/freezer', { method: 'POST' }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sr-checklist-templates'] });
+      qc.invalidateQueries({ queryKey: ['sr-checklist-assignments'] });
+    },
+  });
+}
+
+export function useSetPdvFreezer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, has_freezer }: { id: string; has_freezer: boolean | null }) =>
+      api(`/api/smartroute/pdvs/${id}/freezer`, { method: 'PUT', body: { has_freezer } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-pdvs'] }),
   });
 }
 

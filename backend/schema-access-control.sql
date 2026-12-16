@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS supermarket_units (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   network_id UUID REFERENCES supermarket_networks(id) ON DELETE SET NULL,
-  pdv_id UUID REFERENCES pdvs(id) ON DELETE SET NULL, -- vínculo com PDV existente do Ayratech
+  pdv_id UUID REFERENCES pdvs(id) ON DELETE SET NULL, -- vínculo com PDV existente do Anatriello
   name VARCHAR(255) NOT NULL,
   cnpj VARCHAR(20),
   address TEXT,

@@ -136,11 +136,9 @@ export async function computeCheckoutBlockers(stopId, organizationId) {
   }
 
   // Itens obrigatórios do checklist configurável
-  try {
-    const { getPendingRequiredItems } = await import('./sr-checklists.js');
-    const pending = await getPendingRequiredItems(stopId, organizationId);
-    for (const label of pending) blockers.push(`Checklist: ${label}`);
-  } catch { /* silent */ }
+  const { getPendingRequiredItems } = await import('./sr-checklists.js');
+  const pending = await getPendingRequiredItems(stopId, organizationId);
+  for (const label of pending) blockers.push(`Checklist: ${label}`);
 
   return blockers;
 }

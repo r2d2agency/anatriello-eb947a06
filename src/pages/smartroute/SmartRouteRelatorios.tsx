@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -104,7 +105,7 @@ export default function SmartRouteRelatorios() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-end gap-3">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><BarChart3 className="w-6 h-6" /> Relatórios & BI</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><BarChart3 className="w-6 h-6" /> Relatórios & BI <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">SLA, heatmap e indicadores operacionais.</p>
           </div>
           <div className="ml-auto flex items-end gap-2">

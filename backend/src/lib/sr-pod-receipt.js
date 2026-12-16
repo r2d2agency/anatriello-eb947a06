@@ -25,7 +25,7 @@ export async function generatePodReceiptPDF(stopId) {
      LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
      LEFT JOIN smartroute_orders o ON o.id=s.order_id
      LEFT JOIN smartroute_routes rt ON rt.id=s.route_id
-     LEFT JOIN organizations org ON org.id=s.organization_id
+     LEFT JOIN organizations org ON org.id=rt.organization_id
      WHERE s.id=$1`, [stopId]
   );
   const s = r.rows[0];
@@ -44,7 +44,7 @@ export async function generatePodReceiptPDF(stopId) {
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
   const draw = (t, x, y, o = {}) =>
-    page.drawText(String(t ?? ''), { x, y, size: o.size || 10, font: o.bold ? bold : font, color: o.color || rgb(0, 0, 0) });
+    page.drawText(String(t ?? '').replace(/[^\x20-\x7E\xA0-\xFF]/g, ' '), { x, y, size: o.size || 10, font: o.bold ? bold : font, color: o.color || rgb(0, 0, 0) });
 
   let y = 800;
   draw('COMPROVANTE DE ENTREGA (POD)', 40, y, { bold: true, size: 14 }); y -= 22;
@@ -57,8 +57,7 @@ export async function generatePodReceiptPDF(stopId) {
   draw('Endereço:', 40, y, { bold: true }); draw(`${s.pdv_address || ''} - ${s.pdv_city || ''}`, 110, y); y -= 20;
 
   const dt = s.checkout_at ? new Date(s.checkout_at) : new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const when = `${pad(dt.getDate())}/${pad(dt.getMonth() + 1)}/${dt.getFullYear()} ${pad(dt.getHours())}:${pad(dt.getMinutes())} (GMT-3)`;
+  const when = `${dt.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' })} (horário de Brasília)`;
   draw('Data/Hora da entrega:', 40, y, { bold: true }); draw(when, 175, y); y -= 20;
 
   draw('Recebido por:', 40, y, { bold: true }); draw(s.receiver_name || '-', 130, y); y -= 14;

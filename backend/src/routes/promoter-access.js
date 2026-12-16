@@ -1,7 +1,7 @@
 // =============================================================================
 // External Promoter Access Portal
 //
-// Two flows for external companies that don't use Ayratech:
+// Two flows for external companies that don't use Anatriello:
 //   1) Public agency self-signup -> Network approval -> creates agency + login
 //   2) Promoter PWA: login (CPF+password) -> scan FIXED PDV QR ->
 //      validations (docs, schedule window, GPS) -> check-in / check-out

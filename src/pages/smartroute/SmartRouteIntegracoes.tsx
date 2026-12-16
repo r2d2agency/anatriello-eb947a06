@@ -1,4 +1,5 @@
 import { MainLayout } from "@/components/layout/MainLayout";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,7 +39,7 @@ export default function SmartRouteIntegracoes() {
     <MainLayout>
       <div className="space-y-6 max-w-4xl">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2"><Webhook className="w-6 h-6" /> Integrações</h1>
+          <h1 className="text-2xl font-bold flex items-center gap-2"><Webhook className="w-6 h-6" /> Integrações <ScreenInfo /></h1>
           <p className="text-sm text-muted-foreground">Importe pedidos do seu ERP diretamente para o SmartRoute.</p>
         </div>
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -10,12 +11,12 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ClipboardList, Plus, Trash2, Pencil, ArrowUp, ArrowDown, Save, Target } from "lucide-react";
+import { ClipboardList, Refrigerator, Plus, Trash2, Pencil, ArrowUp, ArrowDown, Save, Target } from "lucide-react";
 import { toast } from "sonner";
 import {
   useChecklistTemplates, useChecklistTemplate, useSaveChecklistTemplate, useDeleteChecklistTemplate,
   useSaveChecklistItems, useChecklistAssignments, useSaveChecklistAssignment,
-  useDeleteChecklistAssignment, FIELD_TYPES,
+  useDeleteChecklistAssignment, useCreateFreezerChecklist, FIELD_TYPES,
 } from "@/hooks/use-smartroute-checklists";
 
 function TemplatesPanel({ selectedId, onSelect }: { selectedId?: string; onSelect: (id: string) => void }) {
@@ -28,7 +29,7 @@ function TemplatesPanel({ selectedId, onSelect }: { selectedId?: string; onSelec
   const submit = async () => {
     if (!form.name?.trim()) return toast.error("Nome obrigatório");
     const r: any = await save.mutateAsync(form);
-    toast.success("Template salvo");
+    toast.success("Checklist salvo");
     setOpen(false); setForm({});
     if (r?.id) onSelect(r.id);
   };
@@ -36,7 +37,7 @@ function TemplatesPanel({ selectedId, onSelect }: { selectedId?: string; onSelec
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
-        <CardTitle className="text-base">Templates</CardTitle>
+        <CardTitle className="text-base">Checklists</CardTitle>
         <Button size="sm" onClick={() => { setForm({}); setOpen(true); }}><Plus className="w-4 h-4 mr-1" /> Novo</Button>
       </CardHeader>
       <CardContent className="space-y-1">
@@ -49,18 +50,18 @@ function TemplatesPanel({ selectedId, onSelect }: { selectedId?: string; onSelec
             </div>
             <div className="flex gap-1">
               <Badge variant={t.active ? "default" : "secondary"}>{t.active ? "Ativo" : "Inativo"}</Badge>
-              <Button size="icon" variant="ghost" onClick={(e) => { e.stopPropagation(); if (confirm("Excluir template?")) del.mutate(t.id); }}>
+              <Button size="icon" variant="ghost" onClick={(e) => { e.stopPropagation(); if (confirm("Excluir este checklist?")) del.mutate(t.id); }}>
                 <Trash2 className="w-3 h-3 text-red-500" />
               </Button>
             </div>
           </button>
         ))}
-        {!data.length && <div className="text-xs text-muted-foreground text-center py-4">Nenhum template criado.</div>}
+        {!data.length && <div className="text-xs text-muted-foreground text-center py-4">Nenhum checklist criado.</div>}
       </CardContent>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Novo template de checklist</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Novo checklist</DialogTitle></DialogHeader>
           <div className="space-y-3">
             <div><Label>Nome*</Label><Input value={form.name || ""} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
             <div><Label>Descrição</Label><Textarea rows={2} value={form.description || ""} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
@@ -77,7 +78,7 @@ function TemplatesPanel({ selectedId, onSelect }: { selectedId?: string; onSelec
 }
 
 function ItemsEditor({ templateId }: { templateId: string }) {
-  const { data } = useChecklistTemplate(templateId);
+  const { data, refetch } = useChecklistTemplate(templateId);
   const save = useSaveChecklistItems();
   const [items, setItems] = useState<any[]>([]);
   useEffect(() => { setItems(data?.items || []); }, [data?.id]);
@@ -91,8 +92,12 @@ function ItemsEditor({ templateId }: { templateId: string }) {
   const remove = (i: number) => setItems(items.filter((_, k) => k !== i));
 
   const submit = async () => {
-    await save.mutateAsync({ id: templateId, items });
-    toast.success("Itens salvos");
+    try {
+      await save.mutateAsync({ id: templateId, items });
+      const r = await refetch(); // traz o id dos itens novos
+      setItems(r.data?.items || []);
+      toast.success("Itens salvos");
+    } catch (e: any) { toast.error(e.message); }
   };
 
   if (!data) return null;
@@ -140,6 +145,10 @@ function ItemsEditor({ templateId }: { templateId: string }) {
   );
 }
 
+const SCOPE_LABEL: Record<string, string> = {
+  pdv_types: "Tipo de cliente", channels: "Canal", categories: "Categoria", regions: "Região", states: "UF", cities: "Cidade",
+};
+
 function AssignmentsPanel() {
   const { data = [] } = useChecklistAssignments();
   const { data: tpls = [] } = useChecklistTemplates();
@@ -149,7 +158,7 @@ function AssignmentsPanel() {
   const [form, setForm] = useState<any>({ scope: {}, priority: 100, active: true });
 
   const submit = async () => {
-    if (!form.template_id) return toast.error("Selecione o template");
+    if (!form.template_id) return toast.error("Escolha o checklist");
     await save.mutateAsync({
       ...form,
       scope: Object.fromEntries(
@@ -164,7 +173,7 @@ function AssignmentsPanel() {
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
-        <CardTitle className="text-base flex items-center gap-2"><Target className="w-4 h-4" /> Vinculações</CardTitle>
+        <CardTitle className="text-base flex items-center gap-2"><Target className="w-4 h-4" /> Para quais clientes</CardTitle>
         <Button size="sm" onClick={() => setOpen(true)}><Plus className="w-4 h-4 mr-1" /> Nova</Button>
       </CardHeader>
       <CardContent className="space-y-2">
@@ -173,7 +182,7 @@ function AssignmentsPanel() {
             <div>
               <div className="text-sm font-medium">{a.template_name}</div>
               <div className="text-xs text-muted-foreground">
-                Escopo: {Object.entries(a.scope || {}).filter(([_, v]: any) => v?.length).map(([k, v]: any) => `${k}(${v.length})`).join(" · ") || "todos"}
+                Aparece para: {Object.entries(a.scope || {}).filter(([_, v]: any) => v === true || v?.length).map(([k, v]: any) => k === "has_freezer" ? "só clientes com freezer" : `${SCOPE_LABEL[k] || k}: ${v.join(", ")}`).join(" · ") || "todos os clientes"}
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -189,10 +198,10 @@ function AssignmentsPanel() {
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-lg">
-          <DialogHeader><DialogTitle>Vincular template</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Para quais clientes</DialogTitle></DialogHeader>
           <div className="space-y-3">
             <div>
-              <Label>Template*</Label>
+              <Label>Checklist*</Label>
               <Select value={form.template_id || ""} onValueChange={(v) => setForm({ ...form, template_id: v })}>
                 <SelectTrigger><SelectValue placeholder="Selecione…" /></SelectTrigger>
                 <SelectContent>
@@ -200,9 +209,14 @@ function AssignmentsPanel() {
                 </SelectContent>
               </Select>
             </div>
-            {["pdv_types", "channels", "categories", "regions", "states", "cities"].map((k) => (
+            <div className="flex items-center gap-2">
+              <Switch checked={form.scope?.has_freezer === true}
+                onCheckedChange={(v) => { const { has_freezer: _, ...rest } = form.scope || {}; setForm({ ...form, scope: v ? { ...rest, has_freezer: true } : rest }); }} />
+              <Label>Só para clientes com freezer</Label>
+            </div>
+            {Object.keys(SCOPE_LABEL).map((k) => (
               <div key={k}>
-                <Label className="capitalize">{k.replace("_", " ")}</Label>
+                <Label>{SCOPE_LABEL[k]}</Label>
                 <Input placeholder="separe por vírgula (vazio = todos)"
                   value={Array.isArray(form.scope?.[k]) ? form.scope[k].join(", ") : (form.scope?.[k] || "")}
                   onChange={(e) => setForm({ ...form, scope: { ...(form.scope || {}), [k]: e.target.value } })} />
@@ -222,20 +236,28 @@ function AssignmentsPanel() {
 
 export default function SmartRouteChecklists() {
   const [selected, setSelected] = useState<string>();
+  const { data: assignments } = useChecklistAssignments();
+  const freezer = useCreateFreezerChecklist();
   return (
     <MainLayout>
       <div className="space-y-6">
         <div className="flex items-center gap-3">
           <ClipboardList className="w-6 h-6 text-blue-600" />
           <div>
-            <h1 className="text-2xl font-bold">Checklists inteligentes</h1>
-            <p className="text-sm text-muted-foreground">Regras aplicadas às entregas conforme atributos do PDV.</p>
+            <h1 className="text-2xl font-bold">Checklists <ScreenInfo /></h1>
+            <p className="text-sm text-muted-foreground">O que o motorista responde em cada entrega. Aparece sozinho, conforme o cliente.</p>
           </div>
+          {assignments && !assignments.some((a: any) => a.scope?.has_freezer) && (
+            <Button className="ml-auto" disabled={freezer.isPending} onClick={async () => {
+              try { const t = await freezer.mutateAsync(); setSelected(t.id); toast.success("Checklist do freezer criado", { description: "Ajuste as perguntas como quiser." }); }
+              catch (e: any) { toast.error(e.message); }
+            }}><Refrigerator className="w-4 h-4 mr-2" /> Criar checklist do freezer</Button>
+          )}
         </div>
         <Tabs defaultValue="templates">
           <TabsList>
-            <TabsTrigger value="templates">Templates & Itens</TabsTrigger>
-            <TabsTrigger value="assignments">Vinculações</TabsTrigger>
+            <TabsTrigger value="templates">Checklists e perguntas</TabsTrigger>
+            <TabsTrigger value="assignments">Para quais clientes</TabsTrigger>
           </TabsList>
           <TabsContent value="templates">
             <div className="grid md:grid-cols-3 gap-4">
@@ -243,7 +265,7 @@ export default function SmartRouteChecklists() {
               <div className="md:col-span-2">
                 {selected
                   ? <ItemsEditor templateId={selected} />
-                  : <Card><CardContent className="p-8 text-center text-sm text-muted-foreground">Selecione um template ao lado ou crie um novo.</CardContent></Card>}
+                  : <Card><CardContent className="p-8 text-center text-sm text-muted-foreground">Escolha um checklist ao lado ou crie um novo.</CardContent></Card>}
               </div>
             </div>
           </TabsContent>

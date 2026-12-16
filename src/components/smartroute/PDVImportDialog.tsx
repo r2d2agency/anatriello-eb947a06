@@ -24,6 +24,7 @@ const FIELDS: { key: string; label: string; required?: boolean; hint?: string }[
   { key: "delivery_window_start", label: "Janela início", hint: "HH:MM" },
   { key: "delivery_window_end", label: "Janela fim", hint: "HH:MM" },
   { key: "service_time_min", label: "Tempo descarga (min)" },
+  { key: "has_freezer", label: "Tem freezer", hint: "sim/não" },
   { key: "notes", label: "Observações" },
 ];
 
@@ -47,6 +48,7 @@ function guessField(header: string): string {
     inicio: "delivery_window_start", horainicio: "delivery_window_start",
     fim: "delivery_window_end", horafim: "delivery_window_end",
     tempodescarga: "service_time_min", descarga: "service_time_min", tempo: "service_time_min",
+    freezer: "has_freezer", temfreezer: "has_freezer",
     observacao: "notes", observacoes: "notes", obs: "notes",
   };
   return map[h] || IGNORE;
@@ -113,6 +115,12 @@ export function PDVImportDialog({ open, onOpenChange, onImported }: { open: bool
       if (field === "state") v = String(v).toUpperCase().slice(0, 2);
       if (field === "zip") v = String(v).replace(/\D/g, "");
       if (field === "delivery_window") v = normWindow(v);
+      if (field === "has_freezer") {
+        const s = String(v).trim().toLowerCase();
+        if (/^(s|sim|x|1|true)$/.test(s)) v = true;
+        else if (/^(n|nao|não|0|false)$/.test(s)) v = false;
+        else continue;
+      }
       out[field] = v;
     }
     if (!out.delivery_window) out.delivery_window = "qualquer";
@@ -143,7 +151,7 @@ export function PDVImportDialog({ open, onOpenChange, onImported }: { open: bool
       Latitude: -23.561, Longitude: -46.656,
       Contato: "João", Telefone: "(11) 99999-9999",
       Janela: "manha", "Hora Inicio": "08:00", "Hora Fim": "12:00",
-      "Tempo Descarga": 15, Observacoes: "Recebimento pelo portão lateral",
+      "Tempo Descarga": 15, "Tem Freezer": "sim", Observacoes: "Recebimento pelo portão lateral",
     }];
     const ws = XLSX.utils.json_to_sheet(sample);
     const wb = XLSX.utils.book_new();

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Link, useSearchParams } from "react-router-dom";
 import { DndContext, PointerSensor, TouchSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
@@ -9,6 +10,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { MainLayout } from "@/components/layout/MainLayout";
+import { StopDetailBody } from "@/components/smartroute/StopDetailBody";
+import { useSRStopSummary } from "@/hooks/use-smartroute-checklists";
 import { RouteMapPreview } from "@/components/smartroute/RouteMapPreview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -74,7 +77,7 @@ export default function SmartRouteRotasDoDia() {
       <div className="space-y-4">
         <div className="flex items-start justify-between flex-wrap gap-3">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Rotas do Dia</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Rotas do Dia <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Confira quem faz cada rota e ajuste a ordem das entregas.</p>
           </div>
           <div className="flex gap-2 flex-wrap">
@@ -283,10 +286,12 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
   const remove = useSRRemoveStop();
   const urgent = (s.priority || 0) >= 8;
   const info = rule(s);
+  const [detail, setDetail] = useState(false);
+  const { data, error } = useSRStopSummary(detail ? s.id : undefined);
   const done = s.status === "concluida" ? "Entregue" : s.status === "em_atendimento" ? "Em atendimento" : "Não entregue";
   return (
     <li ref={setNodeRef} style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`p-2 flex items-center gap-2 bg-card ${isDragging ? "relative z-10 shadow-lg" : ""} ${canEdit ? "" : "opacity-60"}`}>
+      className={`p-2 flex items-center gap-2 bg-card ${isDragging ? "relative z-10 shadow-lg" : ""} ${canEdit ? "" : "bg-muted/40"}`}>
       {canEdit && (
         <button type="button" className="p-2 cursor-grab touch-none text-muted-foreground" {...attributes} {...listeners} aria-label={`Arrastar ${s.name}`}>
           <GripVertical className="w-4 h-4" />
@@ -322,6 +327,15 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
           </Button>
         </div>
       )}
+      {s.status !== "pendente" && (
+        <Button size="sm" variant="outline" className="shrink-0" aria-label={`Ver a entrega de ${s.name}`} onClick={() => setDetail(true)}>Ver</Button>
+      )}
+      <Dialog open={detail} onOpenChange={setDetail}>
+        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader><DialogTitle>Detalhes da entrega</DialogTitle></DialogHeader>
+          <StopDetailBody detail={data} error={error} />
+        </DialogContent>
+      </Dialog>
     </li>
   );
 }

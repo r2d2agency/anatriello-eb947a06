@@ -58,7 +58,7 @@ export const PAGE_PERMISSIONS = [
   { key: 'sr_dashboard', label: 'Dashboard e Documentação', section: 'SmartRoute AI', icon: 'LayoutDashboard' },
   { key: 'sr_rotas', label: 'Importar Romaneio e Rotas', section: 'SmartRoute AI', icon: 'Route' },
   { key: 'sr_mapa', label: 'Torre de Controle e Ocorrências', section: 'SmartRoute AI', icon: 'Radio' },
-  { key: 'sr_pdvs', label: 'PDVs / Clientes', section: 'SmartRoute AI', icon: 'Store' },
+  { key: 'sr_pdvs', label: 'PDVs / Clientes e Checklists', section: 'SmartRoute AI', icon: 'Store' },
   { key: 'sr_frota', label: 'Frota', section: 'SmartRoute AI', icon: 'Truck' },
   { key: 'sr_cds', label: 'Centros de Distribuição', section: 'SmartRoute AI', icon: 'Store' },
   { key: 'sr_motoristas', label: 'Motoristas', section: 'SmartRoute AI', icon: 'Users' },

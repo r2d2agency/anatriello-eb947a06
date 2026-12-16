@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { useParams, useNavigate, Link, Navigate } from "react-router-dom";
 import { toast } from "sonner";
 import SignatureCanvas from "react-signature-canvas";
 import {
-  ArrowLeft, MapPin, Phone, Navigation, Camera, CheckCircle2,
-  AlertTriangle, FileText, PenLine, Eraser, Package, Clock, ShieldCheck, Download, IdCard,
+  ArrowLeft, MapPin, Phone, Navigation, Camera, CheckCircle2, Circle, XCircle,
+  AlertTriangle, FileText, PenLine, Eraser, Package, Clock, ShieldCheck, Download, IdCard, Loader2, Info,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -13,445 +14,375 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useDriverAuth } from "@/contexts/DriverAuthContext";
 import {
   useStopDetail, useStopNavigate, useStopCheckin, useStopMedia,
-  useStopOccurrence, useStopSignature, useStopCheckout, useNextStop,
-  getPos, pickPhoto, openNavLink,
+  useStopSignature, useStopCheckout, useNextStop, useStopChecklist,
 } from "@/hooks/use-smartroute-journey";
 import { ChecklistRunner } from "@/components/entregador/ChecklistRunner";
+import { OccurrenceDialog, NotDeliveredDialog } from "@/components/entregador/StopProblemDialogs";
+import { getPos, isStopDone, pickPhoto, STOP_STATUS, windowText } from "@/lib/driver-utils";
 
-const OCCURRENCE_TYPES = [
-  { value: "danificado", label: "Produto danificado" },
-  { value: "vencido", label: "Produto vencido" },
-  { value: "recusado", label: "Produto recusado" },
-  { value: "cliente_ausente", label: "Cliente ausente" },
-  { value: "cliente_fechado", label: "Cliente fechado" },
-  { value: "garantia", label: "Troca em garantia" },
-  { value: "devolucao", label: "Devolução" },
-  { value: "descarte", label: "Descarte" },
-  { value: "equipamento", label: "Equipamento danificado" },
-  { value: "freezer", label: "Freezer sem funcionamento" },
-  { value: "outro", label: "Outro" },
-];
-
+// Troca a chave quando muda a entrega: nome, assinatura e documento não passam de um cliente para outro
 export default function EntregadorEntrega() {
   const { id = "" } = useParams<{ id: string }>();
+  return <Entrega key={id} id={id} />;
+}
+
+function Entrega({ id }: { id: string }) {
   const { driver, loading } = useDriverAuth();
   const nav = useNavigate();
-  const { data: stop, refetch, isLoading } = useStopDetail(id);
+  const { data: stop, error } = useStopDetail(id);
+  const checklist = useStopChecklist(id);
   const nextStop = useNextStop(id);
   const doNavigate = useStopNavigate(id);
   const doCheckin = useStopCheckin(id);
   const doMedia = useStopMedia(id);
-  const doOccurrence = useStopOccurrence(id);
   const doSignature = useStopSignature(id);
   const doCheckout = useStopCheckout(id);
 
   const [tab, setTab] = useState("navigate");
+  const [busy, setBusy] = useState(false);
   const [occOpen, setOccOpen] = useState(false);
-  const [occType, setOccType] = useState("cliente_ausente");
-  const [occSeverity, setOccSeverity] = useState<"low" | "medium" | "high">("medium");
-  const [occDesc, setOccDesc] = useState("");
+  const [failOpen, setFailOpen] = useState(false);
+  const [showItems, setShowItems] = useState(false);
   const [receiver, setReceiver] = useState("");
   const [receiverDoc, setReceiverDoc] = useState("");
   const [notes, setNotes] = useState("");
   const [nextDialogOpen, setNextDialogOpen] = useState(false);
   const sigRef = useRef<SignatureCanvas>(null);
 
-  // Muda de aba conforme o estado avança
-  useEffect(() => {
-    if (!stop) return;
-    if (stop.state === "PENDING" || stop.state === "NAVIGATING") setTab("navigate");
-    else if (stop.state === "CHECKED_IN" || stop.state === "CHECKLIST_IN_PROGRESS") setTab("proof");
-    else if (stop.state === "PROOF_CAPTURED" || stop.state === "CHECKLIST_DONE") setTab("sign");
-    else if (stop.state === "SIGNED") setTab("finish");
-    else if (stop.state === "COMPLETED") setTab("finish");
-  }, [stop?.state]);
+  const media = (stop?.media || []) as Array<{ id: string; kind: string; url: string }>;
+  const has = (k: string) => media.some((m) => m.kind === k);
+  const settings = stop?.operation || {};
+  const hasChecklist = !!checklist.data?.ask_freezer || !!checklist.data?.items?.length;
+  const checklistPending = !!checklist.data?.ask_freezer || !!checklist.data?.items?.some((i: any) => i.required && !i.response);
+
+  // Abre sozinho o próximo passo que falta
+  const step = !stop || !checklist.data ? null
+    : !stop.checkin_at ? "navigate"
+    : checklistPending ? "checklist"
+    : settings.require_invoice_photo && !has("invoice") ? "proof"
+    : settings.require_signature && !has("signature") ? "sign"
+    : "finish";
+  useEffect(() => { if (step) setTab(step); }, [step]);
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
-  if (isLoading || !stop) return <div className="p-6 text-center text-sm text-muted-foreground">Carregando…</div>;
+  if (!stop) return (
+    <div className="p-6 text-center text-sm text-muted-foreground space-y-3">
+      <div>{error ? (error as Error).message : "Carregando…"}</div>
+      {error && <Button variant="outline" asChild><Link to="/entregador/home">Voltar ao início</Link></Button>}
+    </div>
+  );
 
-  const media = (stop.media || []) as Array<{ id: string; kind: string; url: string }>;
-  const has = (k: string) => media.some((m) => m.kind === k);
-  const settings = stop.operation || {};
   const pod = (stop.pod || {}) as { required?: boolean; type?: string };
-  const docLabel = (pod.type || settings.receiver_document_type || "cpf").toUpperCase();
+  const docType = pod.type || settings.receiver_document_type || "cpf";
+  const docLabel = docType === "other" ? "Documento" : docType.toUpperCase();
   const existingDoc = stop.receiver_document as string | null;
-  const receiptUrl = stop.receipt_url as string | null;
+  const done = isStopDone(stop.status);
+  const status = STOP_STATUS[stop.status] || { label: stop.status, color: "" };
+  const items = (Array.isArray(stop.items) ? stop.items : []) as Array<any>;
+  const win = windowText(stop);
 
   const formatDoc = (v: string) => {
-    const t = pod.type || settings.receiver_document_type || "cpf";
-    const d = v.replace(/\D/g, "");
-    if (t === "cpf") {
-      return d.slice(0, 11)
-        .replace(/^(\d{3})(\d)/, "$1.$2")
-        .replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3")
-        .replace(/\.(\d{3})(\d)/, ".$1-$2");
-    }
-    return v.slice(0, 20);
+    if (docType !== "cpf") return v.slice(0, 20);
+    return v.replace(/\D/g, "").slice(0, 11)
+      .replace(/^(\d{3})(\d)/, "$1.$2")
+      .replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3")
+      .replace(/\.(\d{3})(\d)/, ".$1-$2");
   };
 
-  const handleNavigate = async () => {
-    const pos = await getPos();
-    const res = await doNavigate.mutateAsync(pos);
-    openNavLink(res.link);
-    refetch();
+  const run = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try { await fn(); } catch (e: any) { toast.error(e?.message || "Não deu certo. Tente de novo."); }
+    finally { setBusy(false); }
   };
 
-  const handleCheckin = async () => {
-    const pos = await getPos();
+  const handleCheckin = () => run(async () => {
+    // A câmera precisa abrir direto no toque; a localização vem depois
     let photo: string | null = null;
     if (settings.require_facade_photo) {
       photo = await pickPhoto();
-      if (!photo) return toast.error("Foto da fachada é obrigatória");
+      if (!photo) throw new Error("A foto da fachada é obrigatória");
     }
+    const pos = await getPos(true);
     try {
-      const res = await doCheckin.mutateAsync({ ...pos, photo: photo || undefined });
-      toast.success(res?.distance_m != null ? `Check-in a ${res.distance_m} m do PDV` : "Check-in realizado");
+      await doCheckin.mutateAsync({ ...pos, photo: photo || undefined });
+      toast.success("Chegada registrada");
     } catch (e: any) {
-      const msg = e?.data?.error || e?.message || "Falha no check-in";
-      const dist = e?.data?.distance_m;
-      const max = e?.data?.max_distance_m;
-      toast.error(dist ? `${msg} (${dist} m / limite ${max} m)` : msg);
+      const d = e?.data;
+      throw d?.distance_m ? new Error(`${d.error} São ${d.distance_m} m e o limite é ${d.max_distance_m} m.`) : e;
     }
-  };
+  });
 
-  const addPhoto = async (kind: "invoice" | "photo" | "product") => {
-    const pos = await getPos();
+  const addPhoto = (kind: "invoice" | "photo") => run(async () => {
     const url = await pickPhoto();
     if (!url) return;
-    await doMedia.mutateAsync({ kind, url, ...pos });
-    toast.success("Anexado");
-  };
+    await doMedia.mutateAsync({ kind, url, ...(await getPos()) });
+    toast.success("Foto salva");
+  });
 
-  const handleSign = async () => {
+  const handleSign = () => run(async () => {
     const sig = sigRef.current;
-    if (!sig || sig.isEmpty()) return toast.error("Assinatura obrigatória");
-    const signature_url = sig.getCanvas().toDataURL("image/png");
-    const pos = await getPos();
-    await doSignature.mutateAsync({ signature_url, receiver_name: receiver || undefined, ...pos });
-    toast.success("Assinatura registrada");
+    if (!receiver.trim()) throw new Error("Escreva o nome de quem recebeu");
+    if (!sig || sig.isEmpty()) throw new Error("Peça a assinatura do cliente");
+    await doSignature.mutateAsync({ signature_url: sig.getCanvas().toDataURL("image/png"), receiver_name: receiver.trim(), ...(await getPos()) });
+    toast.success("Assinatura salva");
+  });
+
+  const goOn = async () => {
+    const nxt = await nextStop.refetch();
+    if (nxt.data?.done) {
+      toast.success("Última entrega feita! Agora conclua a rota.");
+      nav(`/entregador/rota/${stop.route_id}`);
+    } else setNextDialogOpen(true);
   };
 
-  const handleCheckout = async () => {
-    const pos = await getPos();
+  const handleCheckout = () => run(async () => {
     if (pod.required && !existingDoc && !receiverDoc.trim()) {
-      toast.error(`${docLabel} do recebedor é obrigatório nesta entrega`);
-      return;
+      setTab("sign");
+      throw new Error(`Preencha o ${docLabel} de quem recebeu`);
     }
     try {
       await doCheckout.mutateAsync({
-        ...pos,
-        receiver_name: receiver || undefined,
-        notes: notes || undefined,
-        receiver_document: receiverDoc ? receiverDoc.replace(/\s+/g, "") : undefined,
-        receiver_document_type: receiverDoc ? (pod.type || settings.receiver_document_type || "cpf") : undefined,
+        ...(await getPos()),
+        receiver_name: receiver.trim() || undefined,
+        notes: notes.trim() || undefined,
+        receiver_document: receiverDoc.trim() || undefined,
+        receiver_document_type: receiverDoc.trim() ? docType : undefined,
       });
-      toast.success("Entrega finalizada");
-      const nxt = await nextStop.refetch();
-      if (nxt.data?.done) {
-        toast.message("Todas as entregas concluídas! 🎉");
-        nav("/entregador/home");
-      } else {
-        setNextDialogOpen(true);
-      }
     } catch (e: any) {
       const blockers: string[] = e?.data?.blockers || [];
-      if (blockers.length) toast.error(`Pendências: ${blockers.join(" · ")}`);
-      else toast.error(e?.message || "Falha no check-out");
+      throw blockers.length ? new Error(`Ainda falta: ${blockers.join(" · ")}`) : e;
     }
-  };
+    toast.success("Entrega concluída");
+    await goOn();
+  });
 
-  const downloadReceipt = async () => {
-    try {
-      const token = localStorage.getItem("smartroute_driver_token");
-      const r = await fetch(`/api/smartroute/driver/stops/${id}/receipt.pdf`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      });
-      if (!r.ok) throw new Error("Erro ao gerar comprovante");
-      const blob = await r.blob();
-      const url = URL.createObjectURL(blob);
-      window.open(url, "_blank");
-    } catch (e: any) {
-      toast.error(e?.message || "Falha ao baixar comprovante");
-    }
-  };
+  const downloadReceipt = () => run(async () => {
+    const token = localStorage.getItem("smartroute_driver_token");
+    const r = await fetch(`/api/smartroute/driver/stops/${id}/receipt.pdf`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!r.ok) throw new Error("Não consegui gerar o comprovante");
+    const url = URL.createObjectURL(await r.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `comprovante-${stop.order_number || stop.sequence}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
 
-  const registerOccurrence = async () => {
-    const pos = await getPos();
-    await doOccurrence.mutateAsync({
-      type: occType, severity: occSeverity, description: occDesc || undefined, ...pos,
-    });
-    setOccOpen(false); setOccDesc("");
-    toast.success("Ocorrência registrada");
-  };
-
-  const goToNext = () => {
-    const nxt = nextStop.data;
-    setNextDialogOpen(false);
-    if (nxt?.link) openNavLink(nxt.link);
-    if (nxt?.stop?.id) setTimeout(() => nav(`/entregador/entrega/${nxt.stop.id}`), 400);
-  };
-
-  const stateBadge = ({
-    PENDING: "Pendente", NAVIGATING: "Em rota", ARRIVED: "No local",
-    CHECKED_IN: "Check-in feito", CHECKLIST_IN_PROGRESS: "Checklist",
-    CHECKLIST_DONE: "Checklist ok", PROOF_CAPTURED: "Comprovante",
-    SIGNED: "Assinado", COMPLETED: "Concluído", EXCEPTION: "Ocorrência",
-  } as Record<string, string>)[stop.state || "PENDING"] || stop.state;
+  const photos = media.filter((m) => m.kind !== "signature");
+  const photoGrid = photos.length > 0 && (
+    <div className="grid grid-cols-3 gap-2">
+      {photos.map((m) => <img key={m.id} src={m.url} alt={m.kind === "invoice" ? "Nota fiscal" : m.kind === "facade" ? "Fachada" : "Foto"} className="w-full h-20 object-cover rounded border" />)}
+    </div>
+  );
+  const navApps = [
+    { key: "google", label: "Google Maps", href: stop.nav_link?.google },
+    { key: "waze", label: "Waze", href: stop.nav_link?.waze },
+  ].filter((a) => a.href && (stop.nav_link.preferred === "ask" || stop.nav_link.preferred === a.key));
+  const tabClass = "px-1 text-xs";
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24">
-      {/* Header */}
+    <div className="min-h-screen bg-slate-50 pb-10">
       <div className="bg-gradient-to-br from-blue-600 to-indigo-700 text-white p-4">
         <div className="flex items-center gap-3">
-          <Link to={`/entregador/rota/${stop.route_id}`} className="p-2 -ml-2 rounded hover:bg-white/10">
+          <Link to={`/entregador/rota/${stop.route_id}`} aria-label="Voltar para a rota" className="p-2 -ml-2 rounded hover:bg-white/10">
             <ArrowLeft className="w-5 h-5" />
           </Link>
           <div className="flex-1 min-w-0">
-            <div className="text-xs opacity-80">Entrega #{stop.sequence}</div>
-            <div className="font-bold truncate">{stop.pdv_name}</div>
+            <div className="text-xs opacity-80">Entrega {stop.sequence}{stop.order_number ? ` · Pedido ${stop.order_number}` : ""}</div>
+            <div className="font-bold leading-tight">{stop.pdv_name}</div>
           </div>
-          <Badge className="bg-white/20 text-white border-white/30">{stateBadge}</Badge>
-        </div>
-        <div className="mt-3 flex items-center gap-3 text-xs opacity-90">
-          <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />{stop.pdv_city || "—"}</span>
-          {stop.order_number && <span className="flex items-center gap-1"><Package className="w-3 h-3" />{stop.order_number}</span>}
-          {stop.weight_kg > 0 && <span>{stop.weight_kg} kg</span>}
+          <ScreenInfo className="text-white hover:bg-white/10" />
+          <Badge className={`shrink-0 ${status.color}`}>{status.label}</Badge>
         </div>
       </div>
 
-      {/* Info do PDV */}
       <div className="p-4 space-y-3">
         <Card>
-          <CardContent className="p-4 space-y-2">
-            <div className="text-sm font-medium">{stop.pdv_address}</div>
+          <CardContent className="p-4 space-y-2 text-sm">
+            <div className="flex gap-2"><MapPin className="w-4 h-4 mt-0.5 shrink-0 text-blue-600" />{[stop.pdv_address, stop.pdv_city].filter(Boolean).join(" · ") || "Sem endereço"}</div>
             {stop.contact_phone && (
-              <a href={`tel:${stop.contact_phone}`} className="text-xs text-blue-600 flex items-center gap-1">
-                <Phone className="w-3 h-3" />{stop.contact_name || "Contato"}: {stop.contact_phone}
+              <a href={`tel:${stop.contact_phone}`} className="flex gap-2 text-blue-700 font-medium py-1">
+                <Phone className="w-4 h-4 mt-0.5 shrink-0" />{stop.contact_name ? `${stop.contact_name}: ` : ""}{stop.contact_phone}
               </a>
             )}
-            {stop.order_notes && <div className="text-xs text-muted-foreground">{stop.order_notes}</div>}
+            {win && <div className="flex gap-2 text-amber-700 font-medium"><Clock className="w-4 h-4 mt-0.5 shrink-0" />{win}</div>}
+            {stop.pdv_notes && <div className="flex gap-2"><Info className="w-4 h-4 mt-0.5 shrink-0 text-blue-600" />{stop.pdv_notes}</div>}
+            {items.length > 0 && (
+              <div className="border-t pt-2">
+                <button type="button" className="flex items-center gap-2 font-medium py-1 w-full text-left" onClick={() => setShowItems(!showItems)} aria-expanded={showItems}>
+                  <Package className="w-4 h-4 text-blue-600" />{items.length} {items.length === 1 ? "produto" : "produtos"} para entregar
+                  <span className="ml-auto text-blue-700 text-xs">{showItems ? "Esconder" : "Ver lista"}</span>
+                </button>
+                {showItems && (
+                  <ul className="divide-y">
+                    {items.map((it, i) => (
+                      <li key={i} className="flex gap-3 py-2 text-xs">
+                        <b className="w-12 shrink-0 text-right">{it.qty ?? it.quantity ?? 1} {it.unit || ""}</b>
+                        <span>{it.description || it.name || it.product || "Produto"}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </CardContent>
         </Card>
 
-        {/* Fluxo em abas */}
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList className="grid grid-cols-5 w-full">
-            <TabsTrigger value="navigate">Navegar</TabsTrigger>
-            <TabsTrigger value="checklist">Checklist</TabsTrigger>
-            <TabsTrigger value="proof">Comprovante</TabsTrigger>
-            <TabsTrigger value="sign">Assinar</TabsTrigger>
-            <TabsTrigger value="finish">Finalizar</TabsTrigger>
-          </TabsList>
-
-          {/* NAVEGAR + CHECK-IN */}
-          <TabsContent value="navigate">
-            <Card>
-              <CardContent className="p-4 space-y-3">
-                <Button size="lg" className="w-full h-12" onClick={handleNavigate} disabled={!stop.nav_link}>
-                  <Navigation className="w-4 h-4 mr-2" /> Abrir navegação
+        {done ? (
+          <Card>
+            <CardContent className="p-4 space-y-3 text-sm">
+              <div className="flex items-center gap-2 font-semibold">
+                {stop.status === "concluida" ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <XCircle className="w-5 h-5 text-red-600" />}
+                {status.label}{stop.checkout_at && ` às ${new Date(stop.checkout_at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`}
+              </div>
+              {stop.receiver_name && <div>Recebido por {stop.receiver_name}</div>}
+              {stop.notes && <div className="text-muted-foreground">{stop.notes}</div>}
+              {photoGrid}
+              {stop.status === "concluida" && (
+                <Button variant="outline" className="w-full h-11" onClick={downloadReceipt} disabled={busy}>
+                  <Download className="w-4 h-4 mr-2" /> Baixar comprovante (PDF)
                 </Button>
-                <div className="text-xs text-muted-foreground text-center">
-                  Distância máxima de check-in: <b>{settings.max_checkin_distance_m ?? 30} m</b>
-                </div>
-                <Button
-                  size="lg" variant="default" className="w-full h-12"
-                  onClick={handleCheckin}
-                  disabled={!!stop.checkin_at || doCheckin.isPending}
-                >
-                  <ShieldCheck className="w-4 h-4 mr-2" />
-                  {stop.checkin_at ? "Check-in concluído" : "Fazer check-in"}
-                </Button>
-                {stop.checkin_distance_m != null && (
-                  <div className="text-xs text-center text-emerald-700">
-                    Check-in a {Math.round(stop.checkin_distance_m)} m do PDV
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          </TabsContent>
+              )}
+              <Button className="w-full h-11" onClick={goOn}>Continuar a rota</Button>
+            </CardContent>
+          </Card>
+        ) : (
+          <>
+            <Tabs value={tab} onValueChange={setTab}>
+              <TabsList className={`grid w-full ${hasChecklist ? "grid-cols-5" : "grid-cols-4"}`}>
+                <TabsTrigger className={tabClass} value="navigate">Chegar</TabsTrigger>
+                {hasChecklist && <TabsTrigger className={tabClass} value="checklist" disabled={!stop.checkin_at}>Checklist</TabsTrigger>}
+                <TabsTrigger className={tabClass} value="proof" disabled={!stop.checkin_at}>Fotos</TabsTrigger>
+                <TabsTrigger className={tabClass} value="sign" disabled={!stop.checkin_at}>Assinar</TabsTrigger>
+                <TabsTrigger className={tabClass} value="finish" disabled={!stop.checkin_at}>Finalizar</TabsTrigger>
+              </TabsList>
 
-          {/* CHECKLIST configurável */}
-          <TabsContent value="checklist">
-            <ChecklistRunner stopId={id} />
-          </TabsContent>
-
-          {/* COMPROVANTE — foto de nota fiscal + mídias */}
-          <TabsContent value="proof">
-            <Card>
-              <CardContent className="p-4 space-y-3">
-                <div className="text-sm font-medium">Anexe o comprovante da entrega</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <Button variant={has("invoice") ? "secondary" : "default"} onClick={() => addPhoto("invoice")}>
-                    <FileText className="w-4 h-4 mr-1" /> {has("invoice") ? "NF anexada ✓" : "Foto da NF"}
-                  </Button>
-                  <Button variant="outline" onClick={() => addPhoto("photo")}>
-                    <Camera className="w-4 h-4 mr-1" /> Foto extra
-                  </Button>
-                </div>
-
-                {media.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2">
-                    {media.map((m) => (
-                      <img
-                        key={m.id} src={m.url} alt={m.kind}
-                        className="w-full h-20 object-cover rounded border"
-                      />
-                    ))}
-                  </div>
-                )}
-
-                <Button variant="ghost" className="w-full text-amber-700" onClick={() => setOccOpen(true)}>
-                  <AlertTriangle className="w-4 h-4 mr-1" /> Registrar ocorrência
-                </Button>
-              </CardContent>
-            </Card>
-          </TabsContent>
-
-          {/* ASSINATURA */}
-          <TabsContent value="sign">
-            <Card>
-              <CardContent className="p-4 space-y-3">
-                <div>
-                  <label className="text-sm">Nome de quem recebeu</label>
-                  <Input value={receiver} onChange={(e) => setReceiver(e.target.value)} placeholder="Ex.: João Silva" />
-                </div>
-
-                {/* Documento do recebedor — opcional; obrigatório quando pod.required */}
-                {(pod.required || existingDoc) && (
-                  <div>
-                    <label className="text-sm flex items-center gap-1">
-                      <IdCard className="w-3 h-3" />
-                      {docLabel} do recebedor{pod.required ? "*" : " (opcional)"}
-                    </label>
-                    <Input
-                      value={existingDoc || receiverDoc}
-                      disabled={!!existingDoc}
-                      onChange={(e) => setReceiverDoc(formatDoc(e.target.value))}
-                      placeholder={pod.type === "rg" ? "00.000.000-0" : "000.000.000-00"}
-                      inputMode="numeric"
-                    />
-                    {existingDoc && (
-                      <div className="text-xs text-emerald-700 mt-1">Documento registrado</div>
+              <TabsContent value="navigate">
+                <Card>
+                  <CardContent className="p-4 space-y-3">
+                    {navApps.length > 0 && (
+                      <div className="flex gap-2">
+                        {navApps.map((a) => (
+                          <Button key={a.key} size="lg" variant="outline" className="flex-1 h-12 px-2" asChild>
+                            <a href={a.href} target="_blank" rel="noreferrer" onClick={() => doNavigate.mutate({})}>
+                              <Navigation className="w-4 h-4 mr-2" />{a.label}
+                            </a>
+                          </Button>
+                        ))}
+                      </div>
                     )}
-                  </div>
-                )}
+                    <Button size="lg" className="w-full h-12" onClick={handleCheckin} disabled={!!stop.checkin_at || busy}>
+                      {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <ShieldCheck className="w-4 h-4 mr-2" />}
+                      {stop.checkin_at ? "Chegada registrada" : settings.require_facade_photo ? "Cheguei: foto da fachada" : "Cheguei no cliente"}
+                    </Button>
+                  </CardContent>
+                </Card>
+              </TabsContent>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-sm">Assinatura do cliente*</label>
-                    <button type="button" className="text-xs text-blue-600 flex items-center gap-1"
-                      onClick={() => sigRef.current?.clear()}>
-                      <Eraser className="w-3 h-3" /> Limpar
-                    </button>
-                  </div>
-                  <div className="border rounded bg-white">
-                    <SignatureCanvas ref={sigRef} penColor="black" canvasProps={{ className: "w-full h-40" }} />
-                  </div>
-                </div>
-                <Button className="w-full h-11" onClick={handleSign} disabled={doSignature.isPending || has("signature")}>
-                  <PenLine className="w-4 h-4 mr-1" />
-                  {has("signature") ? "Assinatura registrada ✓" : "Salvar assinatura"}
-                </Button>
-              </CardContent>
-            </Card>
-          </TabsContent>
+              {hasChecklist && <TabsContent value="checklist"><ChecklistRunner stopId={id} /></TabsContent>}
 
-          {/* FINALIZAR */}
-          <TabsContent value="finish">
-            <Card>
-              <CardContent className="p-4 space-y-3">
-                <div className="text-sm">Requisitos:</div>
-                <ul className="text-xs space-y-1">
-                  <Requisito ok={!!stop.checkin_at} label="Check-in realizado" />
-                  {settings.require_facade_photo && <Requisito ok={has("facade")} label="Foto da fachada" />}
-                  {settings.require_invoice_photo && <Requisito ok={has("invoice")} label="Foto da nota fiscal" />}
-                  {settings.require_signature && <Requisito ok={has("signature")} label="Assinatura do cliente" />}
-                  {pod.required && <Requisito ok={!!existingDoc || !!receiverDoc.trim()} label={`${docLabel} do recebedor`} />}
-                </ul>
-                <div>
-                  <label className="text-sm">Observações finais</label>
-                  <Textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
-                </div>
-                <Button
-                  className="w-full h-12" size="lg" onClick={handleCheckout}
-                  disabled={doCheckout.isPending || stop.state === "COMPLETED"}
-                >
-                  <CheckCircle2 className="w-4 h-4 mr-1" />
-                  {stop.state === "COMPLETED" ? "Entrega concluída" : "Concluir entrega e liberar próxima"}
-                </Button>
-                {(stop.state === "COMPLETED" || receiptUrl) && (
-                  <Button variant="outline" className="w-full" onClick={downloadReceipt}>
-                    <Download className="w-4 h-4 mr-1" /> Baixar comprovante (PDF)
-                  </Button>
-                )}
-                {stop.duration_ms && (
-                  <div className="text-xs text-center text-muted-foreground flex items-center gap-1 justify-center">
-                    <Clock className="w-3 h-3" /> Duração: {Math.round(stop.duration_ms / 60000)} min
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          </TabsContent>
-        </Tabs>
+              <TabsContent value="proof">
+                <Card>
+                  <CardContent className="p-4 space-y-3">
+                    <Button className="w-full h-12" variant={has("invoice") ? "outline" : "default"} onClick={() => addPhoto("invoice")} disabled={busy}>
+                      <FileText className="w-4 h-4 mr-2" /> {has("invoice") ? "Nota fiscal salva · tirar outra" : "Foto da nota fiscal assinada"}
+                    </Button>
+                    <Button className="w-full h-12" variant="outline" onClick={() => addPhoto("photo")} disabled={busy}>
+                      <Camera className="w-4 h-4 mr-2" /> Outra foto
+                    </Button>
+                    {photoGrid}
+                    {!settings.require_invoice_photo && <Button className="w-full h-11" variant="ghost" onClick={() => setTab("sign")}>Continuar</Button>}
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="sign">
+                <Card>
+                  <CardContent className="p-4 space-y-3">
+                    {has("signature") ? (
+                      <div className="text-sm flex items-center gap-2 text-emerald-700"><CheckCircle2 className="w-4 h-4" /> Assinatura salva{stop.receiver_name ? ` · ${stop.receiver_name}` : ""}</div>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="text-sm" htmlFor="receiver">Nome de quem recebeu*</label>
+                          <Input id="receiver" className="h-11" value={receiver} onChange={(e) => setReceiver(e.target.value)} autoComplete="off" />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-sm">Assinatura{settings.require_signature ? "*" : ""}</span>
+                            <button type="button" className="text-sm text-blue-700 flex items-center gap-1 py-2" onClick={() => sigRef.current?.clear()}>
+                              <Eraser className="w-4 h-4" /> Limpar
+                            </button>
+                          </div>
+                          <div className="border rounded bg-white">
+                            <SignatureCanvas ref={sigRef} penColor="black" clearOnResize={false} canvasProps={{ className: "w-full h-48", "aria-label": "Área da assinatura" } as any} />
+                          </div>
+                        </div>
+                      </>
+                    )}
+                    {pod.required && (
+                      <div>
+                        <label className="text-sm flex items-center gap-1" htmlFor="doc"><IdCard className="w-4 h-4" />{docLabel} de quem recebeu*</label>
+                        <Input id="doc" className="h-11" value={existingDoc || receiverDoc} disabled={!!existingDoc}
+                          onChange={(e) => setReceiverDoc(formatDoc(e.target.value))} inputMode={docType === "cpf" ? "numeric" : "text"} />
+                      </div>
+                    )}
+                    {!has("signature") && (
+                      <Button className="w-full h-12" onClick={handleSign} disabled={busy}><PenLine className="w-4 h-4 mr-2" />Salvar assinatura</Button>
+                    )}
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="finish">
+                <Card>
+                  <CardContent className="p-4 space-y-3">
+                    <ul className="text-sm space-y-2">
+                      <Requisito ok={!!stop.checkin_at} label="Chegada registrada" />
+                      {settings.require_facade_photo && <Requisito ok={has("facade")} label="Foto da fachada" />}
+                      {hasChecklist && <Requisito ok={!checklistPending} label="Checklist" />}
+                      {settings.require_invoice_photo && <Requisito ok={has("invoice")} label="Foto da nota fiscal" />}
+                      {settings.require_signature && <Requisito ok={has("signature")} label="Assinatura" />}
+                      {pod.required && <Requisito ok={!!existingDoc || !!receiverDoc.trim()} label={`${docLabel} de quem recebeu`} />}
+                    </ul>
+                    <Textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Observação (opcional)" />
+                    <Button className="w-full h-12" size="lg" onClick={handleCheckout} disabled={busy || step !== "finish"}>
+                      {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <CheckCircle2 className="w-4 h-4 mr-2" />} Concluir entrega
+                    </Button>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+            </Tabs>
+
+            <div className="grid grid-cols-2 gap-2">
+              <Button variant="outline" className="h-11 px-2" onClick={() => setOccOpen(true)}><AlertTriangle className="w-4 h-4 mr-1 text-amber-600" /> Ocorrência</Button>
+              <Button variant="outline" className="h-11 px-2" onClick={() => setFailOpen(true)}><XCircle className="w-4 h-4 mr-1 text-red-600" /> Não entregue</Button>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Ocorrência */}
-      <Dialog open={occOpen} onOpenChange={setOccOpen}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>Registrar ocorrência</DialogTitle></DialogHeader>
-          <div className="space-y-3">
-            <div>
-              <label className="text-sm">Tipo</label>
-              <Select value={occType} onValueChange={setOccType}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {OCCURRENCE_TYPES.map((t) => (
-                    <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="text-sm">Severidade</label>
-              <Select value={occSeverity} onValueChange={(v) => setOccSeverity(v as any)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="low">Baixa</SelectItem>
-                  <SelectItem value="medium">Média</SelectItem>
-                  <SelectItem value="high">Alta</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="text-sm">Descrição</label>
-              <Textarea rows={3} value={occDesc} onChange={(e) => setOccDesc(e.target.value)} />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOccOpen(false)}>Cancelar</Button>
-            <Button onClick={registerOccurrence}>Registrar</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <OccurrenceDialog stopId={id} open={occOpen} onOpenChange={setOccOpen} />
+      <NotDeliveredDialog stopId={id} open={failOpen} onOpenChange={setFailOpen} onDone={goOn} />
 
-      {/* Próxima entrega */}
       <Dialog open={nextDialogOpen} onOpenChange={setNextDialogOpen}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Próxima entrega liberada</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Próxima entrega</DialogTitle></DialogHeader>
           {nextStop.data?.stop && (
             <div className="space-y-1">
-              <div className="text-sm font-medium">#{nextStop.data.stop.sequence} · {nextStop.data.stop.pdv_name}</div>
-              <div className="text-xs text-muted-foreground">{nextStop.data.stop.pdv_address}</div>
+              <div className="font-medium">{nextStop.data.stop.sequence}. {nextStop.data.stop.pdv_name}</div>
+              <div className="text-sm text-muted-foreground">{[nextStop.data.stop.pdv_address, nextStop.data.stop.pdv_city].filter(Boolean).join(" · ")}</div>
             </div>
           )}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setNextDialogOpen(false)}>Depois</Button>
-            <Button onClick={goToNext}><Navigation className="w-4 h-4 mr-1" /> Navegar até lá</Button>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" className="h-11" onClick={() => nav(`/entregador/rota/${stop.route_id}`)}>Ver a rota</Button>
+            <Button className="h-11" onClick={() => nextStop.data?.stop && nav(`/entregador/entrega/${nextStop.data.stop.id}`, { replace: true })}>Ir para ela</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -462,8 +393,7 @@ export default function EntregadorEntrega() {
 function Requisito({ ok, label }: { ok: boolean; label: string }) {
   return (
     <li className={`flex items-center gap-2 ${ok ? "text-emerald-700" : "text-muted-foreground"}`}>
-      <CheckCircle2 className={`w-3 h-3 ${ok ? "opacity-100" : "opacity-40"}`} />
-      {label}
+      {ok ? <CheckCircle2 className="w-4 h-4" /> : <Circle className="w-4 h-4" />}{label}
     </li>
   );
 }

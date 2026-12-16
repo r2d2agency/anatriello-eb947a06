@@ -1,4 +1,4 @@
-// Ayratech Global AI Config (Superadmin only)
+// Anatriello Global AI Config (Superadmin only)
 // Used for cross-organization features like promoter document validation.
 
 import express from 'express';

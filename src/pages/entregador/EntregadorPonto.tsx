@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Navigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -43,8 +44,9 @@ export default function EntregadorPonto() {
   const last = punches[punches.length - 1]?.kind;
   const nextKind =
     !last ? "entrada" :
-    last === "entrada" || last === "retorno" ? "pausa" :
-    last === "pausa" ? "retorno" : "saida";
+    last === "entrada" ? "pausa" :
+    last === "pausa" ? "retorno" :
+    last === "retorno" ? "saida" : null;
 
   return (
     <div className="min-h-screen bg-slate-50 pb-24">
@@ -55,14 +57,15 @@ export default function EntregadorPonto() {
             <div className="text-sm opacity-80">Ponto do dia</div>
             <div className="font-bold">{driver.full_name}</div>
           </div>
+          <ScreenInfo className="ml-auto text-white hover:bg-white/10" />
         </div>
       </div>
 
       <div className="p-4 space-y-3">
         <Card>
           <CardContent className="p-4">
-            <p className="text-sm font-semibold mb-3">Próximo registro sugerido</p>
-            <Button
+            <p className="text-sm font-semibold mb-3">{nextKind ? "Próximo registro" : "Dia encerrado"}</p>
+            {nextKind && <Button
               size="lg"
               className={`w-full h-16 text-base text-white ${cfg[nextKind].color}`}
               onClick={() => punch(nextKind)}
@@ -70,10 +73,11 @@ export default function EntregadorPonto() {
             >
               {(() => { const I = cfg[nextKind].Icon; return <I className="w-5 h-5 mr-2" />; })()}
               Bater {cfg[nextKind].label}
-            </Button>
-            <div className="grid grid-cols-4 gap-2 mt-3">
+            </Button>}
+            <p className="text-xs text-muted-foreground mt-3">Outro registro:</p>
+            <div className="grid grid-cols-2 gap-2 mt-1">
               {Object.entries(cfg).map(([k, c]) => (
-                <Button key={k} variant="outline" size="sm" onClick={() => punch(k)} disabled={!!sending}>
+                <Button key={k} variant="outline" className="h-11" onClick={() => punch(k)} disabled={!!sending}>
                   <c.Icon className="w-3 h-3 mr-1" />{c.label}
                 </Button>
               ))}

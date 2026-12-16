@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -13,7 +14,8 @@ import { Badge } from "@/components/ui/badge";
 import { Plus, Edit, Trash2, Store, UserPlus, X, Share2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { useSRPdvs, useSRSavePdv, useSRDeletePdv } from "@/hooks/use-smartroute";
-import { useSRChecklistTemplates, useSRTemplates } from "@/hooks/use-smartroute-daily";
+import { useSRTemplates } from "@/hooks/use-smartroute-daily";
+import { useChecklistTemplates, useSetPdvFreezer } from "@/hooks/use-smartroute-checklists";
 import { useSRGeocodeDepot } from "@/hooks/use-smartroute-depots";
 import { PDVImportDialog } from "@/components/smartroute/PDVImportDialog";
 
@@ -22,9 +24,24 @@ const WEEKDAYS = [
   { n: 3, l: "Qua" }, { n: 4, l: "Qui" }, { n: 5, l: "Sex" }, { n: 6, l: "Sáb" },
 ];
 
+function FreezerSelect({ value, onChange, label, className }: { value?: boolean | null; onChange: (v: boolean | null) => void; label: string; className?: string }) {
+  return (
+    <Select value={value == null ? "nd" : value ? "sim" : "nao"} onValueChange={(v) => onChange(v === "nd" ? null : v === "sim")}>
+      <SelectTrigger className={className} aria-label={label}><SelectValue /></SelectTrigger>
+      <SelectContent><SelectItem value="sim">Sim</SelectItem><SelectItem value="nao">Não</SelectItem><SelectItem value="nd">Não sei</SelectItem></SelectContent>
+    </Select>
+  );
+}
+
 export default function SmartRoutePDVs() {
   const { data = [] } = useSRPdvs();
-  const { data: checklists = [] } = useSRChecklistTemplates();
+  const { data: checklists = [] } = useChecklistTemplates();
+  const setFreezer = useSetPdvFreezer();
+  const [search, setSearch] = useState("");
+  const [onlyUnknown, setOnlyUnknown] = useState(false);
+  const unknown = data.filter((p: any) => p.has_freezer == null).length;
+  const rows = data.filter((p: any) => (!onlyUnknown || p.has_freezer == null)
+    && (!search || `${p.name} ${p.city || ""}`.toLowerCase().includes(search.toLowerCase())));
   const { data: routes = [] } = useSRTemplates();
   const save = useSRSavePdv();
   const del = useSRDeletePdv();
@@ -95,7 +112,7 @@ export default function SmartRoutePDVs() {
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><Store className="w-6 h-6" /> PDVs / Clientes</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><Store className="w-6 h-6" /> PDVs / Clientes <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">Cadastro de pontos de entrega com regras: janela preferencial, dias permitidos, tempo de descarga e checklist.</p>
           </div>
           <div className="flex gap-2">
@@ -106,17 +123,22 @@ export default function SmartRoutePDVs() {
 
         <PDVImportDialog open={importOpen} onOpenChange={setImportOpen} />
 
-        <Card><CardContent className="p-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <Input className="max-w-xs" placeholder="Buscar cliente ou cidade" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <Button variant={onlyUnknown ? "default" : "outline"} onClick={() => setOnlyUnknown(!onlyUnknown)}>Freezer não informado ({unknown})</Button>
+        </div>
+
+        <Card><CardContent className="p-0 overflow-x-auto">
           <Table>
             <TableHeader><TableRow>
               <TableHead>Nome</TableHead><TableHead>Cidade</TableHead>
               <TableHead>Rota fixa</TableHead>
               <TableHead>Janela</TableHead><TableHead>Dias</TableHead>
-              <TableHead>Descarga</TableHead><TableHead>Checklist</TableHead>
+              <TableHead>Descarga</TableHead><TableHead>Freezer</TableHead><TableHead>Checklist próprio</TableHead>
               <TableHead></TableHead>
             </TableRow></TableHeader>
             <TableBody>
-              {data.map((p: any) => (
+              {rows.map((p: any) => (
                 <TableRow key={p.id}>
                   <TableCell className="font-medium">{p.name}</TableCell>
                   <TableCell className="text-sm text-muted-foreground">{p.city}{p.state ? `/${p.state}` : ""}</TableCell>
@@ -133,14 +155,16 @@ export default function SmartRoutePDVs() {
                     ))}
                   </TableCell>
                   <TableCell>{p.service_time_min || 15} min</TableCell>
-                  <TableCell className="text-xs">{checklists.find((c: any) => c.id === p.checklist_template_id)?.name || <span className="text-muted-foreground">padrão</span>}</TableCell>
+                  <TableCell><FreezerSelect value={p.has_freezer} label={`Freezer de ${p.name}`} className="h-8 w-28"
+                    onChange={(v) => setFreezer.mutate({ id: p.id, has_freezer: v }, { onError: (e: any) => { toast.error(e.message); } })} /></TableCell>
+                  <TableCell className="text-xs">{checklists.find((c: any) => c.id === p.checklist_template_id)?.name || <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell className="text-right space-x-1">
                     <Button size="icon" variant="ghost" onClick={() => openForm(p)}><Edit className="w-4 h-4" /></Button>
                     <Button size="icon" variant="ghost" onClick={() => { if (confirm("Excluir?")) del.mutate(p.id); }}><Trash2 className="w-4 h-4 text-red-500" /></Button>
                   </TableCell>
                 </TableRow>
               ))}
-              {!data.length && <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-8">Nenhum PDV cadastrado.</TableCell></TableRow>}
+              {!rows.length && <TableRow><TableCell colSpan={9} className="text-center text-muted-foreground py-8">{data.length ? "Nenhum cliente encontrado." : "Nenhum PDV cadastrado."}</TableCell></TableRow>}
             </TableBody>
           </Table>
         </CardContent></Card>
@@ -281,11 +305,16 @@ export default function SmartRoutePDVs() {
                 <p className="text-xs text-muted-foreground mt-1">Pedidos lançados para um dia fora desta lista ficam bloqueados na otimização.</p>
               </div>
               <div className="col-span-2">
-                <Label>Checklist do PDV</Label>
+                <Label>Este cliente tem freezer nosso?</Label>
+                <FreezerSelect value={form.has_freezer} label="Freezer" onChange={(v) => setForm({ ...form, has_freezer: v })} />
+                <p className="text-xs text-muted-foreground mt-1">Com "Sim", o checklist do freezer aparece sozinho para o motorista. Com "Não sei", ele responde na primeira visita.</p>
+              </div>
+              <div className="col-span-2">
+                <Label>Checklist próprio deste cliente</Label>
                 <Select value={form.checklist_template_id || "__default"} onValueChange={(v) => setForm({ ...form, checklist_template_id: v === "__default" ? null : v })}>
-                  <SelectTrigger><SelectValue placeholder="Usar template padrão" /></SelectTrigger>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__default">Template padrão da organização</SelectItem>
+                    <SelectItem value="__default">Nenhum, só os automáticos</SelectItem>
                     {checklists.map((c: any) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
                   </SelectContent>
                 </Select>

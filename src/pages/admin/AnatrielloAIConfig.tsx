@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { Brain, KeyRound, Loader2, CheckCircle2 } from 'lucide-react';
-import { useAyratechAIConfig, useSaveAyratechAIConfig, useTestAyratechAI } from '@/hooks/use-ayratech-ai';
+import { useAnatrielloAIConfig, useSaveAnatrielloAIConfig, useTestAnatrielloAI } from '@/hooks/use-anatriello-ai';
 
 const MODEL_OPTIONS: Record<string, { value: string; label: string }[]> = {
   openai: [
@@ -28,10 +28,10 @@ const MODEL_OPTIONS: Record<string, { value: string; label: string }[]> = {
   ],
 };
 
-export default function AyratechAIConfig() {
-  const { data, isLoading } = useAyratechAIConfig();
-  const saveMut = useSaveAyratechAIConfig();
-  const testMut = useTestAyratechAI();
+export default function AnatrielloAIConfig() {
+  const { data, isLoading } = useAnatrielloAIConfig();
+  const saveMut = useSaveAnatrielloAIConfig();
+  const testMut = useTestAnatrielloAI();
   const { toast } = useToast();
 
   const [provider, setProvider] = useState<'openai' | 'gemini' | 'openrouter'>('openai');

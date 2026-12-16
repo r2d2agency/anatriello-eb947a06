@@ -110,7 +110,7 @@ export function useCreateInaugurationRequest() {
   });
 }
 
-// ============ Admin (Ayratech main app) ============
+// ============ Admin (Anatriello main app) ============
 
 export function useAdminInaugurationRequests() {
   return useQuery<any[]>({

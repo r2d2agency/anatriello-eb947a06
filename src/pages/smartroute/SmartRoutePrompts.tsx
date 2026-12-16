@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -103,6 +104,7 @@ export default function SmartRoutePrompts() {
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <Brain className="w-6 h-6 text-primary" /> Inteligência do SmartRoute
+            <ScreenInfo />
           </h1>
           <p className="text-sm text-muted-foreground mt-1">
             Ajuste diretamente como a IA raciocina em cada análise. Escreva regras, prioridades e contexto do seu negócio — a IA aplicará em toda a operação da sua empresa.

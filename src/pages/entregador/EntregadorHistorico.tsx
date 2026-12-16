@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Navigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Clock, PackageX, RotateCcw, History as HistoryIcon } from "lucide-react";
+import { Clock, PackageCheck, PackageX, RotateCcw, History as HistoryIcon } from "lucide-react";
 import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
 
-type Row = { id: string; kind: "ponto" | "avaria" | "devolucao"; subtype: string; at: string; description?: string };
+type Row = { id: string; kind: "entrega" | "ponto" | "avaria" | "devolucao"; subtype: string; at: string; description?: string };
 
 const meta: Record<string, { Icon: any; color: string; label: string }> = {
+  entrega:   { Icon: PackageCheck, color: "text-emerald-600 bg-emerald-50", label: "Entrega" },
   ponto:     { Icon: Clock,     color: "text-blue-600 bg-blue-50",     label: "Ponto" },
   avaria:    { Icon: PackageX,  color: "text-orange-600 bg-orange-50", label: "Avaria" },
   devolucao: { Icon: RotateCcw, color: "text-purple-600 bg-purple-50", label: "Devolução" },
@@ -33,6 +35,7 @@ export default function EntregadorHistorico() {
         <div className="flex items-center gap-3">
           <HistoryIcon className="w-6 h-6" />
           <div><div className="text-sm opacity-80">Meu</div><div className="font-bold">Histórico de eventos</div></div>
+          <ScreenInfo className="ml-auto text-white hover:bg-white/10" />
         </div>
       </div>
 

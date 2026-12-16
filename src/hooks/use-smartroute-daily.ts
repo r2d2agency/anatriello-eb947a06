@@ -155,25 +155,3 @@ export function useSRSaveDaySequence() {
   });
 }
 
-// -------- Templates de checklist (por PDV) --------
-export function useSRChecklistTemplates() {
-  return useQuery<any[]>({ queryKey: ['sr-pdv-checklists'], queryFn: () => api(`${BASE}/pdv-checklists`) });
-}
-export function useSRSaveChecklistTemplate() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: any) =>
-      body.id
-        ? api(`${BASE}/pdv-checklists/${body.id}`, { method: 'PUT', body })
-        : api(`${BASE}/pdv-checklists`, { method: 'POST', body }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-pdv-checklists'] }),
-  });
-}
-export function useSRDeleteChecklistTemplate() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => api(`${BASE}/pdv-checklists/${id}`, { method: 'DELETE' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-pdv-checklists'] }),
-  });
-}
-

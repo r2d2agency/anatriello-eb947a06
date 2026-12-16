@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,7 @@ export default function SmartRouteGestorIA() {
           <div>
             <h1 className="text-2xl font-bold flex items-center gap-2">
               <Brain className="w-6 h-6 text-primary" /> Gestor IA
+              <ScreenInfo />
             </h1>
             <p className="text-sm text-muted-foreground">Recomendações estratégicas e operacionais baseadas nos dados reais da sua operação.</p>
           </div>

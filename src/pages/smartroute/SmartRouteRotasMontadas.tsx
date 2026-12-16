@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Link } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -36,7 +37,7 @@ export default function RotasMontadas() {
     <div className="p-6 max-w-7xl mx-auto space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Rotas Dinâmicas</h1>
+          <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Rotas Dinâmicas <ScreenInfo /></h1>
           <p className="text-sm text-muted-foreground">Modelos operacionais para organizar os PDVs lançados no dia, janelas de horário e escala de entregadores.</p>
         </div>
         <Button onClick={() => setCreating(true)}><Plus className="w-4 h-4 mr-2" /> Nova rota</Button>

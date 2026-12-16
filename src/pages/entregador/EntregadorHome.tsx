@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -6,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Truck, MapPin, LogOut, Route as RouteIcon, ChevronRight } from "lucide-react";
 import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
+import { ROUTE_STATUS } from "@/lib/driver-utils";
 
 
 export default function EntregadorHome() {
@@ -13,25 +15,13 @@ export default function EntregadorHome() {
   const nav = useNavigate();
   const [routes, setRoutes] = useState<any[]>([]);
   const [loadingR, setLoadingR] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     if (!driver) return;
-    const load = () => driverApi<any[]>("/api/smartroute/driver/my-routes").then(setRoutes).catch(() => {}).finally(() => setLoadingR(false));
+    const load = () => driverApi<any[]>("/api/smartroute/driver/my-routes").then((r) => { setRoutes(r); setError(""); }).catch((e) => setError(e.message)).finally(() => setLoadingR(false));
     load();
     const id = setInterval(load, 60000);
-    return () => clearInterval(id);
-  }, [driver]);
-
-  // Send location every 60s
-  useEffect(() => {
-    if (!driver) return;
-    const send = () => navigator.geolocation?.getCurrentPosition(
-      (p) => driverApi("/api/smartroute/driver/location", { method: "POST", body: { lat: p.coords.latitude, lng: p.coords.longitude } }).catch(() => {}),
-      () => {},
-      { enableHighAccuracy: false, timeout: 5000 }
-    );
-    send();
-    const id = setInterval(send, 60000);
     return () => clearInterval(id);
   }, [driver]);
 
@@ -49,7 +39,8 @@ export default function EntregadorHome() {
               <div className="font-bold">{driver.full_name}</div>
             </div>
           </div>
-          <Button size="icon" variant="ghost" className="text-white hover:bg-white/10" onClick={() => { logout(); nav("/entregador/login"); }}>
+          <ScreenInfo className="ml-auto text-white hover:bg-white/10" />
+          <Button size="icon" variant="ghost" aria-label="Sair" className="text-white hover:bg-white/10" onClick={() => { logout(); nav("/entregador/login"); }}>
             <LogOut className="w-5 h-5" />
           </Button>
         </div>
@@ -64,16 +55,22 @@ export default function EntregadorHome() {
               <h2 className="font-semibold">Minhas rotas</h2>
             </div>
             {loadingR && <p className="text-sm text-muted-foreground">Carregando…</p>}
-            {!loadingR && !routes.length && <p className="text-sm text-muted-foreground text-center py-6">Nenhuma rota para hoje. A de amanhã aparece aqui depois das 20h.</p>}
+            {error && <p className="text-sm text-red-700 mb-2">{error}</p>}
+            {!loadingR && !error && !routes.length && <p className="text-sm text-muted-foreground text-center py-6">Nenhuma rota para hoje. A de amanhã aparece aqui depois das 20h.</p>}
             <div className="space-y-2">
               {routes.map((r) => (
                 <Link key={r.id} to={`/entregador/rota/${r.id}`} className="flex items-center gap-3 p-3 border rounded-lg hover:bg-slate-50">
                   <div className="w-10 h-10 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center"><MapPin className="w-5 h-5" /></div>
                   <div className="flex-1 min-w-0">
-                    <div className="font-medium truncate">{r.is_tomorrow ? "Amanhã" : "Hoje"} · {r.code}</div>
-                    <div className="text-xs text-muted-foreground">{r.completed_stops}/{r.total_stops} paradas · {r.vehicle_plate || "sem veículo"}</div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold">{r.is_tomorrow ? "Amanhã" : "Hoje"}</span>
+                      <Badge variant="outline">{ROUTE_STATUS[r.status] || r.status}</Badge>
+                    </div>
+                    <div className="text-xs text-muted-foreground mt-0.5">
+                      {r.status === "planejada" ? `${r.total_stops} entregas` : `${r.completed_stops} de ${r.total_stops} entregues`}{r.vehicle_plate && ` · ${r.vehicle_plate}`}
+                    </div>
+                    <div className="text-xs text-muted-foreground truncate">{r.code}</div>
                   </div>
-                  <Badge variant="outline">{r.status}</Badge>
                   <ChevronRight className="w-4 h-4 text-muted-foreground" />
                 </Link>
               ))}

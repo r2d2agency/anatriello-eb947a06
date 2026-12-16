@@ -72,7 +72,12 @@ Em **PDVs / Clientes**:
 | **Janela ou horário de recebimento** | A ordem é montada para chegar dentro do horário. Se não der, aparece um aviso. |
 | **Dias permitidos** | Se o cliente não recebe no dia, aparece um aviso. A entrega **não** sai da rota sozinha. |
 | **Tempo de descarga** | Entra no cálculo da hora de chegada das entregas seguintes. |
-| **Checklist** | O que o motorista precisa preencher na entrega. |
+| **Tem freezer** | Com "Sim", o checklist do freezer aparece sozinho na entrega. Com "Não sei", o motorista responde na primeira visita e o sistema guarda. |
+| **Checklist próprio** | Perguntas só deste cliente, além das automáticas. |
+
+**Checklist do freezer:** em **Checklists**, clique em **Criar checklist do freezer** uma vez e ajuste as perguntas. As obrigatórias precisam ser respondidas para o motorista concluir a entrega. As respostas e fotos aparecem em **Rotas do Dia**, no botão **Ver** de cada entrega feita.
+
+**Foto do produto:** o motorista fotografa a embalagem e a IA preenche produto, lote e validade. Ele confere e corrige se precisar. Sem IA, a foto é guardada e ele digita. Produto vencido ou a 30 dias de vencer aparece nos alertas da **Torre de Controle**. A chave da IA fica em **Superadmin → IA Anatriello**.
 
 **Localização:** quando o mapa acha só a rua, ou não acha o endereço, a rota usa uma estimativa e avisa. O lugar certo é aprendido no primeiro check-in do motorista, ou pode ser corrigido no cadastro.
 
@@ -82,7 +87,11 @@ Em **PDVs / Clientes**:
 
 - Mostra as rotas de **hoje** e, depois de liberadas, as de **amanhã**. Só é possível iniciar no dia.
 - Mostra a ordem e a hora prevista de chegada. Se o supervisor mudar a ordem, a tela se atualiza sozinha.
-- Em cada entrega: **Navegar**, **Check-in** pelo GPS, **Checklist**, **Comprovante** e **Ocorrência**.
+- Em cada entrega, na ordem: **Chegar** (mapa e check-in pelo GPS), **Checklist** (quando houver), **Fotos**, **Assinar** e **Finalizar**. Mostra também os produtos e o horário do cliente.
+- **Ocorrência** avisa o supervisor e a entrega continua. **Não entregue** encerra a parada com o motivo.
+- A rota só pode ser concluída quando não houver entrega em aberto.
+- Precisa de internet: sem sinal, o aplicativo avisa e nada é enviado.
+- Ponto, avarias e devoluções aparecem para o supervisor em **Ocorrências & SLA → Registros do motorista**.
 
 ---
 

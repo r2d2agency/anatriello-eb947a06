@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -79,7 +80,7 @@ export default function SmartRouteIA() {
       <div className="space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><Sparkles className="w-6 h-6 text-primary" /> IA & Alertas</h1>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><Sparkles className="w-6 h-6 text-primary" /> IA & Alertas <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">OCR de lote/validade, análise de gôndola e alertas operacionais automáticos.</p>
           </div>
           <Button onClick={() => scan.mutate(undefined, { onSuccess: (r: any) => toast.success(`Scan concluído — ${r.generated || 0} alertas gerados`) })} disabled={scan.isPending}>

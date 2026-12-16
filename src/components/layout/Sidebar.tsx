@@ -76,7 +76,6 @@ import {
   Phone,
 } from "lucide-react";
 import { API_URL, getAuthToken } from "@/lib/api";
-import ayratechLogo from "@/assets/ayratech_logo.jpg";
 import { useAuth } from "@/contexts/AuthContext";
 import { useBranding } from "@/hooks/use-branding";
 import { Button } from "@/components/ui/button";
@@ -231,6 +230,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Rotas Montadas", href: "/smartroute/rotas-montadas", icon: RouteIcon, pageKey: 'sr_rotas' },
       { name: "Planejador IA", href: "/smartroute/planejador", icon: Sparkles, pageKey: 'sr_rotas' },
       { name: "PDVs / Clientes", href: "/smartroute/pdvs", icon: Store, pageKey: 'sr_pdvs' },
+      { name: "Checklists", href: "/smartroute/checklists", icon: ClipboardList, pageKey: 'sr_pdvs' },
       { name: "Frota", href: "/smartroute/frota", icon: Truck, pageKey: 'sr_frota' },
       { name: "Centros de Distribuição", href: "/smartroute/cds", icon: Store, pageKey: 'sr_cds' },
       { name: "Motoristas", href: "/smartroute/motoristas", icon: Users2, pageKey: 'sr_motoristas' },
@@ -436,7 +436,7 @@ function SidebarContentComponent({ isExpanded, isSuperadmin, onNavigate }: Sideb
             className="h-10 w-10 object-contain shrink-0 rounded-xl"
           />
         ) : (
-          <img src={ayratechLogo} alt="Anatriello Gestão" className="h-10 w-10 object-contain shrink-0 rounded-xl" />
+          <img src="/icons/icon-96.png" alt="Anatriello Gestão" className="h-10 w-10 object-contain shrink-0 rounded-xl" />
         )}
         {isExpanded && (
           <div className="overflow-hidden">

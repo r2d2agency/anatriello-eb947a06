@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ScreenInfo } from "@/components/smartroute/ScreenInfo";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { BookOpen, Download, Truck, Smartphone } from "lucide-react";
@@ -27,7 +28,7 @@ const SmartRouteDocumentacao = () => {
             <BookOpen className="h-6 w-6 text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold tracking-tight">Documentação — SmartRoute AI</h1>
+            <h1 className="text-2xl font-bold tracking-tight">Documentação — SmartRoute AI <ScreenInfo /></h1>
             <p className="text-sm text-muted-foreground">
               Guia completo do painel administrativo e do aplicativo do entregador.
             </p>

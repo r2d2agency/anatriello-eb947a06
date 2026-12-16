@@ -34,7 +34,7 @@ router.use((req, res, next) => {
   return authenticate(req, res, next);
 });
 
-const BR_GEOCODE_USER_AGENT = 'Ayratech/1.0 (suporte@ayratech.app.br)';
+const BR_GEOCODE_USER_AGENT = 'Anatriello/1.0';
 
 function splitAddressAndNumber(address = '') {
   const normalized = String(address || '').trim().replace(/\s+/g, ' ');
