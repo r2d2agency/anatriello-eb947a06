@@ -3,6 +3,7 @@ import { APP_VERSION } from "@/version";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
+  Instagram,
   BarChart3,
   Bot,
   Brain,
@@ -15,6 +16,7 @@ import {
   ClipboardList,
   FileSignature,
   FileText,
+  Facebook,
   GitBranch,
   Kanban,
   LayoutDashboard,
@@ -68,6 +70,10 @@ import {
   FileDown,
   FileUp,
   Smartphone,
+  Video,
+  Target as TargetIcon,
+  Star,
+  Phone,
 } from "lucide-react";
 import { API_URL, getAuthToken } from "@/lib/api";
 import ayratechLogo from "@/assets/ayratech_logo.jpg";
@@ -83,7 +89,7 @@ interface NavItem {
   href: string;
   icon: any;
   pageKey?: string; // Used for permission template matching
-  moduleKey?: 'campaigns' | 'billing' | 'groups' | 'scheduled_messages' | 'chatbots' | 'chat' | 'crm' | 'rh' | 'ai_agents' | 'group_secretary' | 'ghost' | 'projects' | 'lead_gleego' | 'doc_signatures' | 'merchandising';
+  moduleKey?: 'campaigns' | 'billing' | 'groups' | 'scheduled_messages' | 'chatbots' | 'chat' | 'crm' | 'rh' | 'ai_agents' | 'group_secretary' | 'ghost' | 'projects' | 'lead_gleego' | 'doc_signatures' | 'merchandising' | 'social_media';
   adminOnly?: boolean;
   ownerOnly?: boolean;
   superadminOnly?: boolean;
@@ -93,9 +99,19 @@ interface NavSection {
   title: string;
   icon: any;
   items: NavItem[];
-  moduleKey?: 'campaigns' | 'billing' | 'groups' | 'scheduled_messages' | 'chatbots' | 'chat' | 'crm' | 'rh' | 'ai_agents' | 'group_secretary' | 'ghost' | 'projects' | 'lead_gleego' | 'doc_signatures' | 'merchandising';
+  moduleKey?: 'campaigns' | 'billing' | 'groups' | 'scheduled_messages' | 'chatbots' | 'chat' | 'crm' | 'rh' | 'ai_agents' | 'group_secretary' | 'ghost' | 'projects' | 'lead_gleego' | 'doc_signatures' | 'merchandising' | 'social_media';
   adminOnly?: boolean; // Entire section requires admin role
 }
+
+// Funções que já vieram no código mas ainda não foram liberadas: ficam fora do menu
+// para todo mundo. Para liberar, basta tirar o endereço desta lista.
+const HIDDEN_MENU_HREFS = new Set([
+  "/social-midia",
+  "/comentarios",
+  "/teleatendimento",
+  "/integracoes-meta",
+  "/meta-lead-ads",
+]);
 
 const getNavSections = (hasConnections: boolean): NavSection[] => [
   {
@@ -105,8 +121,9 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
     items: [
       ...(hasConnections ? [{ name: "Chat", href: "/chat", icon: MessagesSquare, pageKey: 'chat', moduleKey: 'chat' as const }] : []),
       ...(hasConnections ? [{ name: "Secretária IA", href: "/secretaria-grupos", icon: Bot, pageKey: 'secretaria_ia', moduleKey: 'chat' as const, adminOnly: true }] : []),
-      { name: "Agentes IA", href: "/agentes-ia", icon: Sparkles, pageKey: 'agentes_ia', moduleKey: 'chat' as const, superadminOnly: true },
+      { name: "Agentes IA", href: "/agentes-ia", icon: Sparkles, pageKey: 'agentes_ia', moduleKey: 'chat' as const, adminOnly: true },
       { name: "IA Assistentes", href: "/agentes-ia-cliente", icon: Bot, pageKey: 'ia_assistentes', moduleKey: 'chat' as const },
+      { name: "Auto-Resposta", href: "/agentes-modos", icon: Sparkles, pageKey: 'agentes_modos', moduleKey: 'chat' as const },
       ...(hasConnections ? [{ name: "Chatbots", href: "/chatbots", icon: Bot, pageKey: 'chatbots', moduleKey: 'chat' as const, adminOnly: true }] : []),
       ...(hasConnections ? [{ name: "Fluxos", href: "/fluxos", icon: GitBranch, pageKey: 'fluxos', moduleKey: 'chat' as const, adminOnly: true }] : []),
       { name: "Departamentos", href: "/departamentos", icon: Building2, pageKey: 'departamentos', moduleKey: 'chat' as const, adminOnly: true },
@@ -122,16 +139,32 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
     moduleKey: 'crm',
     items: [
       { name: "Negociações", href: "/crm/negociacoes", icon: Kanban, pageKey: 'crm_negociacoes' },
-      { name: "Prospects", href: "/crm/prospects", icon: UserPlus, pageKey: 'crm_prospects' },
+      { name: "Carteira (SDR)", href: "/crm/prospects", icon: UserPlus, pageKey: 'crm_prospects' },
       { name: "Empresas", href: "/crm/empresas", icon: Building2, pageKey: 'crm_empresas' },
+      { name: "Catálogo", href: "/crm/catalogo", icon: Package, pageKey: 'crm_catalogo', adminOnly: true },
       { name: "Projetos", href: "/projetos", icon: FolderKanban, pageKey: 'projetos', moduleKey: 'projects' },
       { name: "Mapa CRM", href: "/mapa", icon: Map, pageKey: 'mapa' },
       { name: "Agenda", href: "/crm/agenda", icon: CalendarDays, pageKey: 'crm_agenda' },
       { name: "Tarefas", href: "/tarefas", icon: ClipboardList, pageKey: 'crm_tarefas' },
       { name: "Relatórios", href: "/crm/relatorios", icon: BarChart3, pageKey: 'crm_relatorios' },
+      { name: "Relatórios Operacionais", href: "/relatorios-operacionais", icon: BarChart4, pageKey: 'relatorios_operacionais', adminOnly: true },
+      { name: "Relatório de Chamadas", href: "/relatorio-chamadas", icon: Phone, pageKey: 'relatorio_chamadas', adminOnly: true },
       { name: "Revenue Intel", href: "/revenue-intelligence", icon: Brain, pageKey: 'revenue_intelligence', adminOnly: true },
       { name: "Fantasma", href: "/modulo-fantasma", icon: Ghost, pageKey: 'modulo_fantasma', ownerOnly: true, moduleKey: 'ghost' },
+      { name: "Workspace Dev", href: "/workspace", icon: Code, pageKey: 'workspace_dev', ownerOnly: true },
+      { name: "Análise SEO e Vendas", href: "/sales-seo", icon: TargetIcon, pageKey: 'sales_seo', adminOnly: true },
+      { name: "Supervisor IA", href: "/supervisor-ia", icon: Shield, pageKey: 'supervisor_ia', adminOnly: true },
       { name: "Configurações", href: "/crm/configuracoes", icon: Settings, pageKey: 'crm_configuracoes', adminOnly: true },
+
+    ],
+  },
+  {
+    title: "Social Mídia",
+    icon: Instagram,
+    moduleKey: 'social_media',
+    items: [
+      { name: "Produção e aprovação", href: "/social-midia", icon: Instagram, pageKey: 'social_midia' },
+      { name: "Comentários", href: "/comentarios", icon: MessageSquare, pageKey: 'social_comentarios' },
     ],
   },
   {
@@ -222,10 +255,20 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Campanhas", href: "/campanhas", icon: Send, pageKey: 'campanhas' },
       { name: "Sequências", href: "/sequencias", icon: RefreshCw, pageKey: 'sequencias', adminOnly: true },
       { name: "Fluxos Externos", href: "/fluxos-externos", icon: FileText, pageKey: 'fluxos_externos', adminOnly: true },
+      { name: "Pesquisas", href: "/pesquisas", icon: Star, pageKey: 'pesquisas' },
+      { name: "Integrações Meta", href: "/integracoes-meta", icon: Facebook, pageKey: 'integracoes_meta', adminOnly: true },
+      { name: "Meta Lead Ads", href: "/meta-lead-ads", icon: Facebook, pageKey: 'meta_lead_ads', adminOnly: true },
       { name: "Webhooks", href: "/lead-webhooks", icon: Webhook, pageKey: 'webhooks', adminOnly: true },
       { name: "API Integração", href: "/api-docs", icon: Code, pageKey: 'api_docs', adminOnly: true },
       { name: "CTWA Analytics", href: "/ctwa-analytics", icon: MousePointerClick, pageKey: 'ctwa_analytics', adminOnly: true },
       { name: "Lead Gleego", href: "/lead-gleego", icon: BarChart4, pageKey: 'lead_gleego', moduleKey: 'lead_gleego' as const },
+    ],
+  },
+  {
+    title: "Teleatendimento",
+    icon: Video,
+    items: [
+      { name: "Sessões", href: "/teleatendimento", icon: Video, pageKey: 'teleatendimento' },
     ],
   },
   {
@@ -258,10 +301,14 @@ interface SidebarContentProps {
 function SidebarContentComponent({ isExpanded, isSuperadmin, onNavigate }: SidebarContentProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { logout, user, modulesEnabled, pagePermissions } = useAuth();
+  const { logout, user, isLoading, modulesEnabled, pagePermissions } = useAuth();
   const { branding } = useBranding();
   // Start all sections collapsed; auto-open only the one with the active route
   const [openSections, setOpenSections] = useState<string[]>(["RH"]);
+
+  // Wait for the authenticated user context before applying template permissions.
+  // Otherwise role-based items briefly appear and disappear after /auth/me loads.
+  if (isLoading) return null;
 
   // Helper to check if user has admin-level role
   const normalizedRole = (user?.role || '').toLowerCase();
@@ -289,6 +336,7 @@ function SidebarContentComponent({ isExpanded, isSuperadmin, onNavigate }: Sideb
     .map(section => ({
       ...section,
       items: section.items.filter(item => {
+        if (HIDDEN_MENU_HREFS.has(item.href)) return false;
         // Check module access
         if (item.moduleKey && !modulesEnabled[item.moduleKey] && !userIsSuperadmin) return false;
         // Check superadmin-only item (always requires superadmin)
@@ -573,7 +621,7 @@ export function Sidebar() {
   return (
     <>
       {/* Mobile/Tablet Menu Button - visible until xl breakpoint */}
-      <div className="fixed top-3 left-3 z-[80] xl:hidden" style={{ isolation: 'isolate' }}>
+      <div className="fixed top-14 left-3 z-[80] xl:hidden" style={{ isolation: 'isolate' }}>
         <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
           <SheetTrigger asChild>
             <Button 

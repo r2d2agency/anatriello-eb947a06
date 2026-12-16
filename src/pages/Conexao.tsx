@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,7 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
-import { Plus, QrCode, RefreshCw, Plug, Unplug, Trash2, Phone, Loader2, Wifi, WifiOff, Send, Settings2, AlertTriangle, CheckCircle, Eye, Activity, Users, Download, Pencil, UserCheck, MessageSquare, Check, History, Smartphone, Globe, Copy } from "lucide-react";
+import { Plus, QrCode, RefreshCw, Plug, Unplug, Trash2, Phone, Loader2, Wifi, WifiOff, Send, Settings2, AlertTriangle, CheckCircle, Eye, Activity, Users, Download, Pencil, UserCheck, MessageSquare, Check, History, Smartphone, Globe, Copy, Bot, Upload, Facebook } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, API_URL } from "@/lib/api";
@@ -17,13 +18,21 @@ import { WebhookDiagnosticPanel } from "@/components/conexao/WebhookDiagnosticPa
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import { Separator } from "@/components/ui/separator";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { LeadDistributionDialog } from "@/components/conexao/LeadDistributionDialog";
+import { ConnectionAIAgentDialog } from "@/components/conexao/ConnectionAIAgentDialog";
+import { MetaApiHelpDialog } from "@/components/conexao/MetaApiHelpDialog";
+import { InstagramMessengerHelpDialog } from "@/components/conexao/InstagramMessengerHelpDialog";
 import { useAuth } from "@/contexts/AuthContext";
+import { useConnections as useConnectionsHook } from "@/hooks/use-connections";
 
 interface Connection {
   id: string;
   name: string;
-  provider?: 'evolution' | 'wapi' | 'meta';
+  provider?: 'evolution' | 'wapi' | 'meta' | 'uazapi';
   instance_name: string;
   instance_id?: string;
   status: string;
@@ -32,6 +41,10 @@ interface Connection {
   meta_phone_number_id?: string;
   meta_waba_id?: string;
   meta_webhook_verify_token?: string;
+  meta_token?: string;
+  out_of_office_message_enabled?: boolean;
+  out_of_office_message?: string;
+  business_hours?: { day: number; start: string; end: string; enabled: boolean }[];
   created_at: string;
 }
 
@@ -41,14 +54,29 @@ interface PlanLimits {
   plan_name: string;
 }
 
+interface LiveConnectionStatus {
+  status: string;
+  phoneNumber?: string;
+}
+
+const isUazapiConnection = (connection: Pick<Connection, 'provider'>) =>
+  connection.provider === 'uazapi';
+
+const isWapiConnection = (connection: Pick<Connection, 'provider' | 'instance_id'>) =>
+  connection.provider === 'wapi' ||
+  (!!connection.instance_id && connection.provider !== 'uazapi' && connection.provider !== 'meta');
+
+const DEFAULT_UAZAPI_WEBHOOK_URL = `${API_URL || window.location.origin}/api/uazapi/webhook`;
+ 
 const Conexao = () => {
+  const navigate = useNavigate();
   const { user, isLoading: authLoading } = useAuth();
   const [connections, setConnections] = useState<Connection[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [newConnectionName, setNewConnectionName] = useState("");
-  const [newConnectionProvider, setNewConnectionProvider] = useState<'wapi' | 'meta'>('wapi');
+  const [newConnectionProvider, setNewConnectionProvider] = useState<'wapi' | 'meta' | 'uazapi'>('wapi');
   const [newConnectionInstanceId, setNewConnectionInstanceId] = useState("");
   const [newConnectionWapiToken, setNewConnectionWapiToken] = useState("");
   const [newMetaToken, setNewMetaToken] = useState("");
@@ -85,6 +113,7 @@ const Conexao = () => {
   const [syncProgress, setSyncProgress] = useState<{ current: number; total: number; messagesImported: number; conversationsCreated: number } | null>(null);
   const [syncingProfilePics, setSyncingProfilePics] = useState<string | null>(null);
   const [validatingNumbers, setValidatingNumbers] = useState<string | null>(null);
+  const [connectingMeta, setConnectingMeta] = useState<string | null>(null);
 
   // Webhook viewer state (shows what the backend is actually receiving)
   const [webhookViewerOpen, setWebhookViewerOpen] = useState(false);
@@ -96,24 +125,83 @@ const Conexao = () => {
   // Diagnostic panel state (full panel view)
   const [diagnosticPanelOpen, setDiagnosticPanelOpen] = useState(false);
   
-  // Edit connection state (W-API)
+  // Edit connection state
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editingConnection, setEditingConnection] = useState<Connection | null>(null);
   const [editName, setEditName] = useState("");
   const [editInstanceId, setEditInstanceId] = useState("");
   const [editWapiToken, setEditWapiToken] = useState("");
+  const [editMetaToken, setEditMetaToken] = useState("");
+  const [editMetaPhoneNumberId, setEditMetaPhoneNumberId] = useState("");
+  const [editMetaWabaId, setEditMetaWabaId] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editOutOfOfficeEnabled, setEditOutOfOfficeEnabled] = useState(false);
+  const [editOutOfOfficeMessage, setEditOutOfOfficeMessage] = useState("");
+  const [editBusinessHours, setEditBusinessHours] = useState<{ day: number; start: string; end: string; enabled: boolean }[]>([]);
   const [diagnosticConnection, setDiagnosticConnection] = useState<Connection | null>(null);
   
   // Lead distribution state
   const [leadDistributionDialogOpen, setLeadDistributionDialogOpen] = useState(false);
   const [leadDistributionConnection, setLeadDistributionConnection] = useState<Connection | null>(null);
+  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
+  const [agentDialogConnection, setAgentDialogConnection] = useState<Connection | null>(null);
+
+  // UAZAPI state
+  const [configuringUazapiWebhooks, setConfiguringUazapiWebhooks] = useState<string | null>(null);
+  const [syncingUazapiContacts, setSyncingUazapiContacts] = useState<string | null>(null);
+  const [resyncingNames, setResyncingNames] = useState<string | null>(null);
+  const [uazapiSyncProgress, setUazapiSyncProgress] = useState<{ current: number; total: number; lastContact?: string; status?: string; created?: number; updated?: number } | null>(null);
 
   // Migration dialog state
   const [migrateDialogOpen, setMigrateDialogOpen] = useState(false);
   const [migrateTargetConnection, setMigrateTargetConnection] = useState<Connection | null>(null);
   const [migrateSourceId, setMigrateSourceId] = useState<string>("");
   const [migrating, setMigrating] = useState(false);
+
+  const { data: filteredConnections = [] } = useConnectionsHook();
+
+  // Import history (Gleego legacy export) state
+  const [importingConnectionId, setImportingConnectionId] = useState<string | null>(null);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importStatus, setImportStatus] = useState<string>("");
+  const [importProgress, setImportProgress] = useState<number>(0);
+  const [importStats, setImportStats] = useState<{
+    convs_created: number;
+    convs_merged: number;
+    msgs_inserted: number;
+    msgs_skipped: number;
+    msgs_total: number;
+    convs_total: number;
+  }>({ convs_created: 0, convs_merged: 0, msgs_inserted: 0, msgs_skipped: 0, msgs_total: 0, convs_total: 0 });
+  const [importDone, setImportDone] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  const refreshConnectionStatus = useCallback(
+    async (
+      connection: Pick<Connection, 'id'>,
+      options?: { silent?: boolean }
+    ): Promise<LiveConnectionStatus | null> => {
+      try {
+        const result = await api<LiveConnectionStatus>(`/api/evolution/${connection.id}/status`);
+
+        setConnections((prev) =>
+          prev.map((current) =>
+            current.id === connection.id
+              ? { ...current, status: result.status, phone_number: result.phoneNumber }
+              : current
+          )
+        );
+
+        return result;
+      } catch (error: any) {
+        if (!options?.silent) {
+          toast.error(error?.message || 'Erro ao verificar status');
+        }
+        return null;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (authLoading) return;
@@ -126,25 +214,45 @@ const Conexao = () => {
 
     loadConnections();
     loadPlanLimits();
-  }, [authLoading, user?.id, user?.organization_id]);
+  }, [authLoading, user?.id, user?.organization_id, filteredConnections]);
 
   const loadConnections = async () => {
     setLoading(true);
     try {
-      const [orgScopedConnections, assignedConnections, orgDirectConnections] = await Promise.all([
-        api<Connection[]>('/api/connections?scope=organization').catch(() => []),
-        api<Connection[]>('/api/connections').catch(() => []),
-        user?.organization_id
-          ? api<Connection[]>(`/api/organizations/${user.organization_id}/connections`).catch(() => [])
-          : Promise.resolve([] as Connection[]),
-      ]);
+      // For Admins/Owners, we still want to show all organization-scoped connections
+      // but for others we respect the hook's filtered results
+      let nextConnections: Connection[] = [];
+      
+      if (user?.role === 'owner' || user?.role === 'admin') {
+        const [orgScopedConnections, assignedConnections, orgDirectConnections] = await Promise.all([
+          api<Connection[]>('/api/connections?scope=organization').catch(() => []),
+          api<Connection[]>('/api/connections').catch(() => []),
+          user?.organization_id
+            ? api<Connection[]>(`/api/organizations/${user.organization_id}/connections`).catch(() => [])
+            : Promise.resolve([] as Connection[]),
+        ]);
 
-      const mergedConnections = new Map<string, Connection>();
-      [...orgScopedConnections, ...assignedConnections, ...orgDirectConnections].forEach((conn) => {
-        mergedConnections.set(conn.id, conn);
-      });
+        const mergedConnections = new Map<string, Connection>();
+        [...orgScopedConnections, ...assignedConnections, ...orgDirectConnections].forEach((conn) => {
+          mergedConnections.set(conn.id, conn);
+        });
+        nextConnections = Array.from(mergedConnections.values());
+      } else {
+        // Restricted user - use filtered list from hook
+        nextConnections = filteredConnections as Connection[];
+      }
 
-      setConnections(Array.from(mergedConnections.values()));
+      setConnections(nextConnections);
+
+      const uazapiConnections = nextConnections.filter(
+        (connection) => isUazapiConnection(connection) && connection.status !== 'connected'
+      );
+
+      if (uazapiConnections.length > 0) {
+        void Promise.allSettled(
+          uazapiConnections.map((connection) => refreshConnectionStatus(connection, { silent: true }))
+        );
+      }
     } catch (error) {
       console.error('Error loading connections:', error);
       toast.error('Erro ao carregar conexões');
@@ -201,7 +309,19 @@ const Conexao = () => {
           },
         });
         toast.success('Conexão Meta API criada com sucesso!');
-      } else {
+       } else if (newConnectionProvider === 'uazapi') {
+         result = await api<Connection>('/api/connections', {
+           method: 'POST',
+           body: {
+             provider: 'uazapi',
+             name: newConnectionName,
+             webhookUrl: DEFAULT_UAZAPI_WEBHOOK_URL,
+           },
+         });
+         toast.success('Conexão UAZAPI criada com Webhook automático!');
+         setSelectedConnection(result);
+         handleGetQRCode(result);
+       } else {
         result = await api<Connection>('/api/connections', {
           method: 'POST',
           body: {
@@ -245,6 +365,27 @@ const Conexao = () => {
       toast.error(err.message || 'Erro ao validar');
     } finally {
       setValidatingMeta(false);
+    }
+  };
+
+  const handleMetaConnect = async (connection: Connection) => {
+    setConnectingMeta(connection.id);
+    try {
+      const result = await api<Connection & { meta_validation_warning?: string | null; message?: string }>(
+        `/api/connections/${connection.id}/meta-connect`,
+        { method: 'POST' }
+      );
+      const { meta_validation_warning, message, ...conn } = result as any;
+      setConnections(prev => prev.map(c => c.id === connection.id ? (conn as Connection) : c));
+      if (meta_validation_warning) {
+        toast.warning(`Token gerado, mas Meta retornou: ${meta_validation_warning}`, { duration: 8000 });
+      } else {
+        toast.success(message || 'Token de verificação gerado. Configure o webhook na Meta para concluir.');
+      }
+    } catch (error: any) {
+      toast.error(error?.message || error?.response?.error || 'Erro ao gerar token da Meta');
+    } finally {
+      setConnectingMeta(null);
     }
   };
 
@@ -305,13 +446,9 @@ const handleGetQRCode = async (connection: Connection) => {
   const handleCheckStatus = async (connection: Connection) => {
     setCheckingStatus(connection.id);
     try {
-      const result = await api<{ status: string; phoneNumber?: string }>(`/api/evolution/${connection.id}/status`);
-      
-      setConnections(prev => prev.map(c => 
-        c.id === connection.id 
-          ? { ...c, status: result.status, phone_number: result.phoneNumber } 
-          : c
-      ));
+      const result = await refreshConnectionStatus(connection);
+
+      if (!result) return;
 
       if (result.status === 'connected') {
         toast.success(`Conectado: ${result.phoneNumber || 'WhatsApp'}`);
@@ -324,6 +461,86 @@ const handleGetQRCode = async (connection: Connection) => {
       toast.error('Erro ao verificar status');
     } finally {
       setCheckingStatus(null);
+    }
+  };
+
+  const handleSyncUazapiContacts = async (connection: Connection) => {
+    if (syncingUazapiContacts) return;
+    
+    setSyncingUazapiContacts(connection.id);
+    setUazapiSyncProgress({ current: 0, total: 0, status: 'Iniciando...' });
+    
+    const token = localStorage.getItem('auth_token');
+    const url = `${API_URL}/api/connections/${connection.id}/sync-uazapi-contacts/stream`;
+    
+    const eventSource = new EventSource(`${url}?token=${token}`);
+    
+    eventSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        
+        if (data.error) {
+          toast.error(data.error);
+          eventSource.close();
+          setSyncingUazapiContacts(null);
+          setUazapiSyncProgress(null);
+          return;
+        }
+        
+        if (data.status === 'fetching') {
+          setUazapiSyncProgress(prev => ({ ...prev!, status: data.message }));
+        } else if (data.status === 'starting') {
+          setUazapiSyncProgress({ current: 0, total: data.total, status: 'Importando contatos...', created: 0, updated: 0 });
+        } else if (data.status === 'progress') {
+          setUazapiSyncProgress({ 
+            current: data.current, 
+            total: data.total, 
+            lastContact: data.lastContact,
+            status: `Sincronizando: ${data.lastContact || ''}`,
+            created: data.created,
+            updated: data.updated
+          });
+        } else if (data.status === 'completed') {
+          toast.success(data.message, {
+            description: `${data.created} contatos novos e ${data.updated} atualizados.`
+          });
+          eventSource.close();
+          setSyncingUazapiContacts(null);
+          setUazapiSyncProgress(null);
+        }
+      } catch (err) {
+        console.error('Error parsing SSE data:', err);
+      }
+    };
+    
+    eventSource.onerror = (err) => {
+      console.error('SSE connection error:', err);
+      toast.error('Erro na conexão de sincronização');
+      eventSource.close();
+      setSyncingUazapiContacts(null);
+      setUazapiSyncProgress(null);
+    };
+  };
+
+  const handleResyncUazapiNames = async (connection: Connection) => {
+    if (resyncingNames) return;
+    setResyncingNames(connection.id);
+    try {
+      const res: any = await api(`/api/uazapi/${connection.id}/resync-contact-names`, {
+        method: 'POST',
+        body: { overwrite: true },
+      });
+      if (res?.success) {
+        toast.success(`${res.updated} conversa(s) atualizadas com nome real`, {
+          description: `${res.contactsLoaded} contatos da agenda lidos · ${res.skipped} sem alteração`,
+        });
+      } else {
+        toast.error(res?.error || 'Falha ao sincronizar nomes');
+      }
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao sincronizar nomes');
+    } finally {
+      setResyncingNames(null);
     }
   };
 
@@ -345,7 +562,7 @@ const handleGetQRCode = async (connection: Connection) => {
 
   const handleDelete = async (connection: Connection) => {
     try {
-      const isWapi = connection.provider === 'wapi' || !!connection.instance_id;
+      const isWapi = isWapiConnection(connection);
       const deleteUrl = isWapi 
         ? `/api/connections/${connection.id}` 
         : `/api/evolution/${connection.id}`;
@@ -379,6 +596,177 @@ const handleGetQRCode = async (connection: Connection) => {
       setMigrating(false);
     }
   };
+
+  const handleImportHistoryFile = async (connection: Connection, file: File) => {
+    setImportingConnectionId(connection.id);
+    setImportDialogOpen(true);
+    setImportDone(false);
+    setImportError(null);
+    setImportProgress(0);
+    setImportStats({ convs_created: 0, convs_merged: 0, msgs_inserted: 0, msgs_skipped: 0, msgs_total: 0, convs_total: 0 });
+    setImportStatus("Lendo arquivo...");
+    try {
+      const text = await file.text();
+      let payload: any;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new Error("Arquivo inválido: não é um JSON válido.");
+      }
+
+      // Normalize to a flexible shape — the backend already accepts many variants,
+      // but we split messages into batches on the frontend so we can show progress
+      // and avoid huge payloads timing out.
+      const root = (payload && typeof payload === 'object' && payload.data && typeof payload.data === 'object') ? payload.data : payload;
+      let conversations: any[] = [];
+      if (Array.isArray(root?.conversations)) conversations = root.conversations;
+      else if (Array.isArray(root?.chats)) conversations = root.chats;
+      else if (Array.isArray(root)) conversations = root;
+
+      // More aggressive message collection
+      let allMessages: any[] = [];
+      if (Array.isArray(root?.messages)) allMessages = [...root.messages];
+      
+      // Always check for embedded messages even if top-level messages exist, 
+      // to ensure we get everything if the format is mixed
+      for (const c of conversations) {
+        const embedded = c?.messages || c?.chat_messages || c?.history || c?.msgs;
+        if (Array.isArray(embedded)) {
+          for (const m of embedded) {
+            allMessages.push({
+              ...m,
+              conversation_id: m.conversation_id || c.id || c.conversation_id || c.remote_jid || c.jid || c.chatId,
+              remote_jid: m.remote_jid || c.remote_jid || c.jid || c.chatId || c.chat_id,
+            });
+          }
+        }
+      }
+
+      // If we still have no messages, maybe the root itself is just a message array?
+      if (allMessages.length === 0 && Array.isArray(root)) {
+        const looksLikeMessages = root.some(item => item.content || item.text || item.body || item.message_id);
+        if (looksLikeMessages) {
+          allMessages = root;
+        }
+      }
+
+      // Dedup messages by id if possible before sending
+      const seenIds = new Set();
+      allMessages = allMessages.filter(m => {
+        const mid = m.message_id || m.id || m.key?.id;
+        if (!mid) return true;
+        if (seenIds.has(mid)) return false;
+        seenIds.add(mid);
+        return true;
+      });
+
+      const totalMsgs = allMessages.length;
+      const totalConvs = conversations.length;
+
+      if (totalMsgs === 0 && totalConvs === 0) {
+        throw new Error("Arquivo não contém conversas nem mensagens reconhecíveis.");
+      }
+
+      setImportStats((s) => ({ ...s, msgs_total: totalMsgs, convs_total: totalConvs }));
+      setImportStatus(`Enviando ${totalConvs} conversas e ${totalMsgs} mensagens...`);
+
+      // First batch: conversations + first slice of messages.
+      // Subsequent batches: only messages (without conversations) — they are matched by remote_jid on the backend.
+      const BATCH = 500;
+      let cursor = 0;
+      const acc = { convs_created: 0, convs_merged: 0, msgs_inserted: 0, msgs_skipped: 0 };
+      let batchIndex = 0;
+
+      while (cursor < Math.max(totalMsgs, 1)) {
+        const slice = allMessages.slice(cursor, cursor + BATCH);
+        const body: any = {
+          conversations: batchIndex === 0 ? conversations : [],
+          messages: slice,
+        };
+        setImportStatus(`Enviando lote ${batchIndex + 1} (${cursor + slice.length}/${totalMsgs} mensagens)...`);
+
+        const result = await api<{
+          conversations_created: number;
+          conversations_merged: number;
+          messages_inserted: number;
+          messages_skipped: number;
+        }>(`/api/connections/${connection.id}/import-history`, {
+          method: "POST",
+          body,
+          auth: true,
+        });
+
+        acc.convs_created += result.conversations_created || 0;
+        acc.convs_merged += result.conversations_merged || 0;
+        acc.msgs_inserted += result.messages_inserted || 0;
+        acc.msgs_skipped += result.messages_skipped || 0;
+
+        setImportStats({
+          convs_created: acc.convs_created,
+          convs_merged: acc.convs_merged,
+          msgs_inserted: acc.msgs_inserted,
+          msgs_skipped: acc.msgs_skipped,
+          msgs_total: totalMsgs,
+          convs_total: totalConvs,
+        });
+
+        cursor += BATCH;
+        batchIndex++;
+        const pct = totalMsgs > 0 ? Math.min(100, Math.round((Math.min(cursor, totalMsgs) / totalMsgs) * 100)) : 100;
+        setImportProgress(pct);
+
+        if (totalMsgs === 0) break;
+      }
+
+      setImportProgress(100);
+      setImportStatus("Importação concluída!");
+      setImportDone(true);
+      toast.success(
+        `Importação concluída: ${acc.convs_created} novas, ${acc.convs_merged} mescladas, ${acc.msgs_inserted} mensagens.`
+      );
+    } catch (error: any) {
+      const msg = error?.message || "Erro ao importar histórico";
+      setImportError(msg);
+      setImportStatus("Falha na importação");
+      toast.error(msg);
+    } finally {
+      setImportingConnectionId(null);
+    }
+  };
+
+   const handleConfigureUazapiWebhooks = async (connection: Connection) => {
+     setConfiguringUazapiWebhooks(connection.id);
+     try {
+       // First, update the webhook URL in our database
+       await api(`/api/connections/${connection.id}`, {
+         method: 'PATCH',
+         body: { webhookUrl: DEFAULT_UAZAPI_WEBHOOK_URL },
+       });
+ 
+        // Try to trigger the external configuration using the correct server-side endpoint
+        try {
+          await api(`/api/uazapi/${connection.id}/configure-webhook`, {
+            method: 'POST',
+          });
+        } catch (uazErr: any) {
+          // Fallback to the other common path if the first one fails with 404
+          if (uazErr.status === 404) {
+            await api(`/api/connections/${connection.id}/configure-uazapi-webhook`, {
+              method: 'POST',
+            });
+          } else {
+            throw uazErr;
+          }
+        }
+ 
+       toast.success('Webhook UAZAPI configurado e ativado com sucesso!');
+     } catch (error: any) {
+       console.error('Error configuring UAZAPI webhook:', error);
+       toast.error(error.message || 'Erro ao configurar webhook UAZAPI no servidor');
+     } finally {
+       setConfiguringUazapiWebhooks(null);
+     }
+   };
 
   const handleWebhookDiagnostic = async (connection: Connection) => {
     setDiagLoading(connection.id);
@@ -414,7 +802,7 @@ const handleGetQRCode = async (connection: Connection) => {
   };
 
   const handleConfigureWapiWebhooks = async (connection: Connection) => {
-    const isWapi = connection.provider === 'wapi' || !!connection.instance_id;
+    const isWapi = isWapiConnection(connection);
 
     if (!isWapi) {
       toast.info('Esta ação é apenas para conexões W-API');
@@ -493,7 +881,7 @@ const handleGetQRCode = async (connection: Connection) => {
   );
 
   const handleSyncWapiContacts = async (connection: Connection) => {
-    const isWapi = connection.provider === 'wapi' || !!connection.instance_id;
+    const isWapi = isWapiConnection(connection);
 
     if (!isWapi) {
       toast.info('Esta ação é apenas para conexões W-API');
@@ -529,7 +917,7 @@ const handleGetQRCode = async (connection: Connection) => {
   };
 
   const handleSyncWapiConversations = async (connection: Connection) => {
-    const isWapi = connection.provider === 'wapi' || !!connection.instance_id;
+    const isWapi = isWapiConnection(connection);
 
     if (!isWapi) {
       toast.info('Esta ação é apenas para conexões W-API');
@@ -650,7 +1038,21 @@ const handleGetQRCode = async (connection: Connection) => {
     setEditingConnection(connection);
     setEditName(connection.name);
     setEditInstanceId(connection.instance_id || '');
-    setEditWapiToken(''); // Don't show existing token for security
+    setEditWapiToken('');
+    setEditMetaToken('');
+    setEditMetaPhoneNumberId(connection.meta_phone_number_id || '');
+    setEditMetaWabaId(connection.meta_waba_id || '');
+    setEditOutOfOfficeEnabled(connection.out_of_office_message_enabled || false);
+    setEditOutOfOfficeMessage(connection.out_of_office_message || "");
+    
+    // Initialize business hours for all days
+    const days = [1, 2, 3, 4, 5, 6, 0]; // Seg to Dom
+    const existingHours = connection.business_hours || [];
+    const initialHours = days.map(d => {
+      const found = existingHours.find(h => h.day === d);
+      return found || { day: d, start: "08:00", end: "18:00", enabled: d !== 0 && d !== 6 };
+    });
+    setEditBusinessHours(initialHours);
     setEditDialogOpen(true);
   };
 
@@ -663,15 +1065,30 @@ const handleGetQRCode = async (connection: Connection) => {
     }
 
     const isWapi = editingConnection.provider === 'wapi' || !!editingConnection.instance_id;
+    const isMeta = editingConnection.provider === 'meta';
     
     if (isWapi && !editInstanceId.trim()) {
       toast.error('Instance ID é obrigatório');
       return;
     }
 
+    if (isMeta && !editMetaPhoneNumberId.trim()) {
+      toast.error('Phone Number ID é obrigatório');
+      return;
+    }
+    if (isMeta && !editMetaWabaId.trim()) {
+      toast.error('WABA ID é obrigatório');
+      return;
+    }
+
     setSavingEdit(true);
     try {
-      const body: Record<string, string> = { name: editName };
+      const body: any = { 
+        name: editName,
+        out_of_office_message_enabled: editOutOfOfficeEnabled,
+        out_of_office_message: editOutOfOfficeMessage,
+        business_hours: editBusinessHours,
+      };
       
       if (isWapi) {
         body.instance_id = editInstanceId;
@@ -680,14 +1097,22 @@ const handleGetQRCode = async (connection: Connection) => {
         }
       }
 
-      await api(`/api/connections/${editingConnection.id}`, {
+      if (isMeta) {
+        body.meta_phone_number_id = editMetaPhoneNumberId;
+        body.meta_waba_id = editMetaWabaId;
+        if (editMetaToken.trim()) {
+          body.meta_token = editMetaToken;
+        }
+      }
+
+      const result = await api<Connection>(`/api/connections/${editingConnection.id}`, {
         method: 'PATCH',
         body,
       });
 
       setConnections(prev => prev.map(c => 
         c.id === editingConnection.id 
-          ? { ...c, name: editName, instance_id: editInstanceId } 
+          ? result 
           : c
       ));
 
@@ -793,6 +1218,8 @@ const handleGetQRCode = async (connection: Connection) => {
           </div>
           
           <div className="flex items-center gap-2 sm:gap-4 flex-wrap">
+            <MetaApiHelpDialog />
+            <InstagramMessengerHelpDialog />
             {/* Plan limits badge */}
             {planLimits && (
               <Badge variant="outline" className="text-sm py-1 px-3">
@@ -813,7 +1240,7 @@ const handleGetQRCode = async (connection: Connection) => {
                   Nova Conexão
                 </Button>
               </DialogTrigger>
-            <DialogContent className="max-w-md">
+            <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
               <DialogHeader>
                 <DialogTitle>Nova Conexão WhatsApp</DialogTitle>
                 <DialogDescription>
@@ -824,12 +1251,13 @@ const handleGetQRCode = async (connection: Connection) => {
                 {/* Provider Selection */}
                 <div className="space-y-2">
                   <Label>Tipo de Conexão</Label>
-                  <Select value={newConnectionProvider} onValueChange={(v: 'wapi' | 'meta') => setNewConnectionProvider(v)}>
+                  <Select value={newConnectionProvider} onValueChange={(v: 'wapi' | 'meta' | 'uazapi') => setNewConnectionProvider(v)}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="wapi">W-API (WhatsApp não-oficial)</SelectItem>
+                      <SelectItem value="uazapi">UAZAPI (WhatsApp não-oficial)</SelectItem>
                       <SelectItem value="meta">Meta Cloud API (Oficial)</SelectItem>
                     </SelectContent>
                   </Select>
@@ -849,6 +1277,12 @@ const handleGetQRCode = async (connection: Connection) => {
                   <div className="rounded-lg border border-dashed p-3 bg-muted/30">
                     <p className="text-xs text-muted-foreground">
                       💡 A instância será criada automaticamente usando o token W-API configurado nas <strong>Configurações da Organização</strong>.
+                    </p>
+                  </div>
+                ) : newConnectionProvider === 'uazapi' ? (
+                  <div className="rounded-lg border border-dashed p-3 bg-muted/30">
+                    <p className="text-xs text-muted-foreground">
+                      💡 A instância UAZAPI será criada automaticamente usando a URL e admintoken configurados no <strong>painel Superadmin</strong>. Após criar, escaneie o QR Code para conectar.
                     </p>
                   </div>
                 ) : (
@@ -960,9 +1394,11 @@ const handleGetQRCode = async (connection: Connection) => {
                   <CardDescription className="text-xs truncate">
                     {connection.provider === 'meta'
                       ? `WABA: ${connection.meta_waba_id || ''}`
-                      : (connection.provider === 'wapi' || !!connection.instance_id)
-                        ? (connection.instance_id || 'W-API')
-                        : (connection.instance_name || '')}
+                      : isUazapiConnection(connection)
+                        ? (connection.instance_id || 'UAZAPI')
+                        : isWapiConnection(connection)
+                          ? (connection.instance_id || 'W-API')
+                          : (connection.instance_name || '')}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -978,13 +1414,15 @@ const handleGetQRCode = async (connection: Connection) => {
                       <Badge variant="outline" className="text-[10px] px-1.5">
                         {connection.provider === 'meta' 
                           ? 'Meta API'
-                          : (connection.provider === 'wapi' || !!connection.instance_id) ? 'W-API' : 'Evolution'}
+                          : isUazapiConnection(connection)
+                            ? 'UAZAPI'
+                            : isWapiConnection(connection) ? 'W-API' : 'Evolution'}
                       </Badge>
                       <code className="text-[10px] truncate flex-1">
                         {connection.provider === 'meta'
                           ? connection.meta_phone_number_id
-                          : (connection.provider === 'wapi' || !!connection.instance_id) 
-                            ? connection.instance_id 
+                          : (isWapiConnection(connection) || isUazapiConnection(connection))
+                            ? connection.instance_id
                             : connection.instance_name}
                       </code>
                     </div>
@@ -1056,7 +1494,7 @@ const handleGetQRCode = async (connection: Connection) => {
                             <code className="text-xs bg-background px-2 py-1 rounded border flex-1 break-all">
                               {connection.meta_webhook_verify_token || 'Não gerado'}
                             </code>
-                            {connection.meta_webhook_verify_token && (
+                            {connection.meta_webhook_verify_token ? (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1068,13 +1506,65 @@ const handleGetQRCode = async (connection: Connection) => {
                               >
                                 <Copy className="h-3 w-3" />
                               </Button>
-                            )}
+                            ) : null}
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 shrink-0"
+                              title={connection.meta_webhook_verify_token ? 'Regenerar token' : 'Gerar token'}
+                              disabled={connectingMeta === connection.id}
+                              onClick={() => handleMetaConnect(connection)}
+                            >
+                              {connectingMeta === connection.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3 w-3" />
+                              )}
+                            </Button>
                           </div>
                         </div>
                       </div>
                       <p className="text-[10px] text-muted-foreground">
-                        Após configurar, clique em "Verificar e salvar" no Meta Business Suite.
+                        {!connection.meta_webhook_verify_token 
+                          ? 'Clique no ícone ↻ ao lado para gerar o token, depois configure no Meta Business Suite.'
+                          : 'Após configurar, clique em "Verificar e salvar" no Meta Business Suite.'
+                        }
                       </p>
+
+                      {/* URLs para configuração do App na Meta */}
+                      <div className="pt-3 mt-2 border-t space-y-2">
+                        <p className="text-xs font-medium">URLs do App (Meta Business / Facebook Developers)</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Use estas URLs ao configurar seu App no Meta para Desenvolvedores (Configurações Básicas, Política de Privacidade, Termos, Exclusão de Dados e Domínios).
+                        </p>
+                        {[
+                          { label: 'Política de Privacidade', value: `${window.location.origin}/politica-privacidade` },
+                          { label: 'Termos de Serviço', value: `${window.location.origin}/termos-servico` },
+                          { label: 'Exclusão de Dados do Usuário', value: `${window.location.origin}/exclusao-dados` },
+                          { label: 'Domínio do App', value: window.location.hostname },
+                          { label: 'URL do Site', value: window.location.origin },
+                        ].map((item) => (
+                          <div key={item.label}>
+                            <Label className="text-xs text-muted-foreground">{item.label}</Label>
+                            <div className="flex items-center gap-1">
+                              <code className="text-xs bg-background px-2 py-1 rounded border flex-1 break-all">
+                                {item.value}
+                              </code>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 shrink-0"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(item.value);
+                                  toast.success(`${item.label} copiado!`);
+                                }}
+                              >
+                                <Copy className="h-3 w-3" />
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -1095,6 +1585,26 @@ const handleGetQRCode = async (connection: Connection) => {
                     </div>
                     <Badge variant="outline" className="text-xs">
                       Configurar
+                    </Badge>
+                  </div>
+
+                  {/* AI Agent always-on selector */}
+                  <div
+                    className="flex items-center justify-between rounded-lg border p-3 bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
+                    onClick={() => {
+                      setAgentDialogConnection(connection);
+                      setAgentDialogOpen(true);
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Bot className="h-4 w-4 text-primary" />
+                      <div>
+                        <p className="text-sm font-medium">Agente IA Sempre Ativo</p>
+                        <p className="text-xs text-muted-foreground">Atendimento automático com contexto do chat</p>
+                      </div>
+                    </div>
+                    <Badge variant="outline" className="text-xs">
+                      Escolher agente
                     </Badge>
                   </div>
 
@@ -1135,15 +1645,32 @@ const handleGetQRCode = async (connection: Connection) => {
                       </>
                     ) : (
                       <>
-                        <Button 
-                          variant="default" 
-                          size="sm"
-                          className="flex-1"
-                          onClick={() => handleGetQRCode(connection)}
-                        >
-                          <QrCode className="h-4 w-4 mr-1" />
-                          Conectar
-                        </Button>
+                        {connection.provider === 'meta' ? (
+                          <Button 
+                            variant="default" 
+                            size="sm"
+                            className="flex-1"
+                            disabled={connectingMeta === connection.id}
+                            onClick={() => handleMetaConnect(connection)}
+                          >
+                            {connectingMeta === connection.id ? (
+                              <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                            ) : (
+                              <Globe className="h-4 w-4 mr-1" />
+                            )}
+                            Conectar Meta
+                          </Button>
+                        ) : (
+                          <Button 
+                            variant="default" 
+                            size="sm"
+                            className="flex-1"
+                            onClick={() => handleGetQRCode(connection)}
+                          >
+                            <QrCode className="h-4 w-4 mr-1" />
+                            Conectar
+                          </Button>
+                        )}
                         <Button 
                           variant="outline" 
                           size="sm"
@@ -1174,7 +1701,7 @@ const handleGetQRCode = async (connection: Connection) => {
                     </Button>
 
                     {/* W-API: Configure webhooks */}
-                    {(connection.provider === 'wapi' || !!connection.instance_id) && (
+                    {isWapiConnection(connection) && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1190,8 +1717,82 @@ const handleGetQRCode = async (connection: Connection) => {
                       </Button>
                     )}
                     
-                    {/* W-API: Sync contacts */}
-                    {(connection.provider === 'wapi' || !!connection.instance_id) && connection.status === 'connected' && (
+                    {/* UAZAPI: Actions */}
+                    {isUazapiConnection(connection) && (
+                      <div className="flex gap-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleConfigureUazapiWebhooks(connection)}
+                          disabled={configuringUazapiWebhooks === connection.id}
+                          title="Configurar webhook (UAZAPI)"
+                        >
+                          {configuringUazapiWebhooks === connection.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Settings2 className="h-4 w-4" />
+                          )}
+                        </Button>
+                        {connection.status === 'connected' && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleSyncUazapiContacts(connection)}
+                            disabled={syncingUazapiContacts === connection.id}
+                            title="Sincronizar contatos do celular (UAZAPI)"
+                          >
+                            {syncingUazapiContacts === connection.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Download className="h-4 w-4" />
+                            )}
+                          </Button>
+                        )}
+                        {connection.status === 'connected' && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleResyncUazapiNames(connection)}
+                            disabled={resyncingNames === connection.id}
+                            title="Corrigir nomes das conversas usando a agenda do WhatsApp"
+                          >
+                            {resyncingNames === connection.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <UserCheck className="h-4 w-4" />
+                            )}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* UAZAPI Sync progress bar */}
+                    {syncingUazapiContacts === connection.id && uazapiSyncProgress && (
+                      <div className="w-full mt-2 space-y-1.5 col-span-full animate-in fade-in slide-in-from-top-2 duration-300">
+                        <div className="flex items-center justify-between text-xs text-muted-foreground">
+                          <span className="flex items-center gap-1">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            {uazapiSyncProgress.status}
+                          </span>
+                          {uazapiSyncProgress.total > 0 && (
+                            <span className="font-medium">
+                              {uazapiSyncProgress.current}/{uazapiSyncProgress.total} contatos
+                            </span>
+                          )}
+                        </div>
+                        {uazapiSyncProgress.total > 0 && (
+                          <>
+                            <Progress value={(uazapiSyncProgress.current / uazapiSyncProgress.total) * 100} className="h-2" />
+                            <div className="flex gap-3 text-[10px] text-muted-foreground mt-1">
+                              {uazapiSyncProgress.created !== undefined && <span>{uazapiSyncProgress.created} novos</span>}
+                              {uazapiSyncProgress.updated !== undefined && <span>{uazapiSyncProgress.updated} atualizados</span>}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {isWapiConnection(connection) && connection.status === 'connected' && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1208,7 +1809,7 @@ const handleGetQRCode = async (connection: Connection) => {
                     )}
 
                     {/* W-API: Sync conversations */}
-                    {(connection.provider === 'wapi' || !!connection.instance_id) && connection.status === 'connected' && (
+                    {isWapiConnection(connection) && connection.status === 'connected' && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1245,7 +1846,7 @@ const handleGetQRCode = async (connection: Connection) => {
                     )}
 
                     {/* W-API: Sync profile pictures */}
-                    {(connection.provider === 'wapi' || !!connection.instance_id) && connection.status === 'connected' && (
+                    {isWapiConnection(connection) && connection.status === 'connected' && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1262,7 +1863,7 @@ const handleGetQRCode = async (connection: Connection) => {
                     )}
 
                     {/* W-API: Validate all contacts */}
-                    {(connection.provider === 'wapi' || !!connection.instance_id) && connection.status === 'connected' && (
+                    {isWapiConnection(connection) && connection.status === 'connected' && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1278,7 +1879,7 @@ const handleGetQRCode = async (connection: Connection) => {
                       </Button>
                     )}
 
-                    {!(connection.provider === 'wapi' || !!connection.instance_id) && (
+                    {!isWapiConnection(connection) && !isUazapiConnection(connection) && connection.provider !== 'meta' && (
                       <Popover>
                         <PopoverTrigger asChild>
                           <Button 
@@ -1342,6 +1943,30 @@ const handleGetQRCode = async (connection: Connection) => {
                       title="Migrar conversas de outra conexão"
                     >
                       <History className="h-4 w-4 text-primary" />
+                    </Button>
+
+                    {/* Import history from a previous Gleego export (.json) */}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        const input = document.createElement('input');
+                        input.type = 'file';
+                        input.accept = 'application/json,.json';
+                        input.onchange = (e: any) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleImportHistoryFile(connection, file);
+                        };
+                        input.click();
+                      }}
+                      disabled={importingConnectionId === connection.id}
+                      title="Importar histórico de chat de uma versão anterior"
+                    >
+                      {importingConnectionId === connection.id ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                      ) : (
+                        <Upload className="h-4 w-4 text-primary" />
+                      )}
                     </Button>
 
                     {/* Delete button - always visible */}
@@ -1483,7 +2108,7 @@ const handleGetQRCode = async (connection: Connection) => {
             setPairingPhone('');
           }
         }}>
-          <DialogContent className="sm:max-w-md">
+          <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 <QrCode className="h-5 w-5 text-primary" />
@@ -1684,57 +2309,278 @@ const handleGetQRCode = async (connection: Connection) => {
               setEditName('');
               setEditInstanceId('');
               setEditWapiToken('');
+              setEditMetaToken('');
+              setEditMetaPhoneNumberId('');
+              setEditMetaWabaId('');
             }
           }}
         >
-          <DialogContent className="max-w-md">
-            <DialogHeader>
+          <DialogContent className="max-w-lg max-h-[90vh] flex flex-col p-0">
+            <DialogHeader className="p-6 pb-2">
               <DialogTitle>Editar Conexão</DialogTitle>
               <DialogDescription>
-                {editingConnection && (editingConnection.provider === 'wapi' || !!editingConnection.instance_id)
-                  ? 'Atualize os dados da sua conexão W-API.'
-                  : 'Dê um nome amigável para sua conexão.'}
+                Configure os detalhes técnicos e automações da sua conexão.
               </DialogDescription>
             </DialogHeader>
-            <div className="space-y-4 py-4">
-              <div className="space-y-2">
-                <Label>Nome Amigável</Label>
-                <Input 
-                  placeholder="Ex: WhatsApp Principal, Vendas, Suporte..."
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                />
-                <p className="text-xs text-muted-foreground">
-                  Este nome será exibido no chat e em toda a plataforma
-                </p>
+
+            <Tabs defaultValue="geral" className="flex-1 flex flex-col overflow-hidden">
+              <div className="px-6 border-b">
+                <TabsList className="w-full justify-start h-auto p-0 bg-transparent gap-6">
+                  <TabsTrigger 
+                    value="geral" 
+                    className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-0 py-2 text-sm font-medium"
+                  >
+                    Geral
+                  </TabsTrigger>
+                  <TabsTrigger 
+                    value="automacoes" 
+                    className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-0 py-2 text-sm font-medium"
+                  >
+                    Mensagens Automáticas
+                  </TabsTrigger>
+                </TabsList>
               </div>
-              
-              {/* W-API specific fields */}
-              {editingConnection && (editingConnection.provider === 'wapi' || !!editingConnection.instance_id) && (
-                <>
-                  <div className="space-y-2">
-                    <Label>Instance ID</Label>
-                    <Input 
-                      placeholder="Seu Instance ID da W-API"
-                      value={editInstanceId}
-                      onChange={(e) => setEditInstanceId(e.target.value)}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Token (deixe em branco para manter o atual)</Label>
-                    <Input 
-                      type="password"
-                      placeholder="Novo token (opcional)"
-                      value={editWapiToken}
-                      onChange={(e) => setEditWapiToken(e.target.value)}
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      Por segurança, o token atual não é exibido.
-                    </p>
-                  </div>
-                </>
-              )}
-            </div>
+
+              <ScrollArea className="flex-1 overflow-y-auto">
+                <div className="p-6">
+                  <TabsContent value="geral" className="mt-0 space-y-4">
+                    <div className="space-y-2">
+                      <Label>Nome Amigável</Label>
+                      <Input 
+                        placeholder="Ex: WhatsApp Principal, Vendas, Suporte..."
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        Este nome será exibido no chat e em toda a plataforma
+                      </p>
+                    </div>
+                    
+                    {/* W-API and UAZAPI specific fields */}
+                    {editingConnection && (editingConnection.provider === 'wapi' || isUazapiConnection(editingConnection) || !!editingConnection.instance_id) && (
+                      <div className="space-y-4">
+                        {!isUazapiConnection(editingConnection) && (
+                          <div className="space-y-2">
+                            <Label>Instance ID</Label>
+                            <Input 
+                              placeholder="Seu Instance ID"
+                              value={editInstanceId}
+                              onChange={(e) => setEditInstanceId(e.target.value)}
+                            />
+                          </div>
+                        )}
+                        
+                        {isUazapiConnection(editingConnection) && (
+                          <div className="space-y-4 rounded-lg border border-primary/20 p-4 bg-primary/5">
+                            <div className="flex items-center gap-2 mb-1">
+                              <Settings2 className="h-4 w-4 text-primary" />
+                              <h4 className="font-semibold text-sm">Configuração de Webhook UAZAPI</h4>
+                            </div>
+                            <div className="space-y-2">
+                              <Label className="text-xs">URL do Webhook</Label>
+                              <div className="flex items-center gap-2">
+                                <code className="text-[10px] bg-background px-2 py-1 rounded border flex-1 break-all">
+                                  {DEFAULT_UAZAPI_WEBHOOK_URL}
+                                </code>
+                                <Button
+                                  variant="outline"
+                                  size="icon"
+                                  className="h-8 w-8"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(DEFAULT_UAZAPI_WEBHOOK_URL);
+                                    toast.success('URL copiada!');
+                                  }}
+                                >
+                                  <Copy className="h-3 w-3" />
+                                </Button>
+                              </div>
+                            </div>
+                            <Button 
+                              className="w-full mt-2" 
+                              variant="default"
+                              size="sm"
+                              onClick={() => handleConfigureUazapiWebhooks(editingConnection)}
+                              disabled={configuringUazapiWebhooks === editingConnection.id}
+                            >
+                              {configuringUazapiWebhooks === editingConnection.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                              ) : (
+                                <RefreshCw className="h-4 w-4 mr-2" />
+                              )}
+                              Ativar Webhook Automaticamente
+                            </Button>
+                          </div>
+                        )}
+                        <div className="space-y-2">
+                          <Label>Token (deixe em branco para manter o atual)</Label>
+                          <Input 
+                            type="password"
+                            placeholder="Novo token (opcional)"
+                            value={editWapiToken}
+                            onChange={(e) => setEditWapiToken(e.target.value)}
+                          />
+                          <p className="text-xs text-muted-foreground">
+                            Por segurança, o token atual não é exibido.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Meta API specific fields */}
+                    {editingConnection?.provider === 'meta' && (
+                      <div className="space-y-4">
+                        <div className="space-y-2">
+                          <Label>WABA ID</Label>
+                          <Input 
+                            placeholder="WhatsApp Business Account ID"
+                            value={editMetaWabaId}
+                            onChange={(e) => setEditMetaWabaId(e.target.value)}
+                          />
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Phone Number ID</Label>
+                          <Input 
+                            placeholder="ID do número de telefone"
+                            value={editMetaPhoneNumberId}
+                            onChange={(e) => setEditMetaPhoneNumberId(e.target.value)}
+                          />
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Token de Acesso Permanente</Label>
+                          {editingConnection.meta_token && !editMetaToken && (
+                            <div className="flex items-center gap-2 p-2 rounded bg-muted text-xs font-mono">
+                              <span>{'•'.repeat(20)}{editingConnection.meta_token.slice(-6)}</span>
+                              <Button variant="ghost" size="sm" className="h-6 text-xs" onClick={() => setEditMetaToken(editingConnection.meta_token || '')}>
+                                Alterar
+                              </Button>
+                            </div>
+                          )}
+                          {(!editingConnection.meta_token || editMetaToken !== '') && (
+                            <Input 
+                              type="password"
+                              placeholder={editingConnection.meta_token ? "Novo token" : "EAAxxxxxxx..."}
+                              value={editMetaToken}
+                              onChange={(e) => setEditMetaToken(e.target.value)}
+                            />
+                          )}
+                        </div>
+                        {editingConnection.meta_webhook_verify_token && (
+                          <div className="space-y-2">
+                            <Label>Webhook Verify Token</Label>
+                            <div className="flex gap-2">
+                              <Input 
+                                readOnly
+                                value={editingConnection.meta_webhook_verify_token}
+                                className="font-mono text-xs"
+                              />
+                              <Button 
+                                variant="outline" 
+                                size="icon"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(editingConnection.meta_webhook_verify_token!);
+                                  toast.success('Verify Token copiado!');
+                                }}
+                              >
+                                <Copy className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </TabsContent>
+
+                  <TabsContent value="automacoes" className="mt-0 space-y-6">
+                    <div className="space-y-4">
+                      <div className="space-y-4 rounded-lg border p-4 bg-muted/20">
+                        <div className="flex items-center justify-between">
+                          <div className="space-y-0.5">
+                            <Label className="text-sm font-semibold">Mensagem Fora de Horário</Label>
+                            <p className="text-xs text-muted-foreground">Enviada fora do horário de trabalho definido</p>
+                          </div>
+                          <Switch 
+                            checked={editOutOfOfficeEnabled} 
+                            onCheckedChange={setEditOutOfOfficeEnabled} 
+                          />
+                        </div>
+                        {editOutOfOfficeEnabled && (
+                          <Textarea 
+                            placeholder="Olá! Nosso horário de atendimento é de segunda a sexta, das 08h às 18h."
+                            value={editOutOfOfficeMessage}
+                            onChange={(e) => setEditOutOfOfficeMessage(e.target.value)}
+                            className="text-xs min-h-[80px]"
+                          />
+                        )}
+                      </div>
+
+                      <div className="space-y-4 p-4 border rounded-lg bg-muted/10">
+                        <h5 className="text-sm font-semibold flex items-center gap-2">
+                          <History className="h-4 w-4 text-primary" />
+                          Horário de Trabalho
+                        </h5>
+                      <div className="space-y-4">
+                        {[
+                          { id: 1, label: 'Segunda-feira' },
+                          { id: 2, label: 'Terça-feira' },
+                          { id: 3, label: 'Quarta-feira' },
+                          { id: 4, label: 'Quinta-feira' },
+                          { id: 5, label: 'Sexta-feira' },
+                          { id: 6, label: 'Sábado' },
+                          { id: 0, label: 'Domingo' }
+                        ].map((day) => {
+                          const hours = editBusinessHours.find(h => h.day === day.id) || { day: day.id, start: "08:00", end: "18:00", enabled: false };
+                          return (
+                            <div key={day.id} className="p-3 border rounded-lg bg-muted/5 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                  <Checkbox 
+                                    id={`day-${day.id}`} 
+                                    checked={hours.enabled}
+                                    onCheckedChange={(checked) => {
+                                      setEditBusinessHours(prev => prev.map(h => h.day === day.id ? { ...h, enabled: !!checked } : h));
+                                    }}
+                                  />
+                                  <Label htmlFor={`day-${day.id}`} className="text-sm font-medium cursor-pointer">{day.label}</Label>
+                                </div>
+                                {!hours.enabled && <Badge variant="secondary" className="text-[10px]">Fechado</Badge>}
+                              </div>
+                              
+                              {hours.enabled && (
+                                <div className="grid grid-cols-2 gap-4 pl-6">
+                                  <div className="space-y-1">
+                                    <Label className="text-[10px]">Início</Label>
+                                    <Input 
+                                      type="time" 
+                                      value={hours.start}
+                                      onChange={(e) => {
+                                        setEditBusinessHours(prev => prev.map(h => h.day === day.id ? { ...h, start: e.target.value } : h));
+                                      }}
+                                      className="h-8 text-xs"
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <Label className="text-[10px]">Fim</Label>
+                                    <Input 
+                                      type="time" 
+                                      value={hours.end}
+                                      onChange={(e) => {
+                                        setEditBusinessHours(prev => prev.map(h => h.day === day.id ? { ...h, end: e.target.value } : h));
+                                      }}
+                                      className="h-8 text-xs"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                        </div>
+                      </div>
+                    </div>
+                  </TabsContent>
+                </div>
+              </ScrollArea>
+            </Tabs>
             <DialogFooter>
               <Button variant="outline" onClick={() => setEditDialogOpen(false)}>
                 Cancelar
@@ -1759,6 +2605,16 @@ const handleGetQRCode = async (connection: Connection) => {
           onOpenChange={setLeadDistributionDialogOpen}
           connection={leadDistributionConnection}
         />
+
+        {/* AI Agent Always-On Dialog */}
+        {agentDialogConnection && (
+          <ConnectionAIAgentDialog
+            open={agentDialogOpen}
+            onClose={() => { setAgentDialogOpen(false); setAgentDialogConnection(null); }}
+            connectionId={agentDialogConnection.id}
+            connectionName={agentDialogConnection.name}
+          />
+        )}
 
         {/* Migrate Conversations Dialog */}
         <Dialog open={migrateDialogOpen} onOpenChange={setMigrateDialogOpen}>
@@ -1815,6 +2671,76 @@ const handleGetQRCode = async (connection: Connection) => {
                 ) : (
                   'Migrar Conversas'
                 )}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Import History Progress Dialog */}
+        <Dialog
+          open={importDialogOpen}
+          onOpenChange={(open) => {
+            // Prevent closing while importing
+            if (!open && importingConnectionId) return;
+            setImportDialogOpen(open);
+          }}
+        >
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Importar Histórico</DialogTitle>
+              <DialogDescription>
+                {importError
+                  ? "A importação falhou."
+                  : importDone
+                    ? "Histórico importado com sucesso para esta conexão."
+                    : "Aguarde enquanto enviamos os dados para o servidor."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4 py-2">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-muted-foreground">{importStatus}</span>
+                  <span className="font-medium">{importProgress}%</span>
+                </div>
+                <Progress value={importProgress} className="h-2" />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                <div className="rounded-md border p-3">
+                  <div className="text-xs text-muted-foreground">Conversas</div>
+                  <div className="font-semibold">
+                    {importStats.convs_created + importStats.convs_merged} / {importStats.convs_total}
+                  </div>
+                  <div className="text-xs text-muted-foreground mt-1">
+                    {importStats.convs_created} novas · {importStats.convs_merged} mescladas
+                  </div>
+                </div>
+                <div className="rounded-md border p-3">
+                  <div className="text-xs text-muted-foreground">Mensagens</div>
+                  <div className="font-semibold">
+                    {importStats.msgs_inserted} / {importStats.msgs_total}
+                  </div>
+                  <div className="text-xs text-muted-foreground mt-1">
+                    {importStats.msgs_skipped} ignoradas (duplicadas)
+                  </div>
+                </div>
+              </div>
+
+              {importError && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                  {importError}
+                </div>
+              )}
+            </div>
+
+            <DialogFooter>
+              <Button
+                variant="outline"
+                onClick={() => setImportDialogOpen(false)}
+                disabled={!!importingConnectionId}
+              >
+                {importDone || importError ? "Fechar" : "Aguarde..."}
               </Button>
             </DialogFooter>
           </DialogContent>

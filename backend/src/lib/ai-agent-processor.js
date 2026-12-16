@@ -14,6 +14,10 @@ import { callAI, callAIWithTools } from './ai-caller.js';
 import { logInfo, logError } from '../logger.js';
 import { searchKnowledge } from './knowledge-processor.js';
 import * as whatsappProvider from './whatsapp-provider.js';
+import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
+import { normalizeBrazilDateTime } from './timezone.js';
+import { getAgentAIConfig } from './ai-config.js';
+import { setLocalTypingStatus } from '../routes/evolution.js';
 
 // ==================== MESSAGE BATCHING ====================
 // Collects multiple messages from same contact within a window before processing
@@ -113,18 +117,32 @@ async function processMessageInternal({
   messageContent, messageType, mediaUrl, mediaMimetype, mediaFilename,
 }) {
   try {
+    logInfo('ai_agent_processor.message_received', {
+      connectionId: connection?.id,
+      connectionName: connection?.name,
+      conversationId,
+      contactPhone,
+      messageType,
+      hasMedia: !!mediaUrl,
+      contentPreview: typeof messageContent === 'string' ? messageContent.substring(0, 80) : null,
+    });
     // Supported message types
     const supportedTypes = ['text', 'image', 'audio', 'video', 'document', 'sticker'];
     if (!supportedTypes.includes(messageType)) {
+      logInfo('ai_agent_processor.unsupported_message_type', { conversationId, messageType });
       return { handled: false };
     }
     // Need at least content or media
     if (!messageContent && !mediaUrl && messageType === 'text') {
+      logInfo('ai_agent_processor.empty_message_skipped', { conversationId });
       return { handled: false };
     }
 
     const organizationId = connection.organization_id;
-    if (!organizationId) return { handled: false };
+    if (!organizationId) {
+      logInfo('ai_agent_processor.no_organization_on_connection', { connectionId: connection?.id });
+      return { handled: false };
+    }
 
     // 1. Check for active session first
     let session = await getActiveSession(conversationId);
@@ -146,16 +164,38 @@ async function processMessageInternal({
     }
 
     // 2. If no active session, check if an agent is linked to this connection
+    let preloadedAgent = null; // keep reference for global agents (they don't live in ai_agents)
     if (!session) {
       let agent = await findAgentForConnection(connection.id, messageContent);
+      let agentSource = 'regular';
       
       // 2.1 If no regular agent, check for global agent activations
       if (!agent) {
         agent = await findGlobalAgentForConnection(connection.id);
+        agentSource = agent ? 'global' : 'none';
       }
       
-      if (!agent) return { handled: false };
+      if (!agent) {
+        logInfo('ai_agent_processor.no_agent_for_connection', {
+          connectionId: connection.id,
+          connectionName: connection.name,
+          conversationId,
+          contactPhone,
+          messageType,
+        });
+        return { handled: false };
+      }
 
+      logInfo('ai_agent_processor.agent_resolved_for_connection', {
+        connectionId: connection.id,
+        agentId: agent.id,
+        agentName: agent.name,
+        agentSource,
+        conversationId,
+        contactPhone,
+      });
+
+      preloadedAgent = agent;
       // Create a new session
       session = await createSession(agent.id, conversationId, contactPhone, contactName);
       session._isNewSession = true;
@@ -168,6 +208,27 @@ async function processMessageInternal({
         isGlobal: !!agent._isGlobalAgent,
       });
 
+      // Seed session with the last 30 WhatsApp messages so the AI has full context
+      // and doesn't need to ask the contact for info already shared in the chat history.
+      try {
+        const seedResult = await query(`
+          SELECT content, from_me FROM chat_messages
+          WHERE conversation_id = $1 
+            AND content IS NOT NULL AND content != ''
+            AND COALESCE(is_deleted, false) = false
+          ORDER BY created_at DESC LIMIT 30
+        `, [conversationId]);
+        const seeds = seedResult.rows.reverse();
+        for (const m of seeds) {
+          await saveAgentMessage(session.id, m.from_me ? 'assistant' : 'user', m.content, 0);
+        }
+        if (seeds.length > 0) {
+          logInfo('ai_agent_processor.session_auto_seeded', { sessionId: session.id, count: seeds.length });
+        }
+      } catch (seedErr) {
+        logError('ai_agent_processor.auto_seed_error', seedErr);
+      }
+
       // Send greeting message if configured and it's a brand new session
       if (agent.greeting_message) {
         await sendAgentMessage(connection, contactPhone, agent.greeting_message, session.id);
@@ -176,19 +237,35 @@ async function processMessageInternal({
       }
     }
 
-    // 3. Load the agent
-    const agentResult = await query(
-      `SELECT * FROM ai_agents WHERE id = $1 AND is_active = true`,
-      [session.agent_id]
-    );
-
-    if (agentResult.rows.length === 0) {
-      // Agent was deactivated, end session
-      await endSession(session.id, 'agent_deactivated');
-      return { handled: false };
+    // 3. Load the agent (regular first, fall back to global agent if not found)
+    let agent;
+    if (preloadedAgent) {
+      // Use the agent we already resolved (preserves _isGlobalAgent + injected system_prompt)
+      agent = preloadedAgent;
+    } else {
+      const agentResult = await query(
+        `SELECT * FROM ai_agents WHERE id = $1 AND is_active = true`,
+        [session.agent_id]
+      );
+      if (agentResult.rows.length > 0) {
+        agent = agentResult.rows[0];
+      } else {
+        // Session may belong to a global agent — re-resolve from the connection
+        const globalAgent = await findGlobalAgentForConnection(connection.id);
+        if (globalAgent && globalAgent.id === session.agent_id) {
+          agent = globalAgent;
+          logInfo('ai_agent_processor.global_agent_reloaded', {
+            sessionId: session.id, agentId: globalAgent.id, agentName: globalAgent.name,
+          });
+        } else {
+          logInfo('ai_agent_processor.agent_not_found_ending_session', {
+            sessionId: session.id, agentId: session.agent_id,
+          });
+          await endSession(session.id, 'agent_deactivated');
+          return { handled: false };
+        }
+      }
     }
-
-    const agent = agentResult.rows[0];
 
     // 4. Check handoff keywords (only for text messages)
     const handoffKeywords = parseArray(agent.handoff_keywords, ['humano', 'atendente', 'pessoa']);
@@ -307,65 +384,118 @@ async function processMessageInternal({
     // 7. Build conversation history from session
     const history = await getSessionHistory(session.id, agent.context_window || 10);
 
-    // 8. Build system prompt with RAG knowledge base
-    const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, aiConfig);
-
-    // 8. Build messages array
-    const messages = [
-      { role: 'system', content: systemPrompt },
-      ...history,
-    ];
-
-    // Add current user message (might be multimodal for images)
-    if (Array.isArray(userMessageForAI)) {
-      messages.push({ role: 'user', content: userMessageForAI });
-    } else {
-      messages.push({ role: 'user', content: userMessageForAI || userMessageForHistory });
-    }
-
-    // 9. Build tools based on capabilities
-    const tools = await buildToolsForAgent(agent, capabilities, organizationId);
-
-    // 10. Get AI config (already loaded above)
-    // const aiConfig = await getAgentAIConfig(agent, organizationId);  // reuse from above
-
-    // 11. Call AI
+    // 8. Resolve AppBarber availability deterministically when the customer already gave the required inputs.
     let result;
     let toolCallsExecuted = [];
     const startTime = Date.now();
+    const deterministicAppBarberResult = capabilities.includes('appbarber')
+      ? await maybeHandleDeterministicAppBarberAvailability({
+          agent,
+          history,
+          currentMessage: userMessageForHistory || messageContent || '',
+        })
+      : null;
 
-    const userId = agent.default_user_id || agent.created_by;
+    if (deterministicAppBarberResult?.handled) {
+      result = {
+        content: deterministicAppBarberResult.responseText,
+        tokensUsed: 0,
+        model: aiConfig.model,
+        toolCallsExecuted: deterministicAppBarberResult.toolCallsExecuted || [],
+        lastModelContent: null,
+      };
+      toolCallsExecuted = deterministicAppBarberResult.toolCallsExecuted || [];
 
-    if (tools.length > 0) {
-      const toolExecutor = createToolExecutor(organizationId, userId);
-      result = await callAIWithTools(aiConfig, messages, {
-        temperature: parseFloat(agent.temperature) || 0.7,
-        maxTokens: parseInt(agent.max_tokens, 10) || 1000,
-        tools,
-      }, toolExecutor);
-      toolCallsExecuted = result.toolCallsExecuted || [];
-    } else {
-      result = await callAI(aiConfig, messages, {
-        temperature: parseFloat(agent.temperature) || 0.7,
-        maxTokens: parseInt(agent.max_tokens, 10) || 1000,
+      logInfo('ai_agent_processor.appbarber_deterministic_handled', {
+        sessionId: session.id,
+        agentId: agent.id,
+        toolCallsCount: toolCallsExecuted.length,
+        responsePreview: String(deterministicAppBarberResult.responseText || '').substring(0, 240),
       });
+    } else {
+      // 9. Build system prompt with RAG knowledge base
+      const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, aiConfig);
+
+      // 10. Build messages array
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        ...history,
+      ];
+
+      // Add current user message (might be multimodal for images)
+      if (Array.isArray(userMessageForAI)) {
+        messages.push({ role: 'user', content: userMessageForAI });
+      } else {
+        messages.push({ role: 'user', content: userMessageForAI || userMessageForHistory });
+      }
+
+      // 11. Build tools based on capabilities
+      const tools = await buildToolsForAgent(agent, capabilities, organizationId);
+      const userId = agent.default_user_id || agent.created_by;
+
+      if (tools.length > 0) {
+        const toolExecutor = createToolExecutor(organizationId, userId, agent, session, connection, contactPhone);
+        logInfo('ai_agent_processor.tools_registered', {
+          sessionId: session.id,
+          agentId: agent.id,
+          agentName: agent.name,
+          toolNames: tools.map(t => t.function?.name || 'unknown'),
+          capabilities,
+        });
+        result = await callAIWithTools(aiConfig, messages, {
+          temperature: parseFloat(agent.temperature) || 0.7,
+          maxTokens: parseInt(agent.max_tokens, 10) || 1000,
+          tools,
+        }, toolExecutor, 8);
+        toolCallsExecuted = result.toolCallsExecuted || [];
+        logInfo('ai_agent_processor.tools_finished', {
+          sessionId: session.id,
+          agentId: agent.id,
+          toolCallsCount: toolCallsExecuted.length,
+          toolsUsed: toolCallsExecuted.map(t => t.name),
+        });
+      } else {
+        result = await callAI(aiConfig, messages, {
+          temperature: parseFloat(agent.temperature) || 0.7,
+          maxTokens: parseInt(agent.max_tokens, 10) || 1000,
+        });
+      }
     }
 
     const responseTime = Date.now() - startTime;
-    const responseText = result.content || agent.fallback_message || 'Desculpe, não consegui processar sua mensagem.';
+    let responseText = result.content || agent.fallback_message || 'Desculpe, não consegui processar sua mensagem.';
+
+    if (!deterministicAppBarberResult?.handled && capabilities.includes('appbarber')) {
+      const requiredTool = detectAppBarberRequiredTool(userMessageForHistory || userMessageForAI || messageContent);
+      if (requiredTool) {
+        const matchingToolCalls = toolCallsExecuted.filter(call => call.name === requiredTool);
+        const latestToolCall = matchingToolCalls[matchingToolCalls.length - 1] || null;
+        const latestToolStatus = latestToolCall ? getAppBarberToolResultStatus(latestToolCall.result) : 'not_executed';
+        const mustBlockAnswer = !latestToolCall || latestToolStatus !== 'ok';
+
+        logInfo('ai_agent_processor.appbarber_grounding_check', {
+          sessionId: session.id,
+          agentId: agent.id,
+          requiredTool,
+          requiredSource: inferAppBarberToolSource(requiredTool),
+          executedToolNames: toolCallsExecuted.map(call => call.name),
+          executionStatus: latestToolStatus,
+          executed: !!latestToolCall,
+          matchedCalls: matchingToolCalls.length,
+          blocked: mustBlockAnswer,
+          latestResultPreview: latestToolCall ? String(latestToolCall.result).substring(0, 240) : null,
+        });
+
+        if (mustBlockAnswer) {
+          responseText = buildAppBarberGuardrailResponse(requiredTool, latestToolCall?.result);
+        }
+      }
+    }
 
     // 12. Save assistant message
     await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCallsExecuted);
 
-    // 13. Send typing indicator + human-like delay, then send response
-    try {
-      await whatsappProvider.sendPresenceComposing(connection, contactPhone);
-      // Human-like delay: 1-3 seconds based on response length
-      const typingDelay = Math.min(3000, Math.max(1000, responseText.length * 15));
-      await sleep(typingDelay);
-    } catch (e) {
-      // Non-critical
-    }
+    // 13. Send response (sendAgentMessage handles per-chunk typing + human-like delays)
     await sendAgentMessage(connection, contactPhone, responseText, session.id);
 
     // 14. Notify external number if enabled (only on first message of session)
@@ -763,8 +893,78 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
 // ==================== SEND MESSAGE ====================
 
 async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRetries = 3) {
+  // Look up conversation up-front so we can flag the chat UI as "typing"
+  // while we drip-feed chunks just like a human would.
+  let conversationId = null;
+  try {
+    const convRow = await query(
+      `SELECT id FROM conversations WHERE connection_id = $1 AND contact_phone = $2 LIMIT 1`,
+      [connection.id, contactPhone]
+    );
+    conversationId = convRow.rows[0]?.id || null;
+  } catch (_) { /* non-critical */ }
+
+  // Split response into human-like chunks of ~2 lines (paragraph-first, then line groups).
+  const chunks = splitIntoHumanChunks(text);
+  let lastResult = { success: false, error: 'no chunks' };
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+
+    // Show "digitando..." in the chat UI + WhatsApp presence
+    try {
+      if (conversationId) setLocalTypingStatus(conversationId, true);
+      await whatsappProvider.sendPresenceComposing(connection, contactPhone);
+    } catch (_) {}
+
+    // Human-like typing delay (capped). First chunk has a small head-start, others wait ~2s.
+    const baseDelay = i === 0 ? 800 : 2000;
+    const typingDelay = Math.min(3500, baseDelay + Math.min(2000, chunk.length * 25));
+    await sleep(typingDelay);
+
+    lastResult = await sendSingleAgentMessage(connection, contactPhone, chunk, sessionId, maxRetries);
+
+    // Clear typing flag between chunks; next chunk will re-enable it.
+    try {
+      if (conversationId) setLocalTypingStatus(conversationId, false);
+    } catch (_) {}
+
+    if (!lastResult.success) break;
+  }
+
+  return lastResult;
+}
+
+/**
+ * Split a response into human-like chunks.
+ * - Respects explicit paragraph breaks (double newline).
+ * - Otherwise groups lines in pairs (~2 lines per chunk).
+ * - Never breaks mid-line; preserves order.
+ * - Falls back to single chunk for very short messages.
+ */
+function splitIntoHumanChunks(text) {
+  if (!text || typeof text !== 'string') return [text || ''];
+  const trimmed = text.trim();
+  if (trimmed.length <= 120 && !trimmed.includes('\n')) return [trimmed];
+
+  // Prefer explicit paragraph breaks.
+  const paragraphs = trimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  if (paragraphs.length > 1) return paragraphs;
+
+  // Otherwise group every 2 non-empty lines.
+  const lines = trimmed.split(/\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length <= 2) return [trimmed];
+
+  const chunks = [];
+  for (let i = 0; i < lines.length; i += 2) {
+    chunks.push(lines.slice(i, i + 2).join('\n'));
+  }
+  return chunks;
+}
+
+async function sendSingleAgentMessage(connection, contactPhone, text, sessionId, maxRetries = 3) {
   let lastError = null;
-  
+
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const result = await whatsappProvider.sendMessage(connection, contactPhone, text, 'text', null);
@@ -779,7 +979,8 @@ async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRe
         if (conversationResult.rows[0]) {
           await query(
             `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, from_me, status, timestamp)
-             VALUES ($1, $2, $3, 'text', true, 'sent', NOW())`,
+             VALUES ($1, $2, $3, 'text', true, 'sent', NOW())
+             ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%' DO NOTHING`,
             [conversationResult.rows[0].id, result.messageId || `ai-agent-${Date.now()}`, text]
           );
         }
@@ -818,6 +1019,27 @@ async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRe
 
 async function buildSystemPrompt(agent, organizationId, contactName, userMessage, aiConfig) {
   let prompt = agent.system_prompt || 'Você é um assistente virtual profissional e prestativo.';
+
+  // Add information about available human agents and departments for transfer
+  try {
+    const [usersResult, deptsResult] = await Promise.all([
+      query(`SELECT id, name FROM users WHERE organization_id = $1 AND is_active = true`, [organizationId]),
+      query(`SELECT id, name FROM departments WHERE organization_id = $1 AND is_active = true`, [organizationId])
+    ]);
+
+    if (usersResult.rows.length > 0 || deptsResult.rows.length > 0) {
+      prompt += `\n\n[INFORMAÇÕES DE TRANSFERÊNCIA]`;
+      if (usersResult.rows.length > 0) {
+        prompt += `\nUsuários internos disponíveis para transferência: ${usersResult.rows.map(u => u.name).join(', ')}`;
+      }
+      if (deptsResult.rows.length > 0) {
+        prompt += `\nDepartamentos disponíveis para transferência: ${deptsResult.rows.map(d => d.name).join(', ')}`;
+      }
+      prompt += `\nSe o cliente pedir para falar com um humano ou alguém específico destes nomes/deptos, use a ferramenta transfer_to_human.`;
+    }
+  } catch (e) {
+    // Ignore db errors for prompt building
+  }
 
   // Include agent description as additional context/instructions
   if (agent.description && agent.description.trim()) {
@@ -884,8 +1106,71 @@ async function buildSystemPrompt(agent, organizationId, contactName, userMessage
     prompt += `\n\nVocê está conversando com: ${contactName}`;
   }
 
-  // Add language instruction
-  prompt += `\n\nResponda sempre em ${agent.language || 'pt-BR'}.`;
+  // Inject current date/time context (Brasília timezone) — critical for scheduling-aware agents
+  try {
+    const now = new Date();
+    const daysOfWeek = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
+    const tz = 'America/Sao_Paulo';
+    const currentDay = daysOfWeek[Number(now.toLocaleString('en-US', { timeZone: tz, weekday: 'long' }) ? new Date(now.toLocaleString('en-US', { timeZone: tz })).getDay() : now.getDay())];
+    const currentDate = now.toLocaleDateString('pt-BR', { timeZone: tz });
+    const currentTime = now.toLocaleTimeString('pt-BR', { timeZone: tz, hour: '2-digit', minute: '2-digit' });
+    const isoDate = new Date(now.toLocaleString('en-US', { timeZone: tz })).toISOString().slice(0, 10);
+    prompt += `\n\n=== CONTEXTO TEMPORAL ATUAL ===\n- Data de hoje: ${currentDate} (${currentDay})\n- Data ISO (use em ferramentas): ${isoDate}\n- Hora atual: ${currentTime} (horário de Brasília GMT-3)\n- Quando o cliente disser "hoje", "amanhã", "essa semana", calcule a partir desta data.`;
+  } catch { /* ignore */ }
+
+   // Add language instruction
+   prompt += `\n\nResponda sempre em ${agent.language || 'pt-BR'}.`;
+
+   // CRITICAL: Force tool usage and prevent hallucination
+   prompt += `\n\n=== REGRAS DE OURO (NUNCA IGNORE) ===
+1. NÃO INVENTE DADOS: Se você não tem uma informação confirmada por uma ferramenta ou pela base de conhecimento, diga que não sabe ou pergunte.
+2. PREÇOS E SERVIÇOS: NUNCA invente preços de serviços ou nomes de profissionais. Use SEMPRE as ferramentas do AppBarber para obter dados REAIS.
+3. PRIORIDADE DE DADOS: Dados obtidos via ferramentas (AppBarber, etc) são a VERDADE ABSOLUTA. Ignore qualquer conhecimento prévio que conflite com eles.
+4. RACIOCÍNIO LÓGICO: Antes de responder, pense passo a passo sobre qual ferramenta usar para obter a informação correta.`;
+
+  // AppBarber-specific scheduling playbook
+  const agentCapabilitiesList = parseArray(agent.capabilities, []);
+  if (agentCapabilitiesList.includes('appbarber') && agent.appbarber_api_key && agent.appbarber_establishment_code) {
+    prompt += `\n\n=== FLUXO DE AGENDAMENTO APPBARBER (REGRAS RÍGIDAS) ===
+
+ANTES DE CONSULTAR DISPONIBILIDADE você PRECISA ter:
+  (a) DIA desejado (converta para YYYY-MM-DD usando o CONTEXTO TEMPORAL).
+  (b) SERVIÇO desejado (use appbarber_services para pegar o service_code real — nunca invente).
+  (c) PROFISSIONAL (opcional): se o cliente tiver preferência, use esse profissional. Se não tiver, NÃO pergunte.
+  (d) PERÍODO (opcional): só filtre por manhã/tarde/noite se o cliente disser isso explicitamente.
+
+DEFINIÇÃO DE PERÍODO (use apenas quando o cliente pedir):
+  - manhã  = horários com hora < 12:00
+  - tarde  = horários com hora >= 12:00 e < 18:00
+  - noite  = horários com hora >= 18:00
+
+COMO CHAMAR appbarber_availability:
+  - Sempre envie start_date (YYYY-MM-DD).
+  - Envie service_code quando o serviço já estiver definido.
+  - Se houver profissional preferido, priorize os horários desse profissional.
+  - Se houver manhã/tarde/noite, filtre os horários retornados por esse período.
+
+COMO RESPONDER AO CLIENTE:
+  - Mostre no MÁXIMO 3 horários, sempre os 3 MAIS PRÓXIMOS.
+  - COM profissional preferido: mostre 3 horários desse profissional.
+  - SEM profissional preferido: mostre 3 horários mais próximos e diga o nome do profissional em cada opção.
+  - Se o cliente NÃO falou manhã/tarde/noite, NÃO pergunte isso: ofereça os 3 horários mais próximos do dia.
+
+SE NÃO HOUVER HORÁRIO NO DIA PEDIDO:
+  - Se o cliente pediu manhã/tarde/noite: diga que nesse período não há mais horário.
+  - Em seguida consulte o PRÓXIMO dia (start_date + 1) mantendo o mesmo serviço, profissional e período quando existirem.
+  - Se ainda vier vazio, avance um dia por vez (até 7 tentativas) até achar a primeira disponibilidade.
+  - Quando achar, ofereça os 3 próximos horários encontrados.
+
+CONFIRMAÇÃO OBRIGATÓRIA antes de appbarber_appointment:
+  Confirme nome, telefone, serviço, profissional, data e hora. Só grave após "sim".
+
+AGENDAMENTO: Use appbarber_appointment com professional_code, service_code, duration (vem de appbarber_services) e start_date "YYYY-MM-DD HH:mm".
+CONSULTA DE AGENDAMENTOS EXISTENTES: appbarber_history com start_date e end_date.
+LISTAS AUXILIARES: appbarber_professionals e appbarber_payment_types (tabelas locais sincronizadas).
+
+NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado os próximos dias quando vier vazio.`;
+  }
 
   // Add human-like WhatsApp communication style
   prompt += `\n\nIMPORTANTE - Estilo de comunicação:
@@ -972,6 +1257,15 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
     tools.push(buildGenerateContentTool());
   }
 
+   if (capabilities.includes('appbarber') && agent.appbarber_api_key && agent.appbarber_establishment_code) {
+     tools.push(buildAppBarberProfessionalsTool());
+     tools.push(buildAppBarberServicesTool());
+    tools.push(buildAppBarberPaymentTypesTool());
+     tools.push(buildAppBarberAvailabilityTool());
+     tools.push(buildAppBarberAppointmentTool());
+     tools.push(buildAppBarberHistoryTool());
+   }
+
   if (capabilities.includes('call_agent')) {
     const callConfig = typeof agent.call_agent_config === 'string'
       ? JSON.parse(agent.call_agent_config || '{}')
@@ -992,6 +1286,11 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
     if (otherAgentsResult.rows.length > 0) {
       tools.push(buildCallAgentTool(otherAgentsResult.rows));
     }
+  }
+
+  // Always allow transfer to human if requested by capabilities or if it's a core function
+  if (capabilities.includes('respond_messages')) {
+    tools.push(buildTransferTool());
   }
 
   return tools;
@@ -1105,6 +1404,24 @@ function buildScheduleMeetingsTool() {
   };
 }
 
+function buildTransferTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'transfer_to_human',
+      description: 'Transfere o atendimento para um atendente humano. Use quando o cliente solicitar explicitamente ou quando o problema for complexo demais.',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: 'Motivo da transferência' },
+          target_user_name: { type: 'string', description: 'Nome do usuário interno para quem transferir (opcional)' },
+          target_department_name: { type: 'string', description: 'Nome do departamento/grupo para quem transferir (opcional)' },
+        },
+      },
+    },
+  };
+}
+
 function buildGoogleCalendarTool() {
   return {
     type: 'function',
@@ -1191,11 +1508,369 @@ function buildCallAgentTool(availableAgents) {
   };
 }
 
-// ==================== TOOL EXECUTOR ====================
+// ==================== APPBARBER TOOLS ====================
 
-function createToolExecutor(organizationId, userId) {
+function buildAppBarberServicesTool() {
+  return {
+    type: 'function',
+    function: {
+       name: 'appbarber_services',
+       description: 'Lista os serviços disponíveis para agendamento (cache local, sem custo de API). Use OBRIGATORIAMENTE esta ferramenta para obter preços, nomes de serviços e durações. NUNCA invente estes dados.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  };
+}
+
+function buildAppBarberProfessionalsTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_professionals',
+      description: 'Lista os profissionais do estabelecimento. Use SEMPRE esta ferramenta antes de citar nomes de barbeiros ou atendentes. NUNCA invente nomes.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  };
+}
+
+function buildAppBarberAvailabilityTool() {
+  return {
+    type: 'function',
+    function: {
+       name: 'appbarber_availability',
+       description: 'Consulta profissionais e horários disponíveis para agendamento. Use para saber quem está livre em qual horário. NUNCA invente nomes de profissionais.',
+      parameters: {
+        type: 'object',
+        properties: {
+          start_date: { type: 'string', description: 'Data para consultar disponibilidade no formato YYYY-MM-DD (ex: 2025-01-15)' },
+          service_code: { type: 'integer', description: 'Código do serviço desejado (opcional, obtido via appbarber_services). Use apenas quando o cliente já tiver escolhido o serviço.' },
+          combo_code: { type: 'integer', description: 'Código do combo de serviços (opcional)' },
+        },
+        required: ['start_date'],
+      },
+    },
+  };
+}
+
+function buildAppBarberAppointmentTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_appointment',
+      description: 'Cria um agendamento (COBRA por consulta na API). IMPORTANTE: Só use DEPOIS de ter TODOS os dados confirmados pelo cliente: nome, telefone, data/hora, profissional e serviço. Confirme cada dado antes de chamar.',
+      parameters: {
+        type: 'object',
+        properties: {
+          customer_name: { type: 'string', description: 'Nome do cliente' },
+          customer_phone: { type: 'string', description: 'Telefone do cliente com DDD (ex: 5511999998888)' },
+          start_date: { type: 'string', description: 'Data e hora do agendamento no formato "YYYY-MM-DD HH:mm" (ex: "2025-01-20 14:30")' },
+          professional_code: { type: 'integer', description: 'Código do profissional escolhido' },
+          service_code: { type: 'integer', description: 'Código do serviço' },
+          duration: { type: 'integer', description: 'Duração do serviço em minutos' },
+          observation: { type: 'string', description: 'Observação sobre o agendamento (opcional)' },
+        },
+        required: ['customer_name', 'customer_phone', 'start_date', 'professional_code', 'service_code', 'duration'],
+      },
+    },
+  };
+}
+
+function buildAppBarberHistoryTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_history',
+      description: 'Consulta histórico de agendamentos do estabelecimento em um período. Use para verificar agendamentos passados ou futuros de um cliente.',
+      parameters: {
+        type: 'object',
+        properties: {
+          start_date: { type: 'string', description: 'Data inicial (formato YYYY-MM-DD)' },
+          end_date: { type: 'string', description: 'Data final (formato YYYY-MM-DD, máximo 31 dias após start_date)' },
+          status_type: { type: 'integer', description: 'Status: 1=Agendado, 2=Realizado, 3=Cancelado, 4=Bloqueado, 5=Ausente' },
+        },
+        required: ['start_date', 'end_date'],
+      },
+    },
+  };
+}
+
+function buildAppBarberPaymentTypesTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_payment_types',
+      description: 'Lista os tipos de pagamento aceitos no estabelecimento (cache local, sem custo de API). Use SEMPRE esta ferramenta antes de informar formas de pagamento. NUNCA invente.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  };
+}
+
+async function executeAppBarberToolDirect(toolName, args, agent) {
+  const t0 = Date.now();
+  logInfo('ai_agent_processor.appbarber_call_start', {
+    agentId: agent.id,
+    agentName: agent.name,
+    toolName,
+    args,
+  });
+  try {
+    const appbarber_api_key = agent.appbarber_api_key;
+    const appbarber_establishment_code = agent.appbarber_establishment_code;
+
+    if (!appbarber_api_key || !appbarber_establishment_code) {
+      logError('ai_agent_processor.appbarber_missing_credentials', new Error('Credenciais ausentes'), {
+        agentId: agent.id,
+        toolName,
+        hasKey: !!appbarber_api_key,
+        hasCode: !!appbarber_establishment_code,
+      });
+      return 'Erro: Credenciais do AppBarber não configuradas no agente.';
+    }
+
+    const baseUrl = 'https://api.appbarber.com';
+    const headers = {
+      Accept: 'application/json',
+      'X-API-Key': appbarber_api_key,
+      'Content-Type': 'application/json',
+      'User-Agent': 'curl/8.7.1',
+    };
+
+    let resultText;
+    switch (toolName) {
+      case 'appbarber_professionals': {
+        const tableName = agent._isGlobalAgent ? 'global_agent_appbarber_professionals' : 'appbarber_professionals';
+        const filterCol = agent._isGlobalAgent ? 'global_agent_id' : 'agent_id';
+        const result = await query(
+          `SELECT employee_code, employee_name, employee_nickname
+           FROM ${tableName}
+           WHERE ${filterCol} = $1 AND is_active = true
+           ORDER BY employee_name`,
+          [agent.id]
+        );
+
+        if (result.rows.length === 0) {
+          resultText = 'Nenhum profissional cadastrado na tabela local sincronizada. Peça ao administrador para sincronizar os profissionais do AppBarber.';
+        } else {
+          resultText = result.rows
+            .map(p => `• ${p.employee_name || p.employee_nickname} (código: ${p.employee_code})`)
+            .join('\n');
+        }
+        break;
+      }
+
+      case 'appbarber_payment_types': {
+        const tableName = agent._isGlobalAgent ? 'global_agent_appbarber_payment_types' : 'appbarber_payment_types';
+        const filterCol = agent._isGlobalAgent ? 'global_agent_id' : 'agent_id';
+        const result = await query(
+          `SELECT payment_code, payment_description
+           FROM ${tableName}
+           WHERE ${filterCol} = $1 AND is_active = true
+           ORDER BY payment_description`,
+          [agent.id]
+        );
+
+        if (result.rows.length === 0) {
+          resultText = 'Nenhum tipo de pagamento cadastrado na tabela local sincronizada. Peça ao administrador para sincronizar os tipos de pagamento do AppBarber.';
+        } else {
+          resultText = result.rows
+            .map(p => `• ${p.payment_description} (código: ${p.payment_code})`)
+            .join('\n');
+        }
+        break;
+      }
+
+      case 'appbarber_services': {
+        // Query from local cached services table (no API cost)
+        const tableName = agent._isGlobalAgent ? 'global_agent_appbarber_services' : 'appbarber_services';
+        const filterCol = agent._isGlobalAgent ? 'global_agent_id' : 'agent_id';
+        const result = await query(
+          `SELECT service_code, service_description, service_value, service_interval 
+           FROM ${tableName} 
+           WHERE ${filterCol} = $1 AND is_active = true 
+           ORDER BY service_description`,
+          [agent.id]
+        );
+
+        if (result.rows.length === 0) {
+          resultText = 'Nenhum serviço cadastrado. Peça ao administrador para sincronizar os serviços do AppBarber.';
+        } else {
+          resultText = result.rows.map(s => 
+            `• ${s.service_description} (código: ${s.service_code}) - R$ ${parseFloat(s.service_value).toFixed(2)} - ${s.service_interval} min`
+          ).join('\n');
+        }
+        break;
+      }
+
+      case 'appbarber_availability': {
+        const buildAvailabilityParams = (includeServiceCode = true) => {
+          const params = new URLSearchParams({
+            establishment_code: appbarber_establishment_code,
+            start_date: args.start_date,
+          });
+          if (includeServiceCode && args.service_code) params.set('service_code', String(args.service_code));
+          if (args.combo_code) params.set('combo_code', String(args.combo_code));
+          return params;
+        };
+        const parseAvailabilityResponse = async (params) => {
+          const url = `${baseUrl}/v1/availability?${params}`;
+          logInfo('ai_agent_processor.appbarber_http_request', { toolName, url });
+          const resp = await fetch(url, { headers });
+          const rawText = await resp.text();
+          let data;
+          try { data = JSON.parse(rawText); } catch { data = null; }
+          return { resp, rawText, data, url };
+        };
+        const hasSlots = (list) => list.some(p => Array.isArray(p?.available) && p.available.some(s => Boolean(s?.scheduling_time)));
+        const isInvalidServiceFilter = (rawText, data) => {
+          const text = `${rawText || ''} ${data?.error || ''} ${data?.message || ''}`.toLowerCase();
+          return text.includes('invalid_query') || text.includes('service_code') || text.includes('parâmetro') || text.includes('parametro');
+        };
+        const formatAvailability = (list, fallbackUsed) => {
+          const lines = list.map(p => {
+            const slots = (p.available || [])
+              .map(s => (s.scheduling_time || '').substring(0, 5))
+              .filter(Boolean)
+              .join(', ');
+            return `👤 ${p.employee_name || p.employee_nickname} (código: ${p.employee_code}):\n   Horários: ${slots || 'Sem horários disponíveis'}`;
+          });
+
+          if (lines.length === 0) {
+            return `Nenhum profissional retornado pela API para ${args.start_date}.`;
+          }
+
+          return [
+            fallbackUsed ? 'ℹ️ Disponibilidade geral do dia (sem filtro de serviço):' : null,
+            lines.join('\n\n'),
+          ].filter(Boolean).join('\n\n');
+        };
+
+        let availabilityResult = await parseAvailabilityResponse(buildAvailabilityParams(true));
+        let availabilityList = Array.isArray(availabilityResult.data?.data) ? availabilityResult.data.data : [];
+        let fallbackUsed = false;
+
+        if (args.service_code && ((!availabilityResult.resp.ok && isInvalidServiceFilter(availabilityResult.rawText, availabilityResult.data)) || (availabilityResult.resp.ok && !hasSlots(availabilityList)))) {
+          fallbackUsed = true;
+          availabilityResult = await parseAvailabilityResponse(buildAvailabilityParams(false));
+          availabilityList = Array.isArray(availabilityResult.data?.data) ? availabilityResult.data.data : [];
+        }
+
+        logInfo('ai_agent_processor.appbarber_http_response', {
+          toolName,
+          status: availabilityResult.resp.status,
+          ok: availabilityResult.resp.ok,
+          professionalsCount: availabilityList.length,
+          rawPreview: availabilityResult.rawText.slice(0, 500),
+          requestedDate: args.start_date,
+          requestedServiceCode: args.service_code,
+          fallbackUsed,
+        });
+
+        if (!availabilityResult.resp.ok) {
+          resultText = `Erro AppBarber (${availabilityResult.resp.status}): ${availabilityResult.data?.error || availabilityResult.data?.message || availabilityResult.rawText.slice(0, 200)}`;
+        } else if (!hasSlots(availabilityList)) {
+          resultText = `Nenhum horário disponível para ${args.start_date}.`;
+        } else {
+          resultText = formatAvailability(availabilityList, fallbackUsed);
+        }
+        break;
+      }
+
+      case 'appbarber_appointment': {
+        const body = {
+          customer_phone: args.customer_phone,
+          customer_name: args.customer_name,
+          establishment_code: parseInt(appbarber_establishment_code),
+          start_date: args.start_date,
+          observation: args.observation || '',
+          professionals: [{ professional_code: args.professional_code }],
+          services: [{ service_code: args.service_code, duration: args.duration }],
+        };
+
+        logInfo('ai_agent_processor.appbarber_http_request', { toolName, body });
+        const resp = await fetch(`${baseUrl}/v1/appointments`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        logInfo('ai_agent_processor.appbarber_http_response', {
+          toolName,
+          status: resp.status,
+          ok: resp.ok,
+          appointmentCode: data?.data?.appointment_code,
+          errorCode: data?.data?.error,
+        });
+        if (!resp.ok || (data.data && data.data.error !== 0)) {
+          resultText = `Erro ao agendar: ${data.data?.result || data.error || 'Erro desconhecido'}`;
+        } else {
+          const code = data.data?.appointment_code;
+          resultText = `✅ Agendamento criado com sucesso! Código: ${code || 'N/A'}. Cliente: ${args.customer_name}, Data: ${args.start_date}.`;
+        }
+        break;
+      }
+
+      case 'appbarber_history': {
+        const params = new URLSearchParams({
+          establishment_code: appbarber_establishment_code,
+          type: '1',
+          start_date: args.start_date,
+          end_date: args.end_date,
+        });
+        if (args.status_type) params.set('status_type', String(args.status_type));
+
+        const resp = await fetch(`${baseUrl}/v1/appointments/history?${params}`, { headers });
+        const data = await resp.json();
+        if (!resp.ok) {
+          resultText = `Erro AppBarber: ${data.error || resp.status}`;
+        } else {
+          const history = (data.data || []).map(a => 
+            `• ${a.client_name} - ${a.service_description} com ${a.employee_name} - ${a.scheduling_start} - Status: ${a.scheduling_status}`
+          ).join('\n');
+          resultText = history || 'Nenhum agendamento encontrado no período.';
+        }
+        break;
+      }
+
+      default:
+        resultText = 'Ferramenta AppBarber desconhecida';
+    }
+
+    logInfo('ai_agent_processor.appbarber_call_done', {
+      agentId: agent.id,
+      toolName,
+      durationMs: Date.now() - t0,
+      resultPreview: String(resultText).substring(0, 200),
+    });
+    return resultText;
+  } catch (error) {
+    logError('ai_agent_processor.appbarber_tool_error', error, {
+      agentId: agent.id,
+      toolName,
+      args,
+      durationMs: Date.now() - t0,
+    });
+    return `Erro na integração AppBarber: ${error.message}`;
+  }
+}
+
+
+
+function createToolExecutor(organizationId, userId, agent, session, connection, contactPhone) {
   return async (toolName, args) => {
     switch (toolName) {
+      case 'transfer_to_human':
+        return executeTransferToHuman(session, agent, connection, contactPhone, args);
       case 'create_deal':
         return executeCreateDeal(organizationId, userId, args);
       case 'manage_tasks':
@@ -1214,6 +1889,13 @@ function createToolExecutor(organizationId, userId) {
         return executeGenerateContent(args);
       case 'consult_specialist_agent':
         return executeCallAgent(organizationId, args.agent_name, args.question);
+      case 'appbarber_professionals':
+      case 'appbarber_services':
+      case 'appbarber_payment_types':
+      case 'appbarber_availability':
+      case 'appbarber_appointment':
+      case 'appbarber_history':
+        return executeAppBarberToolDirect(toolName, args, agent);
       default:
         return 'Ferramenta desconhecida';
     }
@@ -1240,11 +1922,12 @@ async function executeManageTasks(organizationId, userId, args) {
   try {
     if (args.action === 'create') {
       if (!args.title) return 'Título da tarefa é obrigatório';
+      const dueDate = normalizeBrazilDateTime(args.due_date);
       const result = await query(`
         INSERT INTO crm_tasks (organization_id, assigned_to, created_by, title, description, type, priority, due_date)
         VALUES ($1, $2, $2, $3, $4, $5, $6, $7)
         RETURNING id, title, priority, due_date
-      `, [organizationId, userId, args.title, args.description || null, args.type || 'task', args.priority || 'medium', args.due_date || null]);
+      `, [organizationId, userId, args.title, args.description || null, args.type || 'task', args.priority || 'medium', dueDate]);
       const task = result.rows[0];
 
       // Also create kanban card
@@ -1253,7 +1936,7 @@ async function executeManageTasks(organizationId, userId, args) {
         await createTaskCardInGlobalBoard({
           organizationId, createdBy: userId, assignedTo: userId,
           title: args.title, description: args.description,
-          priority: args.priority || 'medium', dueDate: args.due_date,
+          priority: args.priority || 'medium', dueDate,
           sourceModule: 'ai_agent', crmTaskId: task.id,
         });
       } catch (e) { /* ignore */ }
@@ -1285,6 +1968,46 @@ async function executeSummarizeHistory(args) {
     key_points: (args.key_points || '').split('|').map(s => s.trim()).filter(Boolean),
     customer_sentiment: args.customer_sentiment,
   });
+}
+
+async function executeTransferToHuman(session, agent, connection, contactPhone, args) {
+  try {
+    const organizationId = agent.organization_id;
+    let targetUserId = null;
+    let targetDepartmentId = null;
+
+    if (args.target_user_name) {
+      const userResult = await query(
+        `SELECT id, name FROM users WHERE organization_id = $1 AND (name ILIKE $2 OR email ILIKE $2) AND is_active = true LIMIT 1`,
+        [organizationId, `%${args.target_user_name}%`]
+      );
+      if (userResult.rows.length > 0) {
+        targetUserId = userResult.rows[0].id;
+      }
+    }
+
+    if (args.target_department_name) {
+      const deptResult = await query(
+        `SELECT id, name FROM departments WHERE organization_id = $1 AND name ILIKE $2 AND is_active = true LIMIT 1`,
+        [organizationId, `%${args.target_department_name}%`]
+      );
+      if (deptResult.rows.length > 0) {
+        targetDepartmentId = deptResult.rows[0].id;
+      }
+    }
+
+    // Call handoff with resolved IDs or default agent settings
+    await handleHandoff(session, {
+      ...agent,
+      default_user_id: targetUserId || agent.default_user_id,
+      default_department_id: targetDepartmentId || agent.default_department_id,
+    }, connection, contactPhone, args.reason || 'solicitado_pela_ia');
+
+    return `Transferência concluída${targetUserId ? ' para ' + args.target_user_name : ''}${targetDepartmentId ? ' (depto: ' + args.target_department_name + ')' : ''}. O atendimento pela IA foi encerrado.`;
+  } catch (error) {
+    logError('ai_agent_processor.execute_transfer_error', error);
+    return `Erro ao processar transferência: ${error.message}`;
+  }
 }
 
 async function resolveUserInOrg(organizationId, nameOrEmail) {
@@ -1595,29 +2318,6 @@ async function updateAgentStats(agentId, tokensUsed, responseTimeMs, toolCalls) 
   }
 }
 
-// ==================== AI CONFIG ====================
-
-async function getAgentAIConfig(agent, organizationId) {
-  if (agent.ai_api_key) {
-    return { provider: agent.ai_provider, model: agent.ai_model, apiKey: agent.ai_api_key };
-  }
-
-  const orgResult = await query(
-    `SELECT ai_provider, ai_model, ai_api_key FROM organizations WHERE id = $1`,
-    [organizationId]
-  );
-  const org = orgResult.rows[0];
-  if (!org?.ai_api_key || org.ai_provider === 'none') {
-    throw new Error('Nenhuma chave de API configurada para o agente.');
-  }
-
-  return {
-    provider: org.ai_provider || agent.ai_provider,
-    model: agent.ai_model || org.ai_model || 'gpt-4o-mini',
-    apiKey: org.ai_api_key,
-  };
-}
-
 // ==================== MANUAL SESSION CONTROL ====================
 
 /**
@@ -1636,11 +2336,19 @@ export async function startAgentSession(agentId, conversationId, contactPhone, c
 
   // Seed session with recent chat_messages so the AI can read conversation context
   try {
+    const agentConfig = await query(
+      `SELECT context_window FROM ai_agents WHERE id = $1`,
+      [agentId]
+    );
+    const historyLimit = Math.max(parseInt(agentConfig.rows[0]?.context_window, 10) || 10, 30);
+
     const recentMessages = await query(`
       SELECT content, from_me, created_at FROM chat_messages
-      WHERE conversation_id = $1 AND content IS NOT NULL AND content != ''
-      ORDER BY created_at DESC LIMIT 10
-    `, [conversationId]);
+      WHERE conversation_id = $1 
+        AND content IS NOT NULL AND content != ''
+        AND COALESCE(is_deleted, false) = false
+      ORDER BY created_at DESC LIMIT $2
+    `, [conversationId, historyLimit]);
 
     if (recentMessages.rows.length > 0) {
       // Insert in chronological order (oldest first)
@@ -1648,7 +2356,7 @@ export async function startAgentSession(agentId, conversationId, contactPhone, c
       for (const msg of msgs) {
         const role = msg.from_me ? 'assistant' : 'user';
         await query(
-          `INSERT INTO ai_agent_messages (session_id, role, content, tokens_used)
+          `INSERT INTO ai_agent_messages (session_id, role, content, total_tokens)
            VALUES ($1, $2, $3, 0)`,
           [session.id, role, msg.content]
         );
@@ -1692,7 +2400,7 @@ export async function triggerAgentFirstMessage(agentId, conversationId) {
     const organizationId = connection.organization_id;
 
     // Load seeded history
-    const history = await getSessionHistory(session.id, agent.context_window || 10);
+    const history = await getSessionHistory(session.id, Math.max(parseInt(agent.context_window, 10) || 10, 30));
     if (history.length === 0) {
       logInfo('ai_agent_processor.first_message_no_history', { conversationId });
       return null;
@@ -1738,7 +2446,7 @@ O histórico completo da conversa está abaixo. Você DEVE:
     const startTime = Date.now();
 
     if (tools.length > 0) {
-      const toolExecutor = createToolExecutor(organizationId, userId);
+      const toolExecutor = createToolExecutor(organizationId, userId, agent);
       result = await callAIWithTools(aiConfig, messages, {
         temperature: parseFloat(agent.temperature) || 0.7,
         maxTokens: parseInt(agent.max_tokens, 10) || 1000,
@@ -1865,6 +2573,408 @@ export async function setHumanTakeover(conversationId, enabled, userId) {
 
 // ==================== HELPERS ====================
 
+const APPBARBER_SCHEDULING_CUES = [
+  'agendar', 'agendamento', 'marcar', 'reservar', 'horario', 'horarios', 'disponibilidade',
+  'disponivel', 'disponiveis', 'agenda', 'vaga', 'vagas', 'encaixe', 'hoje', 'amanha',
+  'segunda', 'terca', 'quarta', 'quinta', 'sexta', 'sabado', 'domingo', 'manha', 'tarde', 'noite',
+];
+
+const APPBARBER_PERIOD_LABELS = {
+  morning: 'manhã',
+  afternoon: 'tarde',
+  night: 'noite',
+};
+
+const APPBARBER_SERVICE_ALIAS_GROUPS = [
+  { triggers: ['cabelo', 'corte', 'cortar o cabelo'], serviceTokens: ['corte', 'cabelo'] },
+  { triggers: ['barba', 'barbear'], serviceTokens: ['barba'] },
+  { triggers: ['sobrancelha'], serviceTokens: ['sobrancelha'] },
+  { triggers: ['pigmentacao', 'pigmentação'], serviceTokens: ['pigment'] },
+  { triggers: ['hidratacao', 'hidratação'], serviceTokens: ['hidrat'] },
+  { triggers: ['selagem'], serviceTokens: ['selagem'] },
+  { triggers: ['progressiva'], serviceTokens: ['progressiva'] },
+  { triggers: ['combo', 'corte e barba', 'barba e cabelo'], serviceTokens: ['combo', 'corte', 'barba'] },
+];
+
+function normalizeAppBarberText(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function tokenizeAppBarberText(value) {
+  return normalizeAppBarberText(value)
+    .split(/[^a-z0-9]+/)
+    .filter(token => token.length >= 3);
+}
+
+function getAppBarberBrazilNow() {
+  return new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+}
+
+function formatAppBarberIsoDate(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function parseAppBarberIsoDate(isoDate) {
+  const [year, month, day] = String(isoDate || '').split('-').map(Number);
+  return new Date(Date.UTC(year, (month || 1) - 1, day || 1, 12, 0, 0));
+}
+
+function addDaysToAppBarberIsoDate(isoDate, days) {
+  const nextDate = parseAppBarberIsoDate(isoDate);
+  nextDate.setUTCDate(nextDate.getUTCDate() + days);
+  return nextDate.toISOString().slice(0, 10);
+}
+
+function humanizeAppBarberDate(isoDate) {
+  const today = getAppBarberBrazilNow();
+  today.setHours(0, 0, 0, 0);
+  const target = parseAppBarberIsoDate(isoDate);
+  const diffDays = Math.round((target.getTime() - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate(), 12, 0, 0)) / 86400000);
+
+  if (diffDays === 0) return 'hoje';
+  if (diffDays === 1) return 'amanhã';
+
+  return target.toLocaleDateString('pt-BR', {
+    weekday: 'long',
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: 'America/Sao_Paulo',
+  });
+}
+
+function extractAppBarberPeriodFromText(text) {
+  const raw = String(text || '').toLowerCase();
+  if (/(^|\b)(de manhã|de manha|pela manhã|pela manha|manhã|manha)(\b|$)/.test(raw)) return 'morning';
+  if (/(^|\b)(de tarde|a tarde|à tarde|tarde)(\b|$)/.test(raw)) return 'afternoon';
+  if (/(^|\b)(de noite|a noite|à noite|noite)(\b|$)|após as 18|apos as 18|depois das 18/.test(raw)) return 'night';
+  return null;
+}
+
+function extractAppBarberDateFromText(text) {
+  const raw = String(text || '');
+  const normalized = normalizeAppBarberText(raw);
+  const today = getAppBarberBrazilNow();
+  today.setHours(0, 0, 0, 0);
+
+  if (/\bdepois de amanha\b/.test(normalized)) return addDaysToAppBarberIsoDate(formatAppBarberIsoDate(today), 2);
+  if (/\bamanha\b/.test(normalized)) return addDaysToAppBarberIsoDate(formatAppBarberIsoDate(today), 1);
+  if (/\bhoje\b/.test(normalized)) return formatAppBarberIsoDate(today);
+
+  const isoMatch = raw.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+
+  const brMatch = raw.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  if (brMatch) {
+    const day = String(parseInt(brMatch[1], 10)).padStart(2, '0');
+    const month = String(parseInt(brMatch[2], 10)).padStart(2, '0');
+    let year = brMatch[3] ? parseInt(brMatch[3], 10) : today.getFullYear();
+    if (year < 100) year += 2000;
+    return `${year}-${month}-${day}`;
+  }
+
+  const weekdayMap = [
+    ['domingo', 0],
+    ['segunda', 1],
+    ['terca', 2],
+    ['quarta', 3],
+    ['quinta', 4],
+    ['sexta', 5],
+    ['sabado', 6],
+  ];
+
+  for (const [weekdayName, weekdayIndex] of weekdayMap) {
+    if (new RegExp(`\\b${weekdayName}\\b`).test(normalized)) {
+      const diff = (weekdayIndex - today.getDay() + 7) % 7;
+      return addDaysToAppBarberIsoDate(formatAppBarberIsoDate(today), diff);
+    }
+  }
+
+  return null;
+}
+
+function extractFirstAppBarberValue(texts, extractor) {
+  for (const text of texts) {
+    const resolved = extractor(text);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function resolveRequestedAppBarberService(texts, services) {
+  if (!Array.isArray(services) || services.length === 0) return null;
+  const joinedText = normalizeAppBarberText(texts.join(' '));
+  const comboRequested = joinedText.includes('corte e barba') || joinedText.includes('barba e cabelo') || (joinedText.includes('corte') && joinedText.includes('barba'));
+  let bestMatch = null;
+  let bestScore = 0;
+
+  for (const service of services) {
+    const description = String(service.service_description || '');
+    const normalizedDescription = normalizeAppBarberText(description);
+    const tokens = tokenizeAppBarberText(description);
+    let score = 0;
+
+    if (joinedText.includes(normalizedDescription)) score += 200;
+    for (const token of tokens) {
+      if (joinedText.includes(token)) score += token.length >= 5 ? 20 : 12;
+    }
+
+    for (const aliasGroup of APPBARBER_SERVICE_ALIAS_GROUPS) {
+      const triggerHit = aliasGroup.triggers.some(trigger => joinedText.includes(normalizeAppBarberText(trigger)));
+      const tokenHit = aliasGroup.serviceTokens.some(token => normalizedDescription.includes(normalizeAppBarberText(token)));
+      if (triggerHit && tokenHit) score += 70;
+    }
+
+    if (comboRequested && normalizedDescription.includes('corte') && normalizedDescription.includes('barba')) {
+      score += 140;
+    }
+
+    if (score > bestScore) {
+      bestMatch = service;
+      bestScore = score;
+    }
+  }
+
+  return bestScore >= 60 ? bestMatch : null;
+}
+
+function resolveRequestedAppBarberProfessional(texts, professionals) {
+  if (!Array.isArray(professionals) || professionals.length === 0) return null;
+  const joinedText = normalizeAppBarberText(texts.join(' '));
+  let bestMatch = null;
+  let bestScore = 0;
+
+  for (const professional of professionals) {
+    const variants = [professional.employee_name, professional.employee_nickname].filter(Boolean);
+    let score = 0;
+
+    for (const variant of variants) {
+      const normalizedVariant = normalizeAppBarberText(variant);
+      if (joinedText.includes(normalizedVariant)) score += 200;
+      for (const token of tokenizeAppBarberText(variant)) {
+        if (joinedText.includes(token)) score += token.length >= 4 ? 24 : 10;
+      }
+    }
+
+    if (score > bestScore) {
+      bestMatch = professional;
+      bestScore = score;
+    }
+  }
+
+  return bestScore >= 80 ? bestMatch : null;
+}
+
+function parseAppBarberAvailabilityToolResult(resultText, dateIso) {
+  const raw = String(resultText || '').trim();
+  const normalized = normalizeAppBarberText(raw);
+
+  if (!raw) return { status: 'empty', slots: [], raw };
+  if (normalized.includes('erro')) return { status: 'error', slots: [], raw };
+  if (normalized.includes('nenhum horario disponivel') || normalized.includes('nenhum profissional retornado')) {
+    return { status: 'empty', slots: [], raw };
+  }
+
+  const slots = [];
+  const blockRegex = /👤\s+(.+?)\s+\(código:\s*(\d+)\):[\s\S]*?Horários:\s*(.+?)(?=(?:\n\s*\n👤)|$)/g;
+  let match;
+  while ((match = blockRegex.exec(raw)) !== null) {
+    const professionalName = match[1].trim();
+    const professionalCode = parseInt(match[2], 10);
+    const times = match[3]
+      .split(',')
+      .map(time => time.trim())
+      .filter(time => time && !normalizeAppBarberText(time).includes('sem horarios disponiveis'));
+
+    for (const time of times) {
+      slots.push({
+        date: dateIso,
+        time,
+        professionalName,
+        professionalCode,
+      });
+    }
+  }
+
+  return { status: slots.length > 0 ? 'ok' : 'empty', slots, raw };
+}
+
+function appBarberTimeToMinutes(time) {
+  const [hours, minutes] = String(time || '').split(':').map(Number);
+  return (hours || 0) * 60 + (minutes || 0);
+}
+
+function matchesRequestedAppBarberPeriod(time, period) {
+  if (!period) return true;
+  const totalMinutes = appBarberTimeToMinutes(time);
+  if (period === 'morning') return totalMinutes < 12 * 60;
+  if (period === 'afternoon') return totalMinutes >= 12 * 60 && totalMinutes < 18 * 60;
+  if (period === 'night') return totalMinutes >= 18 * 60;
+  return true;
+}
+
+function formatAppBarberHourLabel(time) {
+  const [hours, minutes] = String(time || '').split(':');
+  const hour = String(parseInt(hours || '0', 10));
+  return minutes === '00' ? `${hour}h` : `${hour}h${minutes || '00'}`;
+}
+
+function formatDeterministicAppBarberAvailabilityResponse({ requestedDate, offeredDate, period, preferredProfessional, slots }) {
+  const requestedLabel = humanizeAppBarberDate(requestedDate);
+  const offeredLabel = humanizeAppBarberDate(offeredDate);
+  const periodLabel = period ? ` no período da ${APPBARBER_PERIOD_LABELS[period]}` : '';
+  const preferredProfessionalName = preferredProfessional?.employee_name || preferredProfessional?.employee_nickname || null;
+  const slotList = preferredProfessionalName
+    ? slots.map(slot => `• ${formatAppBarberHourLabel(slot.time)}`).join('\n')
+    : slots.map(slot => `• ${formatAppBarberHourLabel(slot.time)} com ${slot.professionalName}`).join('\n');
+
+  if (requestedDate === offeredDate) {
+    if (preferredProfessionalName) {
+      return `Para ${requestedLabel}${periodLabel}, tenho estes 3 próximos horários com ${preferredProfessionalName}:\n${slotList}\n\nQuer que eu reserve algum?`;
+    }
+    return `Para ${requestedLabel}${periodLabel}, tenho estes 3 próximos horários:\n${slotList}\n\nQuer que eu reserve algum?`;
+  }
+
+  if (preferredProfessionalName) {
+    return `Para ${requestedLabel}${periodLabel} não tenho mais horário. Mas tenho ${offeredLabel}${periodLabel} com ${preferredProfessionalName}:\n${slotList}\n\nQuer que eu reserve algum?`;
+  }
+
+  return `Para ${requestedLabel}${periodLabel} não tenho mais horário. Mas tenho ${offeredLabel}${periodLabel}:\n${slotList}\n\nQuer que eu reserve algum?`;
+}
+
+async function maybeHandleDeterministicAppBarberAvailability({ agent, history, currentMessage }) {
+  const currentText = typeof currentMessage === 'string' ? currentMessage : '';
+  const userHistoryTexts = history
+    .filter(message => message.role === 'user' && typeof message.content === 'string')
+    .map(message => message.content)
+    .slice(-6)
+    .reverse();
+
+  const currentNormalized = normalizeAppBarberText(currentText);
+  const historyNormalized = normalizeAppBarberText(userHistoryTexts.join(' '));
+  const currentHasPeriodOnly = !!extractAppBarberPeriodFromText(currentText);
+  const currentHasDate = !!extractAppBarberDateFromText(currentText);
+  const currentRequiresAvailability = detectAppBarberRequiredTool(currentText) === 'appbarber_availability';
+  const currentLooksLikeScheduling = APPBARBER_SCHEDULING_CUES.some(cue => currentNormalized.includes(cue));
+  const hasSchedulingContext = APPBARBER_SCHEDULING_CUES.some(cue => historyNormalized.includes(cue) || currentNormalized.includes(cue));
+
+  if (!currentRequiresAvailability && !(hasSchedulingContext && (currentLooksLikeScheduling || currentHasPeriodOnly || currentHasDate))) {
+    return null;
+  }
+
+  const extractionTexts = [currentText, ...userHistoryTexts];
+  const requestedDate = extractFirstAppBarberValue(extractionTexts, extractAppBarberDateFromText);
+  const requestedPeriod = extractFirstAppBarberValue(extractionTexts, extractAppBarberPeriodFromText);
+
+  if (!requestedDate) {
+    return {
+      handled: true,
+      responseText: 'Para qual dia você quer consultar?',
+      toolCallsExecuted: [],
+    };
+  }
+
+  const servicesResult = await query(
+    `SELECT service_code, service_description, service_interval
+     FROM appbarber_services
+     WHERE agent_id = $1 AND is_active = true
+     ORDER BY service_description`,
+    [agent.id]
+  );
+  const selectedService = resolveRequestedAppBarberService(extractionTexts, servicesResult.rows);
+
+  if (!selectedService) {
+    return {
+      handled: true,
+      responseText: 'Qual serviço você quer agendar?',
+      toolCallsExecuted: [],
+    };
+  }
+
+  const professionalsResult = await query(
+    `SELECT employee_code, employee_name, employee_nickname
+     FROM appbarber_professionals
+     WHERE agent_id = $1 AND is_active = true
+     ORDER BY employee_name`,
+    [agent.id]
+  );
+  const preferredProfessional = resolveRequestedAppBarberProfessional(extractionTexts, professionalsResult.rows);
+  const toolCalls = [];
+
+  for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
+    const queryDate = addDaysToAppBarberIsoDate(requestedDate, dayOffset);
+    const toolArgs = {
+      start_date: queryDate,
+      service_code: selectedService.service_code,
+    };
+    const toolResult = await executeAppBarberToolDirect('appbarber_availability', toolArgs, agent);
+    toolCalls.push({
+      name: 'appbarber_availability',
+      arguments: toolArgs,
+      result: toolResult,
+      reasoning: 'deterministic_appbarber_availability',
+    });
+
+    const parsed = parseAppBarberAvailabilityToolResult(toolResult, queryDate);
+    if (parsed.status === 'error') {
+      logInfo('ai_agent_processor.appbarber_deterministic_error', {
+        agentId: agent.id,
+        queryDate,
+        resultPreview: parsed.raw.substring(0, 240),
+      });
+      return {
+        handled: true,
+        responseText: 'Não consegui consultar a disponibilidade no AppBarber agora. Tenta novamente em instantes.',
+        toolCallsExecuted: toolCalls,
+      };
+    }
+
+    let slots = parsed.slots;
+    if (preferredProfessional) {
+      slots = slots.filter(slot => String(slot.professionalCode) === String(preferredProfessional.employee_code));
+    }
+    if (requestedPeriod) {
+      slots = slots.filter(slot => matchesRequestedAppBarberPeriod(slot.time, requestedPeriod));
+    }
+
+    slots.sort((a, b) => appBarberTimeToMinutes(a.time) - appBarberTimeToMinutes(b.time));
+
+    if (slots.length > 0) {
+      return {
+        handled: true,
+        responseText: formatDeterministicAppBarberAvailabilityResponse({
+          requestedDate,
+          offeredDate: queryDate,
+          period: requestedPeriod,
+          preferredProfessional,
+          slots: slots.slice(0, 3),
+        }),
+        toolCallsExecuted: toolCalls,
+      };
+    }
+  }
+
+  const periodLabel = requestedPeriod ? ` no período da ${APPBARBER_PERIOD_LABELS[requestedPeriod]}` : '';
+  const serviceLabel = selectedService?.service_description ? ` para ${selectedService.service_description}` : '';
+  const professionalLabel = preferredProfessional
+    ? ` com ${preferredProfessional.employee_name || preferredProfessional.employee_nickname}`
+    : '';
+
+  return {
+    handled: true,
+    responseText: `Não encontrei horários disponíveis nos próximos 7 dias${periodLabel}${serviceLabel}${professionalLabel}. Quer que eu veja outro dia ou outro serviço?`,
+    toolCallsExecuted: toolCalls,
+  };
+}
+
 function parseArray(value, defaultValue) {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
@@ -1971,7 +3081,6 @@ function resolveMediaUrl(url) {
 
 /**
  * Transcribe audio using the agent's own AI provider (OpenAI or Gemini)
- * Falls back to LOVABLE_API_KEY if available
  */
 async function transcribeAudio(audioUrl, mimetype, aiConfig) {
   try {
@@ -2013,13 +3122,6 @@ async function transcribeAudio(audioUrl, mimetype, aiConfig) {
         const transcript = await transcribeWithGemini(audioBuffer, mimeType, aiConfig.apiKey, aiConfig.model);
         if (transcript) return transcript;
       }
-    }
-
-    // Fallback: try LOVABLE_API_KEY with Gemini gateway
-    const LOVABLE_API_KEY = process.env.LOVABLE_API_KEY;
-    if (LOVABLE_API_KEY) {
-      const transcript = await transcribeWithLovableGateway(audioBuffer, mimeType, LOVABLE_API_KEY);
-      if (transcript) return transcript;
     }
 
     logError('ai_agent_processor.transcribe_no_provider', new Error('No AI provider available for transcription'));
@@ -2086,7 +3188,7 @@ async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
 async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
   try {
     const base64Audio = Buffer.from(audioBuffer).toString('base64');
-    const geminiModel = model || 'gemini-2.0-flash';
+    const geminiModel = model || 'gemini-2.5-flash';
 
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`,
@@ -2117,53 +3219,6 @@ async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
     return transcript;
   } catch (error) {
     logError('ai_agent_processor.transcribe_gemini_catch', error);
-    return null;
-  }
-}
-
-/**
- * Transcribe using Lovable AI Gateway (fallback)
- */
-async function transcribeWithLovableGateway(audioBuffer, mimeType, lovableApiKey) {
-  try {
-    const base64Audio = Buffer.from(audioBuffer).toString('base64');
-    const audioFormat = mimeType.includes('mp3') ? 'mp3' :
-                        mimeType.includes('wav') ? 'wav' :
-                        mimeType.includes('ogg') ? 'ogg' :
-                        mimeType.includes('webm') ? 'webm' : 'mp3';
-
-    const response = await fetch('https://ai.gateway.lovable.dev/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${lovableApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'google/gemini-2.5-flash',
-        messages: [
-          { role: 'system', content: 'Transcreva o áudio com precisão em português. Retorne APENAS o texto transcrito. Se inaudível, retorne "[Áudio inaudível]".' },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: 'Transcreva o seguinte áudio:' },
-              { type: 'input_audio', input_audio: { data: base64Audio, format: audioFormat } }
-            ]
-          }
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      logError('ai_agent_processor.transcribe_gateway_error', new Error(`Gateway error ${response.status}`));
-      return null;
-    }
-
-    const data = await response.json();
-    const transcript = data.choices?.[0]?.message?.content?.trim() || null;
-    logInfo('ai_agent_processor.transcribe_gateway_success', { length: transcript?.length });
-    return transcript;
-  } catch (error) {
-    logError('ai_agent_processor.transcribe_gateway_catch', error);
     return null;
   }
 }

@@ -21,6 +21,10 @@ export default defineConfig(() => ({
       workbox: {
         // Força limpeza de caches antigos ao publicar nova versão, evitando
         // que o tablet continue executando bundle/CSS desatualizados.
+        // Links públicos (cliente sem login) sempre buscam a versão nova no servidor, nunca a cópia guardada
+        navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/~oauth/, /^\/t\//, /^\/f\//, /^\/proposta\//, /^\/assinar\//, /^\/verificar\//],
+        // Avisos de mensagem com o aplicativo fechado
+        importScripts: ['/push-sw.js?version=2026-12-15'],
         cleanupOutdatedCaches: true,
         // 32 MB: cobre os modelos do face-api.js (SSD MobileNet + landmarks +
         // reconhecimento) caso entrem no precache, além dos assets do app.

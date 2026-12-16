@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -12,10 +12,16 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Calendar } from "@/components/ui/calendar";
 import { Checkbox } from "@/components/ui/checkbox";
-import { CRMDeal, CRMTask, CRMStage, useCRMDeal, useCRMDealMutations, useCRMTaskMutations, useCRMFunnel, useCRMCompanies } from "@/hooks/use-crm";
-import { useCRMCustomFields, CRMCustomField } from "@/hooks/use-crm-config";
-import { api } from "@/lib/api";
-import { Building2, User, Phone, Calendar as CalendarIcon, Clock, CheckCircle, Plus, Trash2, Paperclip, MessageSquare, ChevronRight, Edit2, Save, X, FileText, Image, Loader2, Upload, Search, UserPlus, Building, Mail, Video, Send, ClipboardList, RefreshCw, Flame, FileSignature } from "lucide-react";
+ import { CRMDeal, CRMTask, CRMStage, useCRMDeal, useCRMDealMutations, useCRMTaskMutations, useCRMFunnel, useCRMCompanies } from "@/hooks/use-crm";
+ import { LossReasonDialog } from "./LossReasonDialog";
+import { useCRMCustomFields, CRMCustomField, useCRMCatalogItems, useDealItems, useDealItemMutations, useDealProposals, useProposalMutations, type CRMDealItem, type CRMProposal, type CRMCatalogItem } from "@/hooks/use-crm-config";
+import { generateProposalPdf } from "./ProposalPdf";
+import { ProposalEditorDialog } from "./ProposalEditorDialog";
+import { DealCallsSection } from "./DealCallsSection";
+import { DealConversationLinker } from "./DealConversationLinker";
+import { api, API_URL } from "@/lib/api";
+import { Building2, User, Phone, Calendar as CalendarIcon, Clock, CheckCircle, Plus, Trash2, Paperclip, MessageSquare, ChevronRight, Edit2, Save, X, FileText, Image, Loader2, Upload, Search, UserPlus, Building, Mail, Video, Send, ClipboardList, RefreshCw, Flame, FileSignature, ThumbsUp, ThumbsDown, Pause, Play, Sparkles } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { format, parseISO } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { cn } from "@/lib/utils";
@@ -35,6 +41,7 @@ import { LeadScoreDetail, LeadScoreBadge } from "./LeadScoreBadge";
 import { PredictiveAnalyticsCard } from "./PredictiveAnalytics";
 import { useProjectsByDeal, useProjectMutations, useProjectTemplates, Project } from "@/hooks/use-projects";
 import { FolderKanban, ShoppingBag } from "lucide-react";
+import { localInputToBrISO } from "@/lib/timezone";
 import { DealProjectCard } from "./DealProjectCard";
 import { useConvertDealToContract } from "@/hooks/use-brand-contracts";
 import { useBrands } from "@/hooks/use-merchandising";
@@ -69,6 +76,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newTaskType, setNewTaskType] = useState<string>("task");
   const [newTaskDueDate, setNewTaskDueDate] = useState("");
+  const [newTaskAssignedTo, setNewTaskAssignedTo] = useState<string>("");
   const [isEditingDescription, setIsEditingDescription] = useState(false);
   const [description, setDescription] = useState("");
 
@@ -81,7 +89,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [editProbability, setEditProbability] = useState("");
   const [editExpectedClose, setEditExpectedClose] = useState("");
   const [editOwnerId, setEditOwnerId] = useState("");
-  const [attachments, setAttachments] = useState<DealAttachment[]>([]);
+  const { addAttachment, removeAttachment } = useCRMDealMutations();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Task scheduling states (replacing "Agendar Retorno")
@@ -119,7 +127,8 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [showNewContactForm, setShowNewContactForm] = useState(false);
   const [newContactName, setNewContactName] = useState("");
   const [newContactPhone, setNewContactPhone] = useState("");
-  const [creatingContact, setCreatingContact] = useState(false);
+   const [creatingContact, setCreatingContact] = useState(false);
+   const [lossDialogOpen, setLossDialogOpen] = useState(false);
   const [showSequenceDialog, setShowSequenceDialog] = useState(false);
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjectTitle, setNewProjectTitle] = useState("");
@@ -132,6 +141,9 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [convertMode, setConvertMode] = useState<'new' | 'existing'>('new');
   const [convertBrandId, setConvertBrandId] = useState('');
   const [convertBrandName, setConvertBrandName] = useState('');
+  const [historyNotes, setHistoryNotes] = useState("");
+  const [isAddingNote, setIsAddingNote] = useState(false);
+  const queryClient = useQueryClient();
 
   const { data: fullDeal, isLoading } = useCRMDeal(deal?.id || null);
   const { data: funnelData } = useCRMFunnel(deal?.funnel_id || null);
@@ -140,20 +152,91 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const { createTask, completeTask, deleteTask } = useCRMTaskMutations();
   const { uploadFile, isUploading } = useUpload();
   const { data: dealCustomFields = [] } = useCRMCustomFields('deal');
+  const { data: catalogItems = [] } = useCRMCatalogItems();
+  const { data: dealItems = [] } = useDealItems(open ? (deal?.id || null) : null);
+  const { data: dealProposals = [] } = useDealProposals(open ? (deal?.id || null) : null);
+  const { addItem, updateItem, removeItem } = useDealItemMutations(open ? (deal?.id || null) : null);
+  const { createProposal, sendProposal } = useProposalMutations(open ? (deal?.id || null) : null);
+  const [selectedCatalogItemId, setSelectedCatalogItemId] = useState("");
+  const [newItemQuantity, setNewItemQuantity] = useState("1");
+  const [newItemPrice, setNewItemPrice] = useState("");
+  const [newItemDiscount, setNewItemDiscount] = useState("0");
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editItemQuantity, setEditItemQuantity] = useState("");
+  const [editItemPrice, setEditItemPrice] = useState("");
+  const [editItemDiscount, setEditItemDiscount] = useState("");
+  const [proposalTitle, setProposalTitle] = useState("");
+  const [proposalDiscount, setProposalDiscount] = useState("0");
+  const [proposalValidity, setProposalValidity] = useState("15");
+  const [proposalCustomerName, setProposalCustomerName] = useState("");
+  const [proposalCompanySearchOpen, setProposalCompanySearchOpen] = useState(false);
+  const [proposalCompanySearch, setProposalCompanySearch] = useState("");
+  const [proposalCustomerDocument, setProposalCustomerDocument] = useState("");
+  const [proposalCustomerEmail, setProposalCustomerEmail] = useState("");
+  const [proposalCustomerPhone, setProposalCustomerPhone] = useState("");
+  const [proposalContactName, setProposalContactName] = useState("");
+  const [proposalSignatureRequired, setProposalSignatureRequired] = useState<Record<string, boolean>>({});
+  const [editingProposal, setEditingProposal] = useState<CRMProposal | null>(null);
+  const { data: proposalCompanies = [] } = useCRMCompanies(proposalCompanySearch);
+  const [generatingPdfId, setGeneratingPdfId] = useState<string | null>(null);
   const [editCustomFields, setEditCustomFields] = useState<Record<string, any>>({});
   const [isEditingCustomFields, setIsEditingCustomFields] = useState(false);
   
-  // Org members for owner select
-  const { data: orgMembers } = useQuery({
-    queryKey: ["org-members-for-deal-detail"],
+  // Org members for owner select (map-users no backend; fallback para members da org)
+  const { data: orgMembers, refetch: refetchOrgMembers } = useQuery({
+    queryKey: ["org-members-for-deal-detail", open],
     queryFn: async () => {
-      const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/crm/map-users`, {
-        headers: { Authorization: `Bearer ${localStorage.getItem('auth_token')}` },
-      });
-      if (!res.ok) return [];
-      return res.json() as Promise<{ id: string; name: string }[]>;
+      // 1) Tentar via /api/crm/map-users (com deal_id para respeitar multi-tenant)
+      try {
+        const q = deal?.id ? `?deal_id=${encodeURIComponent(deal.id)}` : '';
+        const viaMap = await api<any[]>(`/api/crm/map-users${q}`);
+        if (Array.isArray(viaMap) && viaMap.length) {
+          return viaMap
+            .map((m: any) => ({ id: m.id || m.user_id, name: m.name || m.email || m.full_name }))
+            .filter((m: any) => m.id);
+        }
+      } catch (e) {
+        console.error('[DealDetailDialog] map-users failed:', e);
+      }
+      // 2) Tentar via /api/organizations (pegar primeira org)
+      try {
+        const orgs = await api<any[]>('/api/organizations');
+        const orgId = orgs?.[0]?.id || sessionStorage.getItem('user_org_id') || localStorage.getItem('user_org_id');
+        if (orgId) {
+          const members = await api<any[]>(`/api/organizations/${orgId}/members`);
+          if (Array.isArray(members) && members.length) {
+            return members
+              .map((m: any) => ({ id: m.user_id || m.id, name: m.name || m.email || m.full_name }))
+              .filter((m: any) => m.id);
+          }
+        }
+      } catch (e) {
+        console.error('[DealDetailDialog] org-members failed:', e);
+      }
+      // 3) Último recurso: fetch direto com token
+      try {
+        const token = localStorage.getItem('auth_token');
+        if (token) {
+          const res = await fetch(`${API_URL}/api/crm/map-users`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data) && data.length) {
+              return data
+                .map((m: any) => ({ id: m.id || m.user_id, name: m.name || m.email || m.full_name }))
+                .filter((m: any) => m.id);
+            }
+          }
+        }
+      } catch (e) {
+        console.error('[DealDetailDialog] direct map-users failed:', e);
+      }
+      return [];
     },
     enabled: open,
+    retry: 1,
+    staleTime: 0,
   });
 
   // Lead Scoring
@@ -173,6 +256,21 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
 
   const currentDeal = fullDeal || deal;
   const stages = funnelData?.stages || [];
+
+  // Garante que o responsável atual apareça no select, mesmo se a lista vier incompleta
+  const ownerOptions = useMemo(() => {
+    const list = (orgMembers || []).filter((m: any) => m?.id);
+    const currentId = currentDeal?.owner_id;
+    if (currentId && !list.some((m: any) => m.id === currentId)) {
+      return [...list, { id: currentId, name: currentDeal?.owner_name || "Responsável atual" }];
+    }
+    return list;
+  }, [orgMembers, currentDeal?.owner_id, currentDeal?.owner_name]);
+
+  // Default new-task assignment to deal owner whenever the loaded deal changes.
+  useEffect(() => {
+    setNewTaskAssignedTo(currentDeal?.owner_id || "");
+  }, [currentDeal?.id, currentDeal?.owner_id]);
 
   // Load scheduled messages for deal's primary contact
   const loadScheduledMessages = async () => {
@@ -212,10 +310,16 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
 
   // Sync description with deal
   useEffect(() => {
-    if (currentDeal?.description) {
-      setDescription(currentDeal.description);
+    setDescription(currentDeal?.description || "");
+  }, [currentDeal?.id, currentDeal?.description]);
+
+  // Pre-fill the price when a catalog item is selected
+  useEffect(() => {
+    const selected = catalogItems.find((item) => item.id === selectedCatalogItemId);
+    if (selected) {
+      setNewItemPrice(String(selected.unit_price ?? ""));
     }
-  }, [currentDeal?.description]);
+  }, [selectedCatalogItemId, catalogItems]);
 
   // Create new contact and link to deal
   const handleCreateAndLinkContact = async () => {
@@ -270,6 +374,146 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     }).format(value);
   };
 
+  const calculateDealItemTotal = (item: CRMDealItem) => {
+    const gross = Number(item.quantity || 0) * Number(item.unit_price || 0);
+    const discount = gross * (Number(item.discount_percent || 0) / 100);
+    return Math.round((gross - discount) * 100) / 100;
+  };
+
+  const dealItemsTotal = dealItems.reduce((sum, item) => sum + calculateDealItemTotal(item), 0);
+  const activeCatalogItems = catalogItems.filter((item) => item.is_active);
+  const selectedCatalogItem: CRMCatalogItem | undefined = activeCatalogItems.find(
+    (item) => item.id === selectedCatalogItemId
+  );
+
+  const resetNewItemForm = () => {
+    setSelectedCatalogItemId("");
+    setNewItemQuantity("1");
+    setNewItemPrice("");
+    setNewItemDiscount("0");
+  };
+
+  const handleAddDealItem = () => {
+    if (!selectedCatalogItemId) {
+      toast.error("Selecione um item do catálogo");
+      return;
+    }
+    const quantity = Number(newItemQuantity);
+    const unitPrice = Number(String(newItemPrice).replace(",", "."));
+    const discountPercent = Number(String(newItemDiscount).replace(",", ".") || 0);
+    if (!quantity || quantity <= 0 || Number.isNaN(unitPrice)) {
+      toast.error("Informe quantidade e preço válidos");
+      return;
+    }
+    addItem.mutate(
+      {
+        catalog_item_id: selectedCatalogItemId,
+        quantity,
+        unit_price: unitPrice,
+        discount_percent: discountPercent,
+      },
+      { onSuccess: resetNewItemForm }
+    );
+  };
+
+  const handleStartEditItem = (item: CRMDealItem) => {
+    setEditingItemId(item.id);
+    setEditItemQuantity(String(item.quantity));
+    setEditItemPrice(String(item.unit_price));
+    setEditItemDiscount(String(item.discount_percent ?? 0));
+  };
+
+  const handleSaveEditItem = (itemId: string) => {
+    const quantity = Number(editItemQuantity);
+    const unitPrice = Number(String(editItemPrice).replace(",", "."));
+    const discountPercent = Number(String(editItemDiscount).replace(",", ".") || 0);
+    if (!quantity || quantity <= 0 || Number.isNaN(unitPrice)) {
+      toast.error("Informe quantidade e preço válidos");
+      return;
+    }
+    updateItem.mutate(
+      { id: itemId, quantity, unit_price: unitPrice, discount_percent: discountPercent },
+      {
+        onSuccess: () => setEditingItemId(null),
+        onError: (error: any) => toast.error(error?.message || "Erro ao atualizar item"),
+      }
+    );
+  };
+
+  const proposalStatusLabels: Record<CRMProposal["status"], string> = {
+    draft: "Rascunho",
+    sent: "Enviada",
+    approved: "Aprovada",
+    rejected: "Recusada",
+  };
+
+  const getPublicProposalUrl = (proposal: CRMProposal) =>
+    `${window.location.origin}/proposta/${proposal.public_token}`;
+
+  const handleCopyProposalLink = async (proposal: CRMProposal) => {
+    try {
+      await navigator.clipboard.writeText(getPublicProposalUrl(proposal));
+      toast.success("Link público copiado!");
+    } catch (error) {
+      toast.error("Não foi possível copiar o link");
+    }
+  };
+
+  const handleCreateProposal = () => {
+    if (!dealItems.length) {
+      toast.error("Adicione pelo menos um item à negociação");
+      return;
+    }
+    const discountPercent = Number(String(proposalDiscount).replace(",", ".") || 0);
+    const validityDays = Number(proposalValidity) || 15;
+    createProposal.mutate(
+      {
+        title: proposalTitle.trim() || `Proposta - ${currentDeal?.title || "Negociação"}`,
+        customer_name:
+          proposalCustomerName.trim() ||
+          currentDeal?.company_name ||
+          currentDeal?.contacts?.[0]?.name ||
+          "",
+        customer_document: proposalCustomerDocument.trim() || null,
+        customer_email: proposalCustomerEmail.trim() || null,
+        customer_phone: proposalCustomerPhone.trim() || null,
+        notes: proposalContactName.trim() ? `Contato: ${proposalContactName.trim()}` : null,
+        discount_percent: discountPercent,
+        validity_days: validityDays,
+      },
+      {
+        onSuccess: (created) => {
+          setEditingProposal(created);
+          toast.success("Proposta criada. Configure os itens e os dados antes de enviar.");
+        },
+        onError: (error: any) => toast.error(error?.message || "Erro ao criar proposta"),
+      }
+    );
+  };
+
+  const handleDownloadProposalPdf = async (proposal: CRMProposal) => {
+    setGeneratingPdfId(proposal.id);
+    try {
+      let detailedProposal = proposal;
+      if (!proposal.items?.length) {
+        try {
+          detailedProposal = await api<CRMProposal>(`/api/crm/deals/${deal.id}/proposals/${proposal.id}`);
+        } catch (error) {
+          detailedProposal = proposal;
+        }
+      }
+      await generateProposalPdf(detailedProposal, {
+        dealTitle: currentDeal?.title,
+        companyName: currentDeal?.company_name,
+      });
+      toast.success("PDF da proposta gerado!");
+    } catch (error: any) {
+      toast.error(error?.message || "Erro ao gerar PDF");
+    } finally {
+      setGeneratingPdfId(null);
+    }
+  };
+
   const handleStartEditTitle = () => {
     setEditTitle(currentDeal?.title || "");
     setIsEditingTitle(true);
@@ -301,6 +545,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     setEditProbability(String(currentDeal?.probability || 0));
     setEditExpectedClose(currentDeal?.expected_close_date ? currentDeal.expected_close_date.split('T')[0] : '');
     setEditOwnerId(currentDeal?.owner_id || '');
+    refetchOrgMembers();
     setIsEditingDetails(true);
   };
 
@@ -315,12 +560,28 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     toast.success("Detalhes atualizados!");
   };
 
-  const handleStatusChange = (status: string) => {
-    updateDeal.mutate({ 
-      id: deal.id, 
-      status: status as 'open' | 'won' | 'lost'
-    });
-  };
+   const handleStatusChange = (status: string) => {
+     if (status === 'lost') {
+       setLossDialogOpen(true);
+       return;
+     }
+     
+     updateDeal.mutate({ 
+       id: deal.id, 
+       status: status as 'open' | 'won' | 'lost'
+     });
+   };
+
+   const handleConfirmLoss = (reasonId: string, description: string, reactivateInDays: number | null) => {
+     updateDeal.mutate({ 
+       id: deal.id, 
+       status: 'lost',
+       loss_reason_id: reasonId,
+       lost_reason: description,
+       reactivate_in_days: reactivateInDays ?? 0
+     } as any);
+     setLossDialogOpen(false);
+   };
 
   const handleStageChange = (stageId: string) => {
     if (stageId !== currentDeal?.stage_id) {
@@ -350,30 +611,30 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
       deal_id: deal.id,
       title: newTaskTitle,
       type: newTaskType as CRMTask['type'],
-      due_date: newTaskDueDate || undefined,
+      due_date: localInputToBrISO(newTaskDueDate),
+      assigned_to: newTaskAssignedTo || currentDeal?.owner_id || undefined,
     });
     
     setNewTaskTitle("");
     setNewTaskType("task");
     setNewTaskDueDate("");
+    setNewTaskAssignedTo(currentDeal?.owner_id || "");
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !deal) return;
 
     try {
       const url = await uploadFile(file);
       if (url) {
-        const newAttachment: DealAttachment = {
-          id: crypto.randomUUID(),
+        await addAttachment.mutateAsync({
+          dealId: deal.id,
           name: file.name,
           url,
           mimetype: file.type,
           size: file.size,
-          created_at: new Date().toISOString(),
-        };
-        setAttachments(prev => [...prev, newAttachment]);
+        });
         toast.success("Arquivo anexado!");
       }
     } catch (error) {
@@ -385,9 +646,19 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     }
   };
 
-  const handleRemoveAttachment = (id: string) => {
-    setAttachments(prev => prev.filter(a => a.id !== id));
+  const handleRemoveAttachment = async (attachmentId: string) => {
+    if (!deal) return;
+    try {
+      await removeAttachment.mutateAsync({
+        dealId: deal.id,
+        attachmentId,
+      });
+      toast.success("Anexo removido");
+    } catch (error) {
+      toast.error("Erro ao remover anexo");
+    }
   };
+
 
   const handleScheduleReturn = async () => {
     if (!scheduleDate || !deal) {
@@ -432,7 +703,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
           deal_id: deal.id,
           title: scheduleTaskTitle || "Tarefa agendada",
           type: scheduleTaskType as CRMTask['type'],
-          due_date: scheduledDate.toISOString(),
+          due_date: localInputToBrISO(`${format(scheduleDate, "yyyy-MM-dd")}T${scheduleTime}`),
         });
         
         toast.success("Tarefa agendada!");
@@ -462,6 +733,30 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
       toast.error(error.message || "Erro ao agendar retorno");
     } finally {
       setIsScheduling(false);
+    }
+  };
+
+  const handleAddHistoryNote = async () => {
+    if (!historyNotes.trim() || !deal?.id) return;
+    
+    setIsAddingNote(true);
+    try {
+      await api(`/api/crm/deals/${deal.id}/history`, {
+        method: "POST",
+        body: {
+          action: "note",
+          notes: historyNotes.trim()
+        }
+      });
+      
+      setHistoryNotes("");
+      queryClient.invalidateQueries({ queryKey: ["crm-deal", deal.id] });
+      toast.success("Histórico adicionado!");
+    } catch (error) {
+      toast.error("Erro ao adicionar histórico");
+      console.error(error);
+    } finally {
+      setIsAddingNote(false);
     }
   };
 
@@ -500,6 +795,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-4xl h-[95vh] max-h-[95vh] flex flex-col" aria-describedby={undefined}>
         <DialogHeader>
+          <DialogTitle className="sr-only">Detalhes da Negociação</DialogTitle>
           <div className="flex items-start justify-between">
             <div className="flex-1 min-w-0">
               {isEditingTitle ? (
@@ -644,16 +940,80 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                 <ShoppingBag className="h-4 w-4 mr-2" />
                 Marca
               </Button>
-              <Select value={currentDeal?.status} onValueChange={handleStatusChange}>
-                <SelectTrigger className="w-32">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="open">Em aberto</SelectItem>
-                  <SelectItem value="won">Ganho</SelectItem>
-                  <SelectItem value="lost">Perdido</SelectItem>
-                </SelectContent>
-              </Select>
+              <div className="flex items-center gap-1 border rounded-lg p-1 bg-muted/30">
+                {currentDeal?.status !== 'won' && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 rounded-md hover:bg-green-100 dark:hover:bg-green-900/30 text-green-500 hover:text-green-600 transition-all hover:scale-110"
+                        onClick={() => handleStatusChange('won')}
+                      >
+                        <ThumbsUp className="h-4 w-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent><p>Marcar como Ganho</p></TooltipContent>
+                  </Tooltip>
+                )}
+                {currentDeal?.status !== 'lost' && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 rounded-md hover:bg-red-100 dark:hover:bg-red-900/30 text-red-500 hover:text-red-600 transition-all hover:scale-110"
+                        onClick={() => handleStatusChange('lost')}
+                      >
+                        <ThumbsDown className="h-4 w-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent><p>Marcar como Perdido</p></TooltipContent>
+                  </Tooltip>
+                )}
+                {currentDeal?.status === 'open' && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 hover:text-gray-600 transition-all hover:scale-110"
+                        onClick={() => handleStatusChange('paused')}
+                      >
+                        <Pause className="h-4 w-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent><p>Pausar</p></TooltipContent>
+                  </Tooltip>
+                )}
+                {(currentDeal?.status === 'paused' || currentDeal?.status === 'won' || currentDeal?.status === 'lost') && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/30 text-blue-500 hover:text-blue-600 transition-all hover:scale-110"
+                        onClick={() => handleStatusChange('open')}
+                      >
+                        <Play className="h-4 w-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent><p>Reabrir</p></TooltipContent>
+                  </Tooltip>
+                )}
+                {/* Current status label */}
+                <Badge variant="outline" className={cn(
+                  "text-xs ml-1",
+                  currentDeal?.status === 'won' && "border-green-500 text-green-600 bg-green-50 dark:bg-green-950/30",
+                  currentDeal?.status === 'lost' && "border-red-500 text-red-600 bg-red-50 dark:bg-red-950/30",
+                  currentDeal?.status === 'paused' && "border-gray-400 text-gray-500 bg-gray-50 dark:bg-gray-800/50",
+                  currentDeal?.status === 'open' && "border-primary/30"
+                )}>
+                  {currentDeal?.status === 'won' ? 'Ganho' : 
+                   currentDeal?.status === 'lost' ? 'Perdido' : 
+                   currentDeal?.status === 'paused' ? 'Pausado' : 'Em aberto'}
+                </Badge>
+              </div>
             </div>
           </div>
         </DialogHeader>
@@ -704,14 +1064,33 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
               )}
             </TabsTrigger>
             <TabsTrigger value="contacts">Contatos</TabsTrigger>
-            <TabsTrigger value="attachments">
-              Arquivos
-              {attachments.length > 0 && (
+            <TabsTrigger value="calls">Ligações</TabsTrigger>
+            <TabsTrigger value="conversations">Conversas</TabsTrigger>
+            <TabsTrigger value="items">
+              Itens
+              {dealItems.length > 0 && (
                 <Badge variant="secondary" className="ml-1 text-xs">
-                  {attachments.length}
+                  {dealItems.length}
                 </Badge>
               )}
             </TabsTrigger>
+            <TabsTrigger value="proposals">
+              Propostas
+              {dealProposals.length > 0 && (
+                <Badge variant="secondary" className="ml-1 text-xs">
+                  {dealProposals.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="attachments">
+              Arquivos
+              {fullDeal?.attachments && fullDeal.attachments.length > 0 && (
+                <Badge variant="secondary" className="ml-1 text-xs">
+                  {fullDeal.attachments.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+
             {projectsEnabled && (
               <TabsTrigger value="projects">
                 Projetos
@@ -732,7 +1111,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                 )}
               </TabsTrigger>
             )}
-            <TabsTrigger value="history">Histórico</TabsTrigger>
+            <TabsTrigger value="history">Auditoria</TabsTrigger>
           </TabsList>
 
           <ScrollArea className="flex-1 mt-4 h-[calc(95vh-260px)]">
@@ -788,9 +1167,15 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="none">Nenhum</SelectItem>
-                            {orgMembers?.map((m) => (
-                              <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
-                            ))}
+                            {ownerOptions.length > 0 ? (
+                              ownerOptions.map((m) => (
+                                <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
+                              ))
+                            ) : currentDeal?.owner_id ? (
+                              <SelectItem key={currentDeal.owner_id} value={currentDeal.owner_id}>
+                                {currentDeal.owner_name || "Responsável atual"}
+                              </SelectItem>
+                            ) : null}
                           </SelectContent>
                         </Select>
                       ) : (
@@ -992,6 +1377,86 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                     <LeadScoreDetail scoreData={dealScore} />
                   </Card>
                 )}
+
+                {/* Annotations Section - Seller's daily notes */}
+                <Card className="p-4 col-span-2">
+                  <div className="flex items-center justify-between mb-4">
+                    <h4 className="font-medium flex items-center gap-2">
+                      <ClipboardList className="h-4 w-4" />
+                      Anotações
+                    </h4>
+                  </div>
+                  
+                  <div className="flex gap-2 mb-4">
+                    <Input 
+                      placeholder="Adicionar anotação..." 
+                      value={historyNotes}
+                      onChange={(e) => setHistoryNotes(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          handleAddHistoryNote();
+                        }
+                      }}
+                      disabled={isAddingNote}
+                      className="h-9 text-sm"
+                    />
+                    <Button 
+                      size="sm" 
+                      className="h-9"
+                      onClick={handleAddHistoryNote}
+                      disabled={isAddingNote || !historyNotes.trim()}
+                    >
+                      {isAddingNote ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4 mr-1" />}
+                      Mais
+                    </Button>
+                  </div>
+
+                  <div className="space-y-3 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+                    {fullDeal?.history?.filter((item: any) => item.action === 'note').slice(0, 10).map((item: any) => (
+                      <div key={item.id} className="flex gap-3 text-sm border-b border-muted/30 pb-3 last:border-0">
+                        <div className={cn(
+                          "w-1.5 h-1.5 rounded-full mt-2 shrink-0",
+                          item.notes?.includes("📝 Resumo IA") ? "bg-purple-500" : 
+                          item.notes?.includes("💭 Anotação do Chat") ? "bg-blue-500" : "bg-primary"
+                        )} />
+                        <div className="flex-1">
+                          <div className="flex justify-between items-start">
+                            <div className="flex items-center gap-1.5">
+                              <p className="font-medium text-[10px] text-muted-foreground uppercase tracking-wider">
+                                {item.user_name || (item.notes?.includes("📝 Resumo IA") ? "Inteligência Artificial" : "Vendedor")}
+                              </p>
+                              {item.notes?.includes("📝 Resumo IA") && (
+                                <Sparkles className="h-2.5 w-2.5 text-purple-500" />
+                              )}
+                              {item.notes?.includes("💭 Anotação do Chat") && (
+                                <MessageSquare className="h-2.5 w-2.5 text-blue-500" />
+                              )}
+                            </div>
+                            <p className="text-[10px] text-muted-foreground">
+                              {format(parseISO(item.created_at), "dd/MM HH:mm", { locale: ptBR })}
+                            </p>
+                          </div>
+                          {item.notes && (
+                            <div className={cn(
+                              "p-2 rounded mt-1 text-sm whitespace-pre-wrap border-l-2",
+                              item.notes?.includes("📝 Resumo IA") ? "bg-purple-500/5 border-purple-500/30" : 
+                              item.notes?.includes("💭 Anotação do Chat") ? "bg-blue-500/5 border-blue-500/30" : 
+                              "bg-muted/50 border-primary/30"
+                            )}>
+                              {item.notes}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    {(!fullDeal?.history || fullDeal.history.filter((item: any) => item.action === 'note').length === 0) && (
+                      <p className="text-center text-xs text-muted-foreground py-4">
+                        Nenhuma anotação adicionada
+                      </p>
+                    )}
+                  </div>
+                </Card>
 
                 {/* Predictive Analytics */}
                 {currentDeal && (
@@ -1226,6 +1691,15 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                                 },
                               });
                               
+                              // Log history
+                              await api(`/api/crm/deals/${deal.id}/history`, {
+                                method: "POST",
+                                body: {
+                                  action: 'whatsapp_scheduled',
+                                  to_value: whatsAppContent.length > 30 ? whatsAppContent.substring(0, 30) + "..." : whatsAppContent
+                                }
+                              }).catch(console.error);
+                              
                               toast.success("Mensagem agendada!");
                               setWhatsAppContent("");
                               setWhatsAppDate(undefined);
@@ -1313,6 +1787,22 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                     onChange={(e) => setNewTaskDueDate(e.target.value)}
                     className="w-48"
                   />
+                  <Select
+                    value={newTaskAssignedTo || currentDeal?.owner_id || "__self"}
+                    onValueChange={(v) => setNewTaskAssignedTo(v === "__self" ? "" : v)}
+                  >
+                    <SelectTrigger className="w-48">
+                      <SelectValue placeholder="Responsável" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__self">Eu (criador)</SelectItem>
+                      {orgMembers?.map((m) => (
+                        <SelectItem key={m.id} value={m.id}>
+                          {m.name}{m.id === currentDeal?.owner_id ? " (dono)" : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                   <Button onClick={handleAddTask} disabled={!newTaskTitle.trim()}>
                     Adicionar
                   </Button>
@@ -1351,6 +1841,12 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                               <span className="flex items-center gap-1">
                                 <CalendarIcon className="h-3 w-3" />
                                 {format(parseISO(task.due_date), "dd/MM HH:mm")}
+                              </span>
+                            )}
+                            {task.assigned_to_name && (
+                              <span className="flex items-center gap-1">
+                                <User className="h-3 w-3" />
+                                {task.assigned_to_name}
                               </span>
                             )}
                           </div>
@@ -1543,6 +2039,367 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
               </div>
             </TabsContent>
 
+            <TabsContent value="calls" className="m-0">
+              <DealCallsSection
+                dealId={deal.id}
+                contactName={currentDeal?.contacts?.find(c => c.is_primary)?.name || currentDeal?.contacts?.[0]?.name}
+                contactPhone={currentDeal?.contacts?.find(c => c.is_primary)?.phone || currentDeal?.contacts?.[0]?.phone}
+              />
+            </TabsContent>
+
+            <TabsContent value="conversations" className="m-0">
+              <DealConversationLinker
+                dealId={deal.id}
+                contactPhone={currentDeal?.contacts?.find(c => c.is_primary)?.phone || currentDeal?.contacts?.[0]?.phone}
+                onLinked={() => queryClient.invalidateQueries({ queryKey: ['crm-deal', deal.id] })}
+              />
+            </TabsContent>
+
+            <TabsContent value="items" className="m-0">
+              <div className="space-y-4">
+                <Card className="p-4">
+                  <h4 className="font-medium mb-3">Adicionar item do catálogo</h4>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="space-y-2 md:col-span-2">
+                      <Label>Item do catálogo</Label>
+                      <Select value={selectedCatalogItemId} onValueChange={setSelectedCatalogItemId}>
+                        <SelectTrigger>
+                          <SelectValue placeholder="Selecione um item" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {activeCatalogItems.map((item) => (
+                            <SelectItem key={item.id} value={item.id}>
+                              {item.name} • {formatCurrency(Number(item.unit_price || 0))}/{item.unit}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Quantidade</Label>
+                      <Input
+                        type="number"
+                        min="1"
+                        value={newItemQuantity}
+                        onChange={(e) => setNewItemQuantity(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Preço unitário (R$)</Label>
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={newItemPrice}
+                        onChange={(e) => setNewItemPrice(e.target.value)}
+                        placeholder={selectedCatalogItem ? String(selectedCatalogItem.unit_price) : "0,00"}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Desconto %</Label>
+                      <Input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        value={newItemDiscount}
+                        onChange={(e) => setNewItemDiscount(e.target.value)}
+                      />
+                    </div>
+                    <div className="flex items-end">
+                      <Button onClick={handleAddDealItem} disabled={addItem.isPending} className="w-full">
+                        {addItem.isPending ? (
+                          <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                        ) : (
+                          <Plus className="h-4 w-4 mr-2" />
+                        )}
+                        Adicionar item
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card className="p-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <h4 className="font-medium">Itens da negociação</h4>
+                    <Badge variant="secondary">Total: {formatCurrency(dealItemsTotal)}</Badge>
+                  </div>
+                  <div className="space-y-3">
+                    {dealItems.map((item) => (
+                      <div key={item.id} className="rounded-lg border p-3">
+                        {editingItemId === item.id ? (
+                          <div className="grid gap-2 md:grid-cols-4">
+                            <div className="space-y-1">
+                              <Label className="text-xs">Quantidade</Label>
+                              <Input
+                                type="number"
+                                min="1"
+                                value={editItemQuantity}
+                                onChange={(e) => setEditItemQuantity(e.target.value)}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label className="text-xs">Preço unitário</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={editItemPrice}
+                                onChange={(e) => setEditItemPrice(e.target.value)}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label className="text-xs">Desconto %</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                max="100"
+                                step="0.01"
+                                value={editItemDiscount}
+                                onChange={(e) => setEditItemDiscount(e.target.value)}
+                              />
+                            </div>
+                            <div className="flex items-end gap-2">
+                              <Button size="sm" onClick={() => handleSaveEditItem(item.id)} disabled={updateItem.isPending}>
+                                <Save className="h-4 w-4" />
+                              </Button>
+                              <Button size="sm" variant="outline" onClick={() => setEditingItemId(null)}>
+                                <X className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className="font-medium text-sm">{item.name}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {item.quantity} {item.unit} × {formatCurrency(Number(item.unit_price || 0))}
+                                {Number(item.discount_percent || 0) > 0 && ` • desconto ${item.discount_percent}%`}
+                              </p>
+                              <p className="text-sm font-medium mt-1">{formatCurrency(calculateDealItemTotal(item))}</p>
+                            </div>
+                            <div className="flex gap-1">
+                              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => handleStartEditItem(item)}>
+                                <Edit2 className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                onClick={() => removeItem.mutate(item.id)}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    {dealItems.length === 0 && (
+                      <p className="text-center text-muted-foreground py-8">
+                        Nenhum item adicionado a esta negociação
+                      </p>
+                    )}
+                  </div>
+                </Card>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="proposals" className="m-0">
+              <ProposalEditorDialog
+                dealId={deal.id}
+                proposal={editingProposal}
+                open={!!editingProposal}
+                onOpenChange={(value) => !value && setEditingProposal(null)}
+                dealTitle={currentDeal?.title}
+                companyName={currentDeal?.company_name}
+              />
+              <div className="space-y-4">
+                <Card className="p-4">
+                  <h4 className="font-medium mb-3 flex items-center gap-2">
+                    <FileText className="h-4 w-4" />
+                    Criar proposta a partir dos itens
+                  </h4>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="space-y-2 md:col-span-2">
+                      <Label>Título</Label>
+                      <Input
+                        value={proposalTitle}
+                        onChange={(e) => setProposalTitle(e.target.value)}
+                        placeholder={`Proposta - ${currentDeal?.title || "Negociação"}`}
+                      />
+                    </div>
+                    <div className="space-y-2 md:col-span-2">
+                      <Label>Empresa do cliente</Label>
+                      <Popover open={proposalCompanySearchOpen} onOpenChange={setProposalCompanySearchOpen}>
+                        <PopoverTrigger asChild>
+                          <Button variant="outline" className="w-full justify-start">
+                            <Search className="h-3 w-3 mr-2" />
+                            {proposalCustomerName || currentDeal?.company_name || "Buscar empresa cadastrada"}
+                          </Button>
+                        </PopoverTrigger>
+                        <PopoverContent className="w-[300px] p-0" align="start">
+                          <Command>
+                            <CommandInput
+                              placeholder="Buscar empresa pelo nome ou CNPJ..."
+                              value={proposalCompanySearch}
+                              onValueChange={setProposalCompanySearch}
+                            />
+                            <CommandList>
+                              <CommandEmpty>Nenhuma empresa encontrada.</CommandEmpty>
+                              <CommandGroup>
+                                {proposalCompanies?.slice(0, 10).map((company) => (
+                                  <CommandItem
+                                    key={company.id}
+                                    value={company.name}
+                                    onSelect={() => {
+                                      setProposalCustomerName(company.name);
+                                      if (currentDeal?.company_id !== company.id) {
+                                        updateDeal.mutate({ id: deal.id, company_id: company.id } as any);
+                                      }
+                                      setProposalCompanySearchOpen(false);
+                                      setProposalCompanySearch("");
+                                      toast.success(`Empresa vinculada: ${company.name}`);
+                                    }}
+                                  >
+                                    <Building2 className="h-4 w-4 mr-2" />
+                                    <div>
+                                      <p className="font-medium">{company.name}</p>
+                                      {company.cnpj && (
+                                        <p className="text-xs text-muted-foreground">{company.cnpj}</p>
+                                      )}
+                                    </div>
+                                  </CommandItem>
+                                ))}
+                              </CommandGroup>
+                            </CommandList>
+                          </Command>
+                        </PopoverContent>
+                      </Popover>
+                      <Input
+                        value={proposalCustomerName}
+                        onChange={(e) => setProposalCustomerName(e.target.value)}
+                        placeholder={currentDeal?.contacts?.[0]?.name || currentDeal?.company_name || "Nome exibido na proposta"}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Nome do contato</Label>
+                      <Input
+                        value={proposalContactName}
+                        onChange={(e) => setProposalContactName(e.target.value)}
+                        placeholder="Nome de quem vai receber a proposta"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Documento / CNPJ</Label>
+                      <Input
+                        value={proposalCustomerDocument}
+                        onChange={(e) => setProposalCustomerDocument(e.target.value)}
+                        placeholder="CNPJ ou CPF"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>E-mail</Label>
+                      <Input
+                        type="email"
+                        value={proposalCustomerEmail}
+                        onChange={(e) => setProposalCustomerEmail(e.target.value)}
+                        placeholder="email@empresa.com"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Telefone / WhatsApp</Label>
+                      <Input
+                        value={proposalCustomerPhone}
+                        onChange={(e) => setProposalCustomerPhone(e.target.value)}
+                        placeholder="(00) 00000-0000"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Desconto geral %</Label>
+                      <Input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        value={proposalDiscount}
+                        onChange={(e) => setProposalDiscount(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Validade (dias)</Label>
+                      <Input
+                        type="number"
+                        min="1"
+                        value={proposalValidity}
+                        onChange={(e) => setProposalValidity(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <Button onClick={handleCreateProposal} disabled={createProposal.isPending || dealItems.length === 0} className="mt-3 w-full">
+                    {createProposal.isPending ? (
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    ) : (
+                      <Plus className="h-4 w-4 mr-2" />
+                    )}
+                    Criar proposta
+                  </Button>
+                  {dealItems.length === 0 && (
+                    <p className="text-xs text-muted-foreground mt-2">
+                      Adicione itens na aba Itens antes de criar uma proposta.
+                    </p>
+                  )}
+                </Card>
+
+                <div className="space-y-3">
+                  {dealProposals.map((proposal) => (
+                    <Card key={proposal.id} className="p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <button className="font-medium hover:underline" onClick={() => setEditingProposal(proposal)}>{proposal.title}</button>
+                          <p className="text-xs text-muted-foreground">
+                            {proposal.number} • Total {formatCurrency(Number(proposal.total || 0))}
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            {proposal.opened_count ? `Aberta ${proposal.opened_count}x em ${new Date(proposal.opened_at!).toLocaleString('pt-BR')}` : 'Ainda não aberta'}
+                            {proposal.status === 'approved' && ' • Aceita'}
+                            {proposal.status === 'rejected' && ' • Recusada'}
+                          </p>
+                        </div>
+                        <Badge variant={proposal.status === "approved" ? "default" : proposal.status === "rejected" ? "destructive" : "secondary"}>
+                          {proposalStatusLabels[proposal.status]}
+                        </Badge>
+                      </div>
+                      <div className="flex flex-wrap gap-2 mt-3">
+                        <Button size="sm" variant="outline" onClick={() => handleDownloadProposalPdf(proposal)} disabled={generatingPdfId === proposal.id}>
+                          {generatingPdfId === proposal.id ? (
+                            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                          ) : (
+                            <FileText className="h-4 w-4 mr-2" />
+                          )}
+                          PDF
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => handleCopyProposalLink(proposal)}>
+                          Copiar link público
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setEditingProposal(proposal)}>
+                          <FileSignature className="h-4 w-4 mr-2" /> Editar proposta
+                        </Button>
+                        {proposal.requires_signature && (
+                          <Badge variant="outline">Assinatura digital {proposal.signed_at ? 'coletada' : 'obrigatória'}</Badge>
+                        )}
+                      </div>
+                    </Card>
+                  ))}
+                  {dealProposals.length === 0 && (
+                    <p className="text-center text-muted-foreground py-8">
+                      Nenhuma proposta criada para esta negociação
+                    </p>
+                  )}
+                </div>
+              </div>
+            </TabsContent>
+
             <TabsContent value="attachments" className="m-0">
               <Card className="p-4 mb-4">
                 <h4 className="font-medium mb-3 flex items-center gap-2">
@@ -1576,7 +2433,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
               </Card>
 
               <div className="space-y-2">
-                {attachments.map((attachment) => (
+                {(fullDeal?.attachments || []).map((attachment: any) => (
                   <Card key={attachment.id} className="p-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-3">
@@ -1585,7 +2442,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                         </div>
                         <div>
                           <a
-                            href={attachment.url}
+                            href={attachment.url.startsWith('http') ? attachment.url : `${import.meta.env.VITE_API_URL || ''}${attachment.url.startsWith('/api') ? '' : '/api'}${attachment.url.startsWith('/uploads') ? '/api' + attachment.url : attachment.url}`}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="font-medium text-sm hover:underline"
@@ -1608,7 +2465,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                     </div>
                   </Card>
                 ))}
-                {attachments.length === 0 && (
+                {(!fullDeal?.attachments || fullDeal.attachments.length === 0) && (
                   <p className="text-center text-muted-foreground py-8">
                     Nenhum arquivo anexado
                   </p>
@@ -1757,29 +2614,83 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
             )}
 
             <TabsContent value="history" className="m-0">
-              <div className="space-y-3">
-                {fullDeal?.history?.map((item: any) => (
-                  <div key={item.id} className="flex gap-3 text-sm">
-                    <div className="w-2 h-2 rounded-full bg-primary mt-2" />
-                    <div className="flex-1">
-                      <p>
-                        <span className="font-medium">{item.user_name || "Sistema"}</span>
-                        {" "}
-                        {item.action === 'created' && "criou a negociação"}
-                        {item.action === 'stage_changed' && `moveu de "${item.from_value}" para "${item.to_value}"`}
-                        {item.action === 'value_changed' && `alterou o valor de ${item.from_value} para ${item.to_value}`}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {format(parseISO(item.created_at), "dd/MM/yyyy HH:mm", { locale: ptBR })}
-                      </p>
+              <div className="space-y-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h4 className="font-medium flex items-center gap-2">
+                    <ClipboardList className="h-4 w-4" />
+                    Auditoria de Movimentação
+                  </h4>
+                </div>
+                <div className="flex gap-2 mb-4">
+                  <Input 
+                    placeholder="Adicionar nota de auditoria..." 
+                    value={historyNotes}
+                    onChange={(e) => setHistoryNotes(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        handleAddHistoryNote();
+                      }
+                    }}
+                    disabled={isAddingNote}
+                  />
+                  <Button 
+                    size="sm" 
+                    onClick={handleAddHistoryNote}
+                    disabled={isAddingNote || !historyNotes.trim()}
+                  >
+                    {isAddingNote ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4 mr-2" />}
+                    Mais
+                  </Button>
+                </div>
+
+                <div className="space-y-3">
+                  {fullDeal?.history?.map((item: any) => (
+                    <div key={item.id} className="flex gap-3 text-sm border-b border-muted/30 pb-3 last:border-0">
+                      <div className="w-2 h-2 rounded-full bg-primary mt-2 shrink-0" />
+                      <div className="flex-1">
+                        <div className="flex justify-between items-start">
+                          <p className="font-medium text-xs text-muted-foreground uppercase tracking-wider">
+                            {item.user_name || "Sistema"}
+                          </p>
+                          <p className="text-[10px] text-muted-foreground">
+                            {format(parseISO(item.created_at), "dd/MM/yyyy HH:mm", { locale: ptBR })}
+                          </p>
+                        </div>
+                        <p className="mt-1">
+                          {item.action === 'created' && "criou a negociação"}
+                          {item.action === 'stage_changed' && `moveu de "${item.from_value}" para "${item.to_value}"`}
+                          {item.action === 'value_changed' && `alterou o valor de ${item.from_value} para ${item.to_value}`}
+                          {item.action === 'status_changed' && `alterou o status de "${item.from_value}" para "${item.to_value}"`}
+                          {item.action === 'owner_changed' && `alterou o responsável de "${item.from_value}" para "${item.to_value}"`}
+                          {item.action === 'description_changed' && "atualizou a descrição"}
+                          {item.action === 'title_changed' && `alterou o título para "${item.to_value}"`}
+                          {item.action === 'company_changed' && `alterou a empresa para "${item.to_value}"`}
+                          {item.action === 'task_created' && `agendou a tarefa: "${item.to_value}"`}
+                          {item.action === 'task_completed' && `concluiu a tarefa: "${item.to_value}"`}
+                          {item.action === 'task_deleted' && `removeu a tarefa: "${item.from_value}"`}
+                          {item.action === 'contact_added' && `vinculou o contato: "${item.to_value}"`}
+                          {item.action === 'contact_removed' && `desvinculou o contato: "${item.from_value}"`}
+                          {item.action === 'appointment_scheduled' && `agendou compromisso: "${item.to_value}"`}
+                          {item.action === 'whatsapp_scheduled' && `agendou WhatsApp: "${item.to_value}"`}
+                          {item.action === 'note' && "adicionou uma nota"}
+                          {item.action === 'automation_copied' && `copiou o card para "${item.to_value}" (automação)`}
+                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'note'].includes(item.action) && item.action}
+                        </p>
+                        {item.notes && (
+                          <div className="bg-muted/50 p-2 rounded mt-2 text-sm whitespace-pre-wrap border-l-2 border-primary/30">
+                            {item.notes}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-                {(!fullDeal?.history || fullDeal.history.length === 0) && (
-                  <p className="text-center text-muted-foreground py-8">
-                    Nenhum histórico disponível
-                  </p>
-                )}
+                  ))}
+                  {(!fullDeal?.history || fullDeal.history.length === 0) && (
+                    <p className="text-center text-muted-foreground py-8">
+                      Nenhum histórico disponível
+                    </p>
+                  )}
+                </div>
               </div>
             </TabsContent>
           </ScrollArea>
@@ -1911,6 +2822,12 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <LossReasonDialog
+      open={lossDialogOpen}
+      onOpenChange={setLossDialogOpen}
+      onConfirm={handleConfirmLoss}
+      dealTitle={currentDeal?.title || "Negociação"}
+    />
     </>
   );
 }

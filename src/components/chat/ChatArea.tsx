@@ -27,6 +27,8 @@ import {
   UserPlus,
   Archive,
   Phone,
+  Instagram,
+  Facebook,
   Loader2,
   Check,
   X,
@@ -37,15 +39,18 @@ import {
   Plus,
   RefreshCw,
   PenLine,
-  Zap,
+  Zap as ZapIcon,
   StickyNote,
   Reply,
   Search,
-  ChevronUp,
-  ChevronDown,
+   ChevronUp,
+   ChevronDown,
+   ChevronRight,
+   ChevronLeft,
   Trash2,
   Square,
-  CalendarClock,
+   CalendarClock,
+   Clock,
   Users,
   Undo2,
   RotateCcw,
@@ -56,9 +61,12 @@ import {
   BellOff,
   Bell,
   Pin,
+  Contact as ContactIcon,
   X as XIcon,
+  LayoutList,
+  FileSignature,
 } from "lucide-react";
-import { FileSignature } from "lucide-react";
+import { SendInteractiveMenuDialog } from "./SendInteractiveMenuDialog";
 import { cn } from "@/lib/utils";
 import { ChatMessage, Conversation, ConversationTag, TeamMember, Connection } from "@/hooks/use-chat";
 import { useChat } from "@/hooks/use-chat";
@@ -92,6 +100,8 @@ import { AIAgentBanner } from "./AIAgentBanner";
 import { ChatMessageBubble } from "./ChatMessageBubble";
 import { ForwardMessageDialog } from "./ForwardMessageDialog";
 import { RequestSignatureDialog } from "./RequestSignatureDialog";
+import { SendTemplateDialog } from "./SendTemplateDialog";
+import { SendContactDialog } from "./SendContactDialog";
 import {
   TransferDialog,
   DepartmentDialog,
@@ -100,8 +110,11 @@ import {
   CreateTagDialog,
   EditContactDialog,
 } from "./ChatDialogs";
-import { format } from "date-fns";
-import { ptBR } from "date-fns/locale";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { format, isSameDay, parseISO } from "date-fns";
+ import { ptBR } from "date-fns/locale";
+import { exportConversationAsTxt, exportConversationAsPdf } from "@/lib/chat-export";
+import { Download } from "lucide-react";
 
 interface ChatAreaProps {
   conversation: Conversation | null;
@@ -116,7 +129,7 @@ interface ChatAreaProps {
   isAdmin?: boolean;
   userRole?: string;
   onSyncHistory?: (days: number) => Promise<void>;
-  onSendMessage: (content: string, type?: string, mediaUrl?: string, quotedMessageId?: string, mediaMimetype?: string) => Promise<void>;
+  onSendMessage: (content: string, type?: string, mediaUrl?: string, quotedMessageId?: string, mediaMimetype?: string, duration?: number) => Promise<void>;
   onForwardMessage?: (targetConversationId: string, message: ChatMessage) => Promise<void>;
   onLoadMore: () => void;
   hasMore: boolean;
@@ -134,6 +147,7 @@ interface ChatAreaProps {
   isMobile?: boolean;
   onMobileBack?: () => void;
   onOpenCRM?: () => void;
+  onStartConversation?: (contactName: string, contactPhone: string, connectionId: string) => void;
 }
 
 export function ChatArea({
@@ -143,8 +157,8 @@ export function ChatArea({
   loading,
   sending,
   syncingHistory,
-  tags,
-  team,
+  tags = [],
+  team = [],
   connections = [],
   isAdmin = false,
   userRole,
@@ -167,6 +181,7 @@ export function ChatArea({
   isMobile = false,
   onMobileBack,
   onOpenCRM,
+  onStartConversation,
 }: ChatAreaProps) {
   const isViewOnly = userRole === 'manager';
   
@@ -191,6 +206,7 @@ export function ChatArea({
   const { getQuickReplies: fetchQuickRepliesForSlash } = useQuickReplies();
   const [showNotes, setShowNotes] = useState(false);
   const [notesCount, setNotesCount] = useState(0);
+  const [showExtras, setShowExtras] = useState(false);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -204,6 +220,7 @@ export function ChatArea({
   const [showEditContactDialog, setShowEditContactDialog] = useState(false);
   const [profilePictureUrl, setProfilePictureUrl] = useState<string | null>(null);
   const [showStartFlowDialog, setShowStartFlowDialog] = useState(false);
+  const [showSendContactDialog, setShowSendContactDialog] = useState(false);
   const [showDealDialog, setShowDealDialog] = useState(false);
   const [showDealDetailDialog, setShowDealDetailDialog] = useState(false);
   const [selectedDeal, setSelectedDeal] = useState<CRMDeal | null>(null);
@@ -211,9 +228,19 @@ export function ChatArea({
   const [showCallDialog, setShowCallDialog] = useState(false);
   const [savingCall, setSavingCall] = useState(false);
   const [showSignatureDialog, setShowSignatureDialog] = useState(false);
+  const [showTemplateDialog, setShowTemplateDialog] = useState(false);
+  const [showInteractiveMenuDialog, setShowInteractiveMenuDialog] = useState(false);
   const [showScrollButton, setShowScrollButton] = useState(false);
   const [aiAgentActive, setAiAgentActive] = useState(false);
-  const [forwardingMessage, setForwardingMessage] = useState<ChatMessage | null>(null);
+  const [showHeaderInfo, setShowHeaderInfo] = useState(() => {
+    const saved = localStorage.getItem('chat-show-header-info');
+    return saved === null ? true : saved === 'true';
+  });
+   const [forwardingMessage, setForwardingMessage] = useState<ChatMessage | null>(null);
+   const [historyDays, setHistoryDays] = useState(() => {
+     const saved = localStorage.getItem('chat-history-days');
+     return saved ? parseInt(saved) : 30;
+   });
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -224,17 +251,18 @@ export function ChatArea({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const { uploadFile, isUploading, progress: uploadProgress, resetProgress } = useUpload();
+  const { uploadFile, uploadFileMeta, isUploading, progress: uploadProgress, resetProgress } = useUpload();
   const [pendingFiles, setPendingFiles] = useState<Array<{ file: File; preview?: string }>>([]);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<{ active: boolean; current: number; total: number; fileName: string } | null>(null);
   const dragCounterRef = useRef(0);
   const { user, modulesEnabled } = useAuth();
-  const { getNotes, getTypingStatus, getScheduledMessages, scheduleMessage, cancelScheduledMessage, logCall, editMessage, deleteMessage: deleteMessageFn, pinMessage } = useChat();
+   const { getNotes, getTypingStatus, getScheduledMessages, scheduleMessage, cancelScheduledMessage, logCall, editMessage, deleteMessage: deleteMessageFn, pinMessage, cancelActiveFlow, retryMediaDownload } = useChat();
   const [pinnedMessage, setPinnedMessage] = useState<ChatMessage | null>(null);
   
   const finishWithSummary = useFinishWithSummary();
   const generateSummary = useGenerateSummary();
-  const { isConversationMuted, toggleConversationMute } = useNotificationSound();
+  const { isConversationMuted, toggleConversationMute, settings: notifSettings, updateSettings: updateNotifSettings } = useNotificationSound();
   
   const { data: contactDeals, isLoading: loadingDeals } = useCRMDealsByPhone(
     conversation?.contact_phone && !conversation.is_group ? conversation.contact_phone : null
@@ -242,7 +270,15 @@ export function ChatArea({
   const openDeals = (contactDeals || []).filter(
     (d) => (d as any)?.status && String((d as any).status).toLowerCase() === 'open'
   );
-  
+
+  // Detect current connection provider (works even before connections list loads)
+  const matchedConnection = connections.find((c) => c.id === conversation?.connection_id);
+  const conversationProvider = conversation?.connection_provider || matchedConnection?.provider;
+  const isMetaConnection = conversationProvider === 'meta';
+  const socialChannel = conversationProvider === 'instagram' ? 'Instagram' : conversationProvider === 'messenger' ? 'Messenger' : null;
+  const isUazapiConnection = conversationProvider === 'uazapi'
+    || (!isMetaConnection && conversationProvider === undefined && !!(matchedConnection as any)?.uazapi_url);
+
   const {
     isRecording, duration, audioBlob, audioLevels,
     startRecording, stopRecording, cancelRecording, clearAudio, formatDuration,
@@ -320,6 +356,14 @@ export function ChatArea({
 
   useEffect(() => { localStorage.setItem('chat-sign-messages', signMessages.toString()); }, [signMessages]);
 
+   useEffect(() => {
+     localStorage.setItem('chat-show-header-info', showHeaderInfo.toString());
+   }, [showHeaderInfo]);
+ 
+   useEffect(() => {
+     localStorage.setItem('chat-history-days', historyDays.toString());
+   }, [historyDays]);
+
   // Reset initial load
   useEffect(() => {
     isInitialLoadRef.current = true;
@@ -370,23 +414,66 @@ export function ChatArea({
   }, [messages, showSearch]);
 
   // Track scroll
-  useEffect(() => {
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    let scrollTimeout: NodeJS.Timeout;
-    const handleScroll = () => {
-      const { scrollTop, scrollHeight, clientHeight } = container;
-      const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
-      setShowScrollButton(distanceFromBottom > 300);
-      if (scrollTop < lastScrollTopRef.current && distanceFromBottom > 150) isUserScrollingRef.current = true;
-      if (distanceFromBottom < 50) isUserScrollingRef.current = false;
-      lastScrollTopRef.current = scrollTop;
-      clearTimeout(scrollTimeout);
-      scrollTimeout = setTimeout(() => { if (distanceFromBottom < 50) isUserScrollingRef.current = false; }, 150);
-    };
-    container.addEventListener('scroll', handleScroll, { passive: true });
-    return () => { container.removeEventListener('scroll', handleScroll); clearTimeout(scrollTimeout); };
-  }, [conversation?.id]);
+   // Track scroll position and handle infinite scroll
+   const lastScrollHeightRef = useRef(0);
+   const isAdjustmentNeededRef = useRef(false);
+ 
+   useEffect(() => {
+     const container = scrollContainerRef.current;
+     if (!container) return;
+     let scrollTimeout: NodeJS.Timeout;
+     
+     const handleScroll = () => {
+       const { scrollTop, scrollHeight, clientHeight } = container;
+       const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+       
+       setShowScrollButton(distanceFromBottom > 300);
+       
+       if (scrollTop < lastScrollTopRef.current && distanceFromBottom > 150) {
+         isUserScrollingRef.current = true;
+       }
+       
+       if (distanceFromBottom < 50) {
+         isUserScrollingRef.current = false;
+       }
+ 
+       // Infinite scroll: trigger onLoadMore when reaching the top
+       if (scrollTop < 50 && hasMore && !loading && !isInitialLoadRef.current) {
+         lastScrollHeightRef.current = scrollHeight;
+         isAdjustmentNeededRef.current = true;
+         onLoadMore();
+       }
+ 
+       lastScrollTopRef.current = scrollTop;
+       
+       clearTimeout(scrollTimeout);
+       scrollTimeout = setTimeout(() => { 
+         if (distanceFromBottom < 50) isUserScrollingRef.current = false; 
+       }, 150);
+     };
+ 
+     container.addEventListener('scroll', handleScroll, { passive: true });
+     return () => { 
+       container.removeEventListener('scroll', handleScroll); 
+       clearTimeout(scrollTimeout); 
+     };
+   }, [conversation?.id, hasMore, loading, onLoadMore]);
+ 
+   // Adjust scroll position after loading more messages to prevent jumping to the bottom
+   useEffect(() => {
+     if (isAdjustmentNeededRef.current && !loading && scrollContainerRef.current) {
+       const container = scrollContainerRef.current;
+       const newScrollHeight = container.scrollHeight;
+       const diff = newScrollHeight - lastScrollHeightRef.current;
+       
+       if (diff > 0) {
+         container.scrollTop = diff;
+       }
+       
+       // Only reset the flag after we've actually seen a change in height or loading finished
+       isAdjustmentNeededRef.current = false;
+     }
+   }, [loading, messages.length]);
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -412,6 +499,12 @@ export function ChatArea({
   }, [currentSearchIndex, searchResults]);
 
   useEffect(() => { if (showSearch) searchInputRef.current?.focus(); }, [showSearch]);
+
+  const handleAIAgentSessionChange = useCallback((session: any) => {
+    const active = !!(session && !session.human_takeover);
+    setAiAgentActive(active);
+    if (active) setShowExtras(false);
+  }, []);
 
   const handleSearchKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') { e.preventDefault(); navigateSearch(e.shiftKey ? -1 : 1); }
@@ -571,19 +664,79 @@ export function ChatArea({
 
   const looksLikeFilename = (value: string) => {
     const s = value.trim(); if (!s || s.length > 160) return false;
+    // Check if it's a bracketed filename like [Documento: name.pdf] or [name.pdf]
+    if (/^\[(?:Documento:\s*)?[^\]]+\.[a-z0-9]{2,6}\]$/i.test(s)) return true;
     return /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip|rar|7z|jpg|jpeg|png|gif|webp|mp3|ogg|wav|m4a|mp4|webm|mov)$/i.test(s);
   };
 
   const getDocumentDisplayName = (msg: ChatMessage, resolvedUrl?: string | null) => {
-    if (msg.content && looksLikeFilename(msg.content)) return msg.content.trim();
+    let content = msg.content?.trim() || '';
+
+    // Optimized extraction for filenames from common WhatsApp/Integration formats
+    // Patterns: [Documento: name.xlsx], [name.xlsx], or sometimes just name.xlsx in content
+    const bracketPattern = /\[(?:Documento:\s*)?([^\]]+\.[a-z0-9]{2,6})\]/i;
+    const bracketMatch = content.match(bracketPattern);
+    
+    if (bracketMatch) {
+      content = bracketMatch[1];
+    } else {
+      // If content itself looks like a filename (happens in some integrations)
+      const directFileMatch = content.match(/^([^\]\s]+\.[a-z0-9]{2,6})$/i);
+      if (directFileMatch) {
+        content = directFileMatch[1];
+      }
+    }
+
+    if (content && looksLikeFilename(content)) {
+      return content;
+    }
+    
+    // Fallback to URL parsing
     const raw = resolvedUrl || msg.media_url || '';
     if (!raw) return 'Documento';
+    
     try {
+      // Handle data URIs or blobs that might contain metadata
+      if (raw.startsWith('data:') || raw.startsWith('blob:')) {
+        return 'Documento';
+      }
+
       const url = new URL(raw, window.location.origin);
+      
+      // Some APIs might provide the original name as a query parameter
+      const urlParams = new URLSearchParams(url.search);
+      const filenameParam = urlParams.get('filename') || urlParams.get('name') || urlParams.get('originalName');
+      if (filenameParam) return decodeURIComponent(filenameParam);
+
       const last = url.pathname.split('/').filter(Boolean).pop();
       if (!last) return 'Documento';
-      return decodeURIComponent(last) || 'Documento';
-    } catch { return String(raw).split('/').pop() || 'Documento'; }
+      
+      // Clean up common UUID-like prefixes if they seem to be prepended to the original name
+      // e.g. "uuid_filename.xlsx" -> "filename.xlsx"
+      let decoded = decodeURIComponent(last);
+      
+      // Handle the user's reported case: long hex strings (sha256/hex) prepended or as filename
+      // e.g. "0698a3259c9ffaa9fb64f1ba79ece7eb66d0508a0c1a5d3bc0cfd80c82c1729a.pptx"
+      // If the filename is just a long random hex string, we should use content if available
+      const isLongHexString = /^[0-9a-f]{32,64}\.[a-z0-9]{2,6}$/i.test(decoded);
+      if (isLongHexString && msg.content && looksLikeFilename(msg.content)) {
+        // Re-extract from content if URL is just a hash
+        const reMatch = msg.content.match(/\[(?:Documento:\s*)?([^\]]+\.[a-z0-9]{2,6})\]/i);
+        if (reMatch) return reMatch[1];
+        return msg.content.trim();
+      }
+
+      // Standard UUID pattern removal
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[_-]/i;
+      if (uuidPattern.test(decoded)) {
+        decoded = decoded.replace(uuidPattern, '');
+      }
+      
+      return decoded || 'Documento';
+    } catch { 
+      const lastPart = String(raw).split('/').pop();
+      return lastPart ? decodeURIComponent(lastPart) : 'Documento';
+    }
   };
 
   const handleConfirmFileUpload = async () => {
@@ -591,14 +744,28 @@ export function ChatArea({
     const filesToSend = [...pendingFiles];
     setPendingFiles([]);
     let successCount = 0;
-    for (const { file, preview } of filesToSend) {
+    setUploadStatus({ active: true, current: 0, total: filesToSend.length, fileName: filesToSend[0].file.name });
+    for (let i = 0; i < filesToSend.length; i++) {
+      const { file, preview } = filesToSend[i];
+      setUploadStatus({ active: true, current: i + 1, total: filesToSend.length, fileName: file.name });
       try {
-        const url = await uploadFile(file);
-        if (url) {
+        // Small pause between files: providers (UAZAPI/W-API/Meta) frequently drop
+        // media sent back-to-back in the same instant.
+        if (i > 0) await new Promise((r) => setTimeout(r, 900));
+        const uploaded = await uploadFileMeta(file);
+        if (uploaded) {
           const type = inferMessageTypeFromFile(file);
           const content = type === 'document' ? file.name : '';
-          await onSendMessage(content, type, url, undefined, file.type);
-          successCount++;
+          try {
+            // Use the mimetype the backend actually saved (video/audio may get
+            // re-encoded server-side for WhatsApp compatibility - e.g. .mov/.webm to
+            // .mp4), not the original file's type, or the provider may reject it.
+            await onSendMessage(content, type, uploaded.url, undefined, uploaded.mimetype);
+            successCount++;
+          } catch (sendError) {
+            const msg = sendError instanceof Error ? sendError.message : 'Erro desconhecido';
+            toast.error(`Erro ao enviar ${file.name}: ${msg}`);
+          }
         }
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : 'Erro desconhecido';
@@ -610,6 +777,7 @@ export function ChatArea({
     if (successCount > 0) {
       toast.success(successCount === 1 ? "Arquivo enviado!" : `${successCount} arquivos enviados!`);
     }
+    setUploadStatus(null);
     resetProgress();
   };
 
@@ -644,14 +812,50 @@ export function ChatArea({
 
   // Audio
   const handleSendAudio = async () => {
-    if (!audioBlob) return;
+    if (!audioBlob) {
+      console.warn("handleSendAudio: No audio blob available");
+      return;
+    }
+
     try {
-      // Use .ogg extension for WhatsApp compatibility (W-API expects ogg/opus for voice messages)
-      const file = new File([audioBlob], `audio.ogg`, { type: 'audio/ogg; codecs=opus' });
-      const url = await uploadFile(file);
-      if (url) { await onSendMessage('', 'audio', url, undefined, file.type); toast.success("Áudio enviado!"); }
+      const cleanMimeType = audioBlob.type.split(';')[0] || 'audio/ogg';
+      
+      // Determine correct extension based on mime type
+      let extension = 'ogg';
+      if (cleanMimeType.includes('webm')) extension = 'webm';
+      else if (cleanMimeType.includes('mp4')) extension = 'm4a';
+      else if (cleanMimeType.includes('mpeg')) extension = 'mp3';
+      else if (cleanMimeType.includes('wav')) extension = 'wav';
+
+      const fileName = `audio-${Date.now()}.${extension}`;
+      const file = new File([audioBlob], fileName, { type: cleanMimeType });
+      
+      console.log(`[Audio] Sending audio: ${fileName} (${cleanMimeType})`);
+
+      setUploadStatus({ active: true, current: 1, total: 1, fileName: 'Áudio' });
+      const uploaded = await uploadFileMeta(file);
+
+      if (uploaded) {
+        // Ensure duration is a valid number
+        const validDuration = typeof duration === 'number' && !isNaN(duration) && duration > 0 ? Math.floor(duration) : 1;
+
+        // Use the mimetype the backend actually saved (webm gets converted to ogg/opus
+        // server-side for WhatsApp/iOS compatibility) instead of the original blob's type,
+        // otherwise a mismatched mimetype makes the audio unplayable on iPhone recipients.
+        console.log(`[Audio] Uploaded successfully. URL: ${uploaded.url}, mimetype: ${uploaded.mimetype}, Duration: ${validDuration}s`);
+
+        await onSendMessage('', 'audio', uploaded.url, undefined, uploaded.mimetype, validDuration);
+        toast.success("Áudio enviado!");
+      }
       clearAudio();
-    } catch { toast.error("Erro ao enviar áudio"); }
+    } catch (error) { 
+      console.error("[Audio] Error sending audio:", error);
+      toast.error("Erro ao enviar áudio"); 
+    }
+    finally { 
+      setUploadStatus(null); 
+      resetProgress(); 
+    }
   };
 
   const handleStartRecording = async () => {
@@ -739,11 +943,27 @@ export function ChatArea({
       )}
 
       {/* Header */}
-      <div className={cn("border-b bg-card flex-shrink-0", isMobile ? "flex items-center gap-2 px-2 py-2 pt-16" : "flex items-center justify-between p-4")}>
+      <div className={cn("border-b bg-card flex-shrink-0 transition-all duration-300", 
+        isMobile ? "flex items-center gap-2 pl-16 pr-2 py-2 pt-16" : cn("flex items-center justify-between", showHeaderInfo ? "p-4" : "p-2"))}>
         <div className={cn("flex items-center gap-2 min-w-0 flex-1", isMobile && "overflow-hidden")}>
           {isMobile && onMobileBack && (
             <Button variant="ghost" size="icon" className="h-8 w-8 flex-shrink-0" onClick={onMobileBack}><ArrowLeft className="h-5 w-5" /></Button>
           )}
+          
+          {!isMobile && (
+            <Button 
+              variant="ghost" 
+              size="icon" 
+              className="h-8 w-8 flex-shrink-0 mr-1 text-muted-foreground hover:text-foreground" 
+              onClick={() => setShowHeaderInfo(!showHeaderInfo)}
+              title={showHeaderInfo ? "Recolher informações" : "Expandir informações"}
+            >
+              {showHeaderInfo ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+            </Button>
+          )}
+
+          {showHeaderInfo ? (
+            <>
           <Avatar className={cn(isMobile ? "h-8 w-8" : "h-10 w-10", "flex-shrink-0")}>
             {profilePictureUrl && !conversation.is_group && (
               <AvatarImage src={profilePictureUrl} alt={conversation.contact_name || 'Avatar'} className="object-cover" />
@@ -753,11 +973,64 @@ export function ChatArea({
             </AvatarFallback>
           </Avatar>
           <div className="min-w-0 flex-1">
-            <h3 className={cn("font-semibold truncate", isMobile && "text-sm")}>
-              {conversation.is_group ? (conversation.group_name || 'Grupo sem nome') : (conversation.contact_name || conversation.contact_phone || 'Desconhecido')}
-            </h3>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h3 className={cn("font-semibold truncate", isMobile && "text-sm")}>
+                {conversation.is_group ? (conversation.group_name || 'Grupo sem nome') : (conversation.contact_name || conversation.contact_phone || 'Desconhecido')}
+              </h3>
+               {(conversation.automation_active || (conversation as any).active_flow) && (
+                 <Tooltip>
+                   <TooltipTrigger asChild>
+                     <ZapIcon className={cn("h-3.5 w-3.5 flex-shrink-0 fill-current", (conversation as any).active_flow ? "text-blue-500" : "text-purple-500 animate-pulse")} />
+                   </TooltipTrigger>
+                   <TooltipContent side="bottom" className="max-w-[300px]">
+                     {(conversation as any).active_flow ? (
+                       <div className="space-y-1 py-1">
+                         <p className="font-semibold text-xs flex items-center gap-1">
+                           <ZapIcon className="h-3 w-3" /> Fluxo Ativo: {(conversation as any).active_flow.flow_name}
+                         </p>
+                         <p className="text-xs opacity-90 italic">Etapa atual: {(conversation as any).active_flow.node_name || 'Início'}</p>
+                         <div className="flex flex-col gap-1.5 pt-1 mt-1 border-t border-border/50">
+                           {(conversation as any).active_flow.wait_reply_expires_at && (
+                             <p className="text-[10px] text-blue-400 font-medium flex items-center gap-1">
+                               <Clock className="h-2.5 w-2.5" /> Aguardando resposta...
+                             </p>
+                           )}
+                           <Button 
+                             variant="destructive" 
+                             size="sm" 
+                             className="h-6 text-[10px] w-full"
+                             onClick={async (e) => {
+                               e.stopPropagation();
+                               if (window.confirm("Deseja realmente cancelar este fluxo ativo?")) {
+                                 const ok = await cancelActiveFlow(conversation.id);
+                                 if (ok) {
+                                   toast.success("Fluxo cancelado com sucesso");
+                                   onLoadMore(); // Force refresh to update status
+                                 } else {
+                                   toast.error("Falha ao cancelar fluxo");
+                                 }
+                               }
+                             }}
+                           >
+                             Cancelar Fluxo
+                           </Button>
+                         </div>
+                       </div>
+                     ) : (
+                       <p>Automação ativa aguardando resposta</p>
+                     )}
+                   </TooltipContent>
+                 </Tooltip>
+               )}
+            </div>
             {isMobile ? (
-              <p className="text-[11px] text-muted-foreground truncate">{conversation.is_group ? 'Grupo' : conversation.contact_phone}</p>
+              <p className="text-[11px] text-muted-foreground truncate">{conversation.is_group ? 'Grupo' : socialChannel || conversation.contact_phone}</p>
+            ) : socialChannel ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0 flex-wrap" title="O cliente escreveu pelo direct ou Messenger. A Meta deixa responder até 24 h depois da última mensagem dele (até 7 dias como atendimento humano).">
+                {socialChannel === 'Instagram' ? <Instagram className="h-3 w-3 text-pink-600" /> : <Facebook className="h-3 w-3 text-blue-600" />}
+                <span>{socialChannel}</span><span className="opacity-50">•</span>
+                <span className="truncate max-w-[160px]">{conversation.connection_name}</span>
+              </div>
             ) : conversation.is_group ? (
               <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0 flex-wrap">
                 <Users className="h-3 w-3" /><span>Grupo</span><span className="opacity-50">•</span>
@@ -771,6 +1044,19 @@ export function ChatArea({
               </button>
             )}
           </div>
+            </>
+          ) : (
+            <div className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer hover:opacity-80" onClick={() => setShowHeaderInfo(true)}>
+              <Avatar className="h-6 w-6 flex-shrink-0">
+                <AvatarFallback className="text-[10px] bg-primary/10 text-primary">
+                  {conversation.is_group ? <Users className="h-3 w-3" /> : getInitials(conversation.contact_name)}
+                </AvatarFallback>
+              </Avatar>
+              <span className="font-medium text-sm truncate">
+                {conversation.is_group ? (conversation.group_name || 'Grupo') : (conversation.contact_name || conversation.contact_phone)}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Header actions */}
@@ -803,12 +1089,11 @@ export function ChatArea({
             <Search className={cn(isMobile ? "h-3.5 w-3.5" : "h-4 w-4")} />
           </Button>
 
+          {!isMobile && messages.length > 3 && showHeaderInfo && <SentimentIndicator messages={messages} compact />}
 
-          {!isMobile && messages.length > 3 && <SentimentIndicator messages={messages} compact />}
-
-          {!isMobile && (
+          {!isMobile && showHeaderInfo && (
             <div className="flex items-center gap-1">
-              {conversation.tags.slice(0, 3).map(tag => (
+              {(Array.isArray(conversation.tags) ? conversation.tags : []).slice(0, 3).map(tag => (
                 <Badge key={tag.id} variant="outline" className="cursor-pointer text-xs" style={{ borderColor: tag.color, color: tag.color }} onClick={() => onRemoveTag(tag.id)} title="Clique para remover">
                   {tag.name}<X className="h-3 w-3 ml-1" />
                 </Badge>
@@ -818,7 +1103,7 @@ export function ChatArea({
 
           {!isMobile && onOpenCRM && (
             <>
-              {!conversation.is_group && openDeals.length > 0 ? (
+              {!conversation.is_group && Array.isArray(openDeals) && openDeals.length > 0 ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button variant="outline" size="sm" className="text-primary border-primary/30 hover:bg-primary/10 relative h-8" title={`${openDeals.length} negociação(ões) aberta(s)`}>
@@ -858,8 +1143,8 @@ export function ChatArea({
           {!isMobile && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-8 w-8"><Tag className="h-4 w-4" /></Button></DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="z-[80]">
-                {tags.filter(t => !conversation.tags.some(ct => ct.id === t.id)).map(tag => (
+              <DropdownMenuContent align="end" className="z-[80] max-h-[60vh] overflow-y-auto">
+                {tags.filter(t => !(Array.isArray(conversation.tags) ? conversation.tags : []).some(ct => ct.id === t.id)).map(tag => (
                   <DropdownMenuItem key={tag.id} onClick={() => onAddTag(tag.id)}>
                     <div className="w-3 h-3 rounded-full mr-2" style={{ backgroundColor: tag.color }} />{tag.name}
                   </DropdownMenuItem>
@@ -876,7 +1161,7 @@ export function ChatArea({
               <DropdownMenuContent align="end" className="z-[80]">
                 <DropdownMenuItem onClick={() => onAssign(null)}><X className="h-4 w-4 mr-2" />Remover atendente</DropdownMenuItem>
                 <DropdownMenuSeparator />
-                {team.map(member => (
+                {(Array.isArray(team) ? team : []).map(member => (
                   <DropdownMenuItem key={member.id} onClick={() => onAssign(member.id)}>
                     {member.name}{conversation.assigned_to === member.id && <Check className="h-4 w-4 ml-auto" />}
                   </DropdownMenuItem>
@@ -907,10 +1192,30 @@ export function ChatArea({
                   {!isViewOnly && onReopenConversation && conversation.attendance_status === 'finished' && (
                     <DropdownMenuItem onClick={onReopenConversation} className="text-blue-600"><RotateCcw className="h-4 w-4 mr-2" />Reabrir conversa</DropdownMenuItem>
                   )}
-                  
                   <DropdownMenuSeparator />
                 </>
               )}
+              
+               <DropdownMenuLabel className="text-[10px] uppercase font-bold opacity-50 px-2 py-1">Histórico Local</DropdownMenuLabel>
+               {[
+                 { label: 'Exibir Tudo', value: 0 },
+                 { label: '7 dias', value: 7 },
+                 { label: '30 dias', value: 30 },
+                 { label: '90 dias', value: 90 },
+                 { label: '365 dias', value: 365 }
+               ].filter(Boolean).map(opt => (
+                 <DropdownMenuItem key={opt.value} onClick={() => {
+                   setHistoryDays(opt.value);
+                   toast.success(opt.value === 0 ? "Exibindo todo o histórico disponível" : `Exibindo mensagens dos últimos ${opt.value} dias`);
+                   window.dispatchEvent(new CustomEvent('refresh-history-days', { detail: { days: opt.value } }));
+                 }}>
+                   <div className="flex items-center justify-between w-full text-xs">
+                     <span>{opt.label}</span>
+                     {historyDays === opt.value && <Check className="h-3 w-3" />}
+                   </div>
+                 </DropdownMenuItem>
+               ))}
+              <DropdownMenuSeparator />
               {!conversation.is_group && !isViewOnly && <DropdownMenuItem onClick={() => setShowCallDialog(true)}><Phone className="h-4 w-4 mr-2" />Chamada de voz</DropdownMenuItem>}
               <DropdownMenuItem onClick={() => setShowNotes(!showNotes)}>
                 <StickyNote className="h-4 w-4 mr-2" />Anotações internas
@@ -934,9 +1239,31 @@ export function ChatArea({
               <DropdownMenuItem onClick={() => { setSignMessages(!signMessages); }}>
                 <PenLine className="h-4 w-4 mr-2" />{signMessages ? 'Desativar assinatura' : 'Ativar assinatura'}
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => { toggleConversationMute(conversation.id); toast.success(isConversationMuted(conversation.id) ? 'Notificações ativadas' : 'Conversa silenciada'); }}>
-                {isConversationMuted(conversation.id) ? <Bell className="h-4 w-4 mr-2" /> : <BellOff className="h-4 w-4 mr-2" />}
-                {isConversationMuted(conversation.id) ? 'Ativar notificações' : 'Silenciar conversa'}
+              {conversation.is_group && notifSettings.muteGroups ? (
+                <DropdownMenuItem onClick={() => {
+                  const allowed = notifSettings.allowedGroups || [];
+                  const isAllowed = allowed.includes(conversation.id);
+                  const next = isAllowed ? allowed.filter(id => id !== conversation.id) : [...allowed, conversation.id];
+                  updateNotifSettings({ allowedGroups: next });
+                  toast.success(isAllowed ? 'Grupo voltou a ser silenciado' : 'Notificações deste grupo ativadas');
+                }}>
+                  {(notifSettings.allowedGroups || []).includes(conversation.id)
+                    ? (<><BellOff className="h-4 w-4 mr-2" />Silenciar este grupo</>)
+                    : (<><Bell className="h-4 w-4 mr-2" />Reativar notificações</>)}
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem onClick={() => { toggleConversationMute(conversation.id); toast.success(isConversationMuted(conversation.id) ? 'Notificações ativadas' : 'Conversa silenciada'); }}>
+                  {isConversationMuted(conversation.id) ? <Bell className="h-4 w-4 mr-2" /> : <BellOff className="h-4 w-4 mr-2" />}
+                  {isConversationMuted(conversation.id) ? 'Ativar notificações' : 'Silenciar conversa'}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="text-xs text-muted-foreground">Exportar conversa</DropdownMenuLabel>
+              <DropdownMenuItem onClick={() => { exportConversationAsTxt(conversation, messages); toast.success("Conversa exportada como TXT"); }}>
+                <Download className="h-4 w-4 mr-2" />Exportar TXT
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => { exportConversationAsPdf(conversation, messages); toast.success("Preparando PDF para impressão..."); }}>
+                <FileText className="h-4 w-4 mr-2" />Exportar PDF
               </DropdownMenuItem>
               {!isViewOnly && (
                 <>
@@ -965,8 +1292,10 @@ export function ChatArea({
         </div>
       </div>
 
-      {/* AI Agent Banner */}
-      {!conversation.is_group && <AIAgentBanner conversationId={conversation.id} isGroup={conversation.is_group} onSessionChange={(s) => setAiAgentActive(!!(s && !s.human_takeover))} />}
+      {/* AI Agent Banner - always visible so takeover/reactivation state is clear */}
+      {!conversation.is_group && (
+        <AIAgentBanner conversationId={conversation.id} isGroup={conversation.is_group} onSessionChange={handleAIAgentSessionChange} />
+      )}
       
       {/* Lead Automation Banner */}
       {isAutomationActive && (
@@ -1003,16 +1332,16 @@ export function ChatArea({
             <DropdownMenuTrigger asChild>
               <Button variant="outline" size="sm" className="h-7 text-xs gap-1 flex-shrink-0">
                 <Tag className="h-3 w-3" />Tags
-                {conversation.tags.length > 0 && <Badge variant="secondary" className="h-4 px-1 text-[9px] ml-0.5">{conversation.tags.length}</Badge>}
+                {(Array.isArray(conversation.tags) ? conversation.tags : []).length > 0 && <Badge variant="secondary" className="h-4 px-1 text-[9px] ml-0.5">{conversation.tags.length}</Badge>}
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="z-[80] max-h-60 overflow-y-auto">
-              {tags.filter(t => !conversation.tags.some(ct => ct.id === t.id)).map(tag => (
+            <DropdownMenuContent align="start" className="z-[80] max-h-[60vh] overflow-y-auto">
+              {tags.filter(t => !(Array.isArray(conversation.tags) ? conversation.tags : []).some(ct => ct.id === t.id)).map(tag => (
                 <DropdownMenuItem key={tag.id} onClick={() => onAddTag(tag.id)}>
                   <div className="w-3 h-3 rounded-full mr-2 flex-shrink-0" style={{ backgroundColor: tag.color }} />{tag.name}
                 </DropdownMenuItem>
               ))}
-              {conversation.tags.length > 0 && (
+              {(Array.isArray(conversation.tags) ? conversation.tags : []).length > 0 && (
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuLabel className="text-[10px] text-muted-foreground">Remover tag</DropdownMenuLabel>
@@ -1083,64 +1412,115 @@ export function ChatArea({
         </div>
       )}
 
-      {/* Messages */}
+      {/* Messages - Added overflow-y-auto to the viewport via style for sticky positioning support */}
       <ScrollArea ref={scrollAreaRef} viewportRef={scrollContainerRef} className={cn("flex-1 chat-wallpaper min-w-0 relative", isMobile ? "p-3" : "p-4")}>
-        {hasMore && (
-          <div className="flex justify-center mb-4">
-            <Button variant="ghost" size="sm" onClick={onLoadMore} disabled={loading}>
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Carregar anteriores'}
-            </Button>
-          </div>
-        )}
-        <div className="space-y-4">
-          {messages.map((msg) => (
-            <ChatMessageBubble
-              key={msg.id}
-              msg={msg}
-              conversation={conversation}
-              isMobile={isMobile}
-              isSearchResult={searchResults.includes(msg.id)}
-              isCurrentResult={searchResults[currentSearchIndex] === msg.id}
-              searchQuery={searchQuery}
-              onReply={setReplyingTo}
-              onForward={onForwardMessage ? (msg) => setForwardingMessage(msg) : undefined}
-              onSendMessage={onSendMessage}
-              onEditMessage={async (messageId, content) => {
-                const ok = await editMessage(conversation.id, messageId, content);
-                if (ok) {
-                  const updatedMessages = messages.map(m => 
-                    m.id === messageId ? { ...m, content, is_edited: true } : m
-                  );
-                  onLoadMore();
-                }
-                return ok;
-              }}
-              onDeleteMessage={async (messageId) => {
-                const ok = await deleteMessageFn(conversation.id, messageId);
-                if (ok) {
-                  onLoadMore();
-                }
-                return ok;
-              }}
-              onPinMessage={async (messageId) => {
-                const ok = await pinMessage(conversation.id, messageId);
-                if (ok) {
-                  if (messageId) {
-                    const msg = messages.find(m => m.id === messageId);
-                    setPinnedMessage(msg || null);
-                  } else {
-                    setPinnedMessage(null);
-                  }
-                }
-                return ok;
-              }}
-              isPinned={conversation.pinned_message_id === msg.id}
-              highlightText={highlightText}
-              getDocumentDisplayName={getDocumentDisplayName}
-              looksLikeFilename={looksLikeFilename}
-              messageRef={(el) => { if (el) messageRefs.current.set(msg.id, el); }}
-            />
-          ))}
+         {hasMore ? (
+           <div className="flex justify-center mb-4">
+             <Button variant="ghost" size="sm" onClick={() => {
+               if (scrollContainerRef.current) {
+                 lastScrollHeightRef.current = scrollContainerRef.current.scrollHeight;
+                 isAdjustmentNeededRef.current = true;
+               }
+               onLoadMore();
+             }} disabled={loading}>
+               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Carregar anteriores'}
+             </Button>
+           </div>
+         ) : !loading && conversation && (
+           <div className="flex flex-col items-center gap-2 mb-8 mt-4">
+             <div className="h-px w-full max-w-[200px] bg-border/50" />
+             <p className="text-xs text-muted-foreground italic">Início das mensagens locais</p>
+             {onSyncHistory && (
+               <Button 
+                 variant="outline" 
+                 size="sm" 
+                 onClick={() => setShowSyncDialog(true)}
+                 className="h-8 gap-2"
+               >
+                 <RotateCcw className="h-3.5 w-3.5" />
+                 Sincronizar histórico do WhatsApp
+               </Button>
+             )}
+           </div>
+         )}
+         <div className="flex flex-col gap-4">
+           {messages.map((msg, index) => {
+             const prevMsg = index > 0 ? messages[index - 1] : null;
+             const currentDate = msg.timestamp ? parseISO(msg.timestamp) : null;
+             const prevDate = prevMsg?.timestamp ? parseISO(prevMsg.timestamp) : null;
+             const showDateDivider = currentDate && (!prevDate || !isSameDay(currentDate, prevDate));
+ 
+              const dateLabel = showDateDivider && currentDate ? format(currentDate, "EEEE, d 'de' MMMM", { locale: ptBR }) : null;
+              
+              return (
+                <div key={msg.id} className="flex flex-col gap-4 relative">
+                 {showDateDivider && (
+                   <div className="sticky top-0 z-[20] flex items-center justify-center py-4 pointer-events-none">
+                     <div className="px-3 py-1.5 rounded-full bg-background/95 backdrop-blur-sm text-[10px] font-bold text-muted-foreground uppercase tracking-wider shadow-md pointer-events-auto border border-primary/20">
+                       {dateLabel}
+                     </div>
+                   </div>
+                 )}
+                 <ChatMessageBubble
+                   msg={msg}
+                   conversation={conversation}
+                   isMobile={isMobile}
+                   isSearchResult={searchResults.includes(msg.id)}
+                   isCurrentResult={searchResults[currentSearchIndex] === msg.id}
+                    searchQuery={searchQuery}
+                    onRetryMediaDownload={async (messageId) => {
+                      try {
+                        const result = await retryMediaDownload(messageId);
+                        return result.success && result.media_url
+                          ? { media_url: result.media_url, media_mimetype: result.media_mimetype }
+                          : null;
+                      } catch {
+                        return null;
+                      }
+                    }}
+
+                   onReply={setReplyingTo}
+                   onForward={onForwardMessage ? (msg) => setForwardingMessage(msg) : undefined}
+                   onSendMessage={onSendMessage}
+                   onEditMessage={async (messageId, content) => {
+                     const ok = await editMessage(conversation.id, messageId, content);
+                     if (ok) {
+                       const updatedMessages = messages.map(m => 
+                         m.id === messageId ? { ...m, content, is_edited: true } : m
+                       );
+                       onLoadMore();
+                     }
+                     return ok;
+                   }}
+                   onDeleteMessage={async (messageId) => {
+                     const ok = await deleteMessageFn(conversation.id, messageId);
+                     if (ok) {
+                       onLoadMore();
+                     }
+                     return ok;
+                   }}
+                   onPinMessage={async (messageId) => {
+                     const ok = await pinMessage(conversation.id, messageId);
+                     if (ok) {
+                       if (messageId) {
+                         const msg = messages.find(m => m.id === messageId);
+                         setPinnedMessage(msg || null);
+                       } else {
+                         setPinnedMessage(null);
+                       }
+                     }
+                     return ok;
+                   }}
+                   isPinned={conversation.pinned_message_id === msg.id}
+                   highlightText={highlightText}
+                   getDocumentDisplayName={getDocumentDisplayName}
+                   looksLikeFilename={looksLikeFilename}
+                   messageRef={(el) => { if (el) messageRefs.current.set(msg.id, el); }}
+                   onStartConversation={onStartConversation}
+                 />
+               </div>
+             );
+           })}
           {isContactTyping && (
             <div className="flex justify-start">
               <div className="bg-muted rounded-lg p-3"><TypingIndicator contactName={conversation?.contact_name} /></div>
@@ -1184,23 +1564,42 @@ export function ChatArea({
           </div>
         )}
 
-        <div className="flex items-center gap-2 mb-2 flex-wrap">
-          <Checkbox id="sign-messages" checked={signMessages} onCheckedChange={checked => setSignMessages(checked === true)} />
-          <Label htmlFor="sign-messages" className="text-xs text-muted-foreground cursor-pointer flex items-center gap-1 min-w-0">
-            <PenLine className="h-3 w-3" />Assinar mensagens {user?.name && signMessages && <span className="text-primary">(*{user.name}*)</span>}
-          </Label>
+        {/* Toggle for extras (sign messages + AI suggestions + AI agent banner) */}
+        <div className="flex items-center justify-end -mt-1 mb-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground gap-1"
+            onClick={() => setShowExtras(v => !v)}
+            title={showExtras ? "Ocultar opções" : "Mostrar opções"}
+          >
+            {showExtras ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
+            {showExtras ? "Ocultar opções" : "Opções"}
+            {signMessages && !showExtras && <PenLine className="h-3 w-3 text-primary ml-1" />}
+          </Button>
         </div>
 
-        {!isMobile && messages.length > 5 && (
-          <div className="mb-3">
-            <ActionSuggestions messages={messages} conversationData={{ lastMessageAt: conversation?.last_message_at || undefined, attendanceStatus: conversation?.attendance_status, tags: conversation?.tags }}
-              onScheduleMessage={() => setShowScheduleDialog(true)}
-              onScheduleMeeting={() => { modulesEnabled.crm ? setShowDealDialog(true) : setShowScheduleDialog(true); }}
-              onOpenCRM={() => setShowDealDialog(true)}
-              onSendQuickReply={() => setShowQuickReplies(true)}
-              compact
-            />
-          </div>
+        {showExtras && (
+          <>
+            <div className="flex items-center gap-2 mb-2 flex-wrap">
+              <Checkbox id="sign-messages" checked={signMessages} onCheckedChange={checked => setSignMessages(checked === true)} />
+              <Label htmlFor="sign-messages" className="text-xs text-muted-foreground cursor-pointer flex items-center gap-1 min-w-0">
+                <PenLine className="h-3 w-3" />Assinar mensagens {user?.name && signMessages && <span className="text-primary">(*{user.name}*)</span>}
+              </Label>
+            </div>
+
+            {!isMobile && messages.length > 5 && (
+              <div className="mb-3">
+                <ActionSuggestions messages={messages} conversationData={{ lastMessageAt: conversation?.last_message_at || undefined, attendanceStatus: conversation?.attendance_status, tags: conversation?.tags }}
+                  onScheduleMessage={() => setShowScheduleDialog(true)}
+                  onScheduleMeeting={() => { modulesEnabled.crm ? setShowDealDialog(true) : setShowScheduleDialog(true); }}
+                  onOpenCRM={() => setShowDealDialog(true)}
+                  onSendQuickReply={() => setShowQuickReplies(true)}
+                  compact
+                />
+              </div>
+            )}
+          </>
         )}
         
         <input ref={fileInputRef} type="file" multiple className="hidden" accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,.rar" onChange={handleFileSelect} />
@@ -1245,6 +1644,23 @@ export function ChatArea({
           </div>
         )}
 
+        {/* Floating upload progress bar (visible when pendingFiles already cleared) */}
+        {uploadStatus?.active && pendingFiles.length === 0 && (
+          <div className="mb-3 p-3 rounded-lg border bg-muted/50 animate-in fade-in slide-in-from-bottom-2 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                <p className="text-xs font-medium">
+                  Enviando {uploadStatus.fileName}
+                  {uploadStatus.total > 1 && ` (${uploadStatus.current}/${uploadStatus.total})`}
+                </p>
+              </div>
+              <span className="text-xs font-mono text-muted-foreground">{uploadProgress}%</span>
+            </div>
+            <Progress value={uploadProgress} className="h-2" />
+          </div>
+        )}
+
         {isListening ? (
           <div className="flex items-end gap-2">
             <Button variant="ghost" size="icon" className="h-10 w-10 flex-shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10" onClick={cancelListening}><Trash2 className="h-5 w-5" /></Button>
@@ -1271,17 +1687,42 @@ export function ChatArea({
               <Mic className="h-5 w-5 text-primary" /><span className="text-sm font-medium">Áudio gravado</span>
               <span className="text-sm font-mono text-muted-foreground">{formatDuration(duration)}</span>
             </div>
-            <Button size="icon" className="h-10 w-10 flex-shrink-0" onClick={handleSendAudio} disabled={sending || isUploading}>
+            <Button size="icon" className="h-10 w-10 flex-shrink-0" onClick={handleSendAudio} disabled={sending || isUploading || !audioBlob}>
               {(sending || isUploading) ? <Loader2 className="h-5 w-5 animate-spin" /> : <Send className="h-5 w-5" />}
             </Button>
           </div>
         ) : (
           <div className={cn("flex flex-col gap-2", !isMobile && "flex-row items-end")}>
             <div className="flex items-center gap-1">
-              <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => setShowStartFlowDialog(true)} title="Iniciar fluxo"><Zap className="h-4 w-4 text-primary" /></Button>
+              {isMetaConnection && (
+                <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0 text-primary" onClick={() => setShowTemplateDialog(true)} title="Enviar Template Meta">
+                  <FileText className="h-4 w-4" />
+                </Button>
+              )}
+              {isUazapiConnection && (
+                <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0 text-primary" onClick={() => setShowInteractiveMenuDialog(true)} title="Enviar Menu Interativo">
+                  <LayoutList className="h-4 w-4" />
+                </Button>
+              )}
+               <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => setShowStartFlowDialog(true)} title="Iniciar fluxo"><ZapIcon className="h-4 w-4 text-primary" /></Button>
+      {conversation && (
+        <SendInteractiveMenuDialog
+          open={showInteractiveMenuDialog}
+          onOpenChange={setShowInteractiveMenuDialog}
+          onSend={async (text, buttons, footer, image) => {
+            const payload = JSON.stringify({ text, buttons, footer, image });
+            await (onSendMessage as any)(payload, 'interactive_menu');
+            toast.success('Menu interativo enviado!');
+          }}
+        />
+      )}
+
               <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => setShowQuickReplies(!showQuickReplies)} title="Respostas rápidas"><Reply className="h-4 w-4" /></Button>
               <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => fileInputRef.current?.click()} disabled={isUploading || sending}>
                 {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              </Button>
+              <Button variant="ghost" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => setShowSendContactDialog(true)} title="Enviar contato">
+                <ContactIcon className="h-4 w-4" />
               </Button>
               <Button variant="ghost" size="icon" className={cn("h-9 w-9 flex-shrink-0 relative", scheduledMessages.length > 0 && "text-primary")} onClick={() => setShowScheduleDialog(true)} title="Agendar mensagem">
                 <CalendarClock className="h-4 w-4" />
@@ -1292,6 +1733,11 @@ export function ChatArea({
             <div className="flex items-end gap-2 flex-1">
               <div className="relative flex-1">
                 <Textarea ref={textareaRef} placeholder="Digite uma mensagem... Use @ para mencionar" value={messageText} onChange={e => setMessageText(e.target.value)}
+                  spellCheck
+                  lang="pt-BR"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  autoComplete="on"
                   onKeyDown={e => { if ((showMentionSuggestions || (slashQuery !== null && slashReplies.length > 0)) && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) { handleKeyPress(e); return; } handleKeyPress(e); }}
                   onPaste={handlePaste}
                    className={cn("resize-none", isMobile ? "!min-h-[80px] max-h-[160px] text-base leading-6" : "min-h-[40px] max-h-[120px]")}
@@ -1339,6 +1785,7 @@ export function ChatArea({
       {/* Dialogs */}
       <ScheduleMessageDialog
         open={showScheduleDialog} onOpenChange={setShowScheduleDialog} scheduledMessages={scheduledMessages} sending={schedulingMessage}
+        connectionId={conversation?.connection_id} isMetaConnection={isMetaConnection}
         onSchedule={async (data) => {
           if (!conversation?.id) return;
           setSchedulingMessage(true);
@@ -1353,9 +1800,49 @@ export function ChatArea({
 
       {conversation && <StartFlowDialog open={showStartFlowDialog} onClose={() => setShowStartFlowDialog(false)} conversationId={conversation.id} connectionId={conversation.connection_id} onFlowStarted={() => {}} />}
 
-      <TransferDialog open={showTransferDialog} onOpenChange={setShowTransferDialog} conversation={conversation} team={team} availableConnections={connections} onTransfer={onTransfer} />
+      {conversation && (
+        <SendContactDialog
+          open={showSendContactDialog}
+          onOpenChange={setShowSendContactDialog}
+          connectionId={conversation.connection_id}
+          onSend={async (contactName, contactPhone) => {
+            const payload = JSON.stringify({ contactName, contactPhone });
+            await onSendMessage(payload, 'contact');
+            toast.success('Contato enviado!');
+          }}
+        />
+      )}
+
+       <TransferDialog open={showTransferDialog} onOpenChange={setShowTransferDialog} conversation={conversation} team={team} availableConnections={connections} onTransfer={onTransfer} />
+       <SyncDialog 
+         open={showSyncDialog} 
+         onOpenChange={setShowSyncDialog} 
+         onSync={async (days) => {
+           if (onSyncHistory) {
+             await onSyncHistory(days);
+             setShowSyncDialog(false);
+           }
+         }} 
+         syncing={syncingHistory} 
+       />
       <DepartmentDialog open={showDepartmentDialog} onOpenChange={setShowDepartmentDialog} conversation={conversation} departments={departments} onSave={handleSaveDepartment} saving={savingDepartment} />
       {onDeleteConversation && <DeleteConversationDialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog} onDelete={onDeleteConversation} />}
+      
+      {conversation && isMetaConnection && (
+        <SendTemplateDialog
+          open={showTemplateDialog}
+          onOpenChange={setShowTemplateDialog}
+          connectionId={conversation.connection_id}
+          conversationId={conversation.id}
+          contactPhone={conversation.contact_phone || ""}
+          onTemplateSent={() => {
+            // Reload messages after template sent
+            if (conversation?.id) {
+              onLoadMore();
+            }
+          }}
+        />
+      )}
       
       <CreateTagDialog open={showTagDialog} onOpenChange={setShowTagDialog} onCreateTag={onCreateTag} />
       <EditContactDialog open={showEditContactDialog} onOpenChange={setShowEditContactDialog} conversation={conversation} />
@@ -1381,12 +1868,12 @@ export function ChatArea({
             <h3 className="font-semibold flex items-center gap-2"><Sparkles className="h-4 w-4 text-primary" />Resumo IA</h3>
             <Button variant="ghost" size="icon" onClick={() => setShowSummaryPanel(false)}><X className="h-4 w-4" /></Button>
           </div>
-          <div className="flex-1 overflow-auto p-4"><ConversationSummaryPanel conversationId={conversation.id} /></div>
+          <div className="flex-1 overflow-hidden p-4"><ConversationSummaryPanel conversationId={conversation.id} contactPhone={conversation.contact_phone || undefined} className="h-full" /></div>
         </div>
       )}
       {conversation && <DealLinkDialog open={showDealDialog} onOpenChange={setShowDealDialog} contactName={conversation.contact_name} contactPhone={conversation.contact_phone} />}
       {conversation && (
-        <CallLogDialog open={showCallDialog} onOpenChange={setShowCallDialog} contactName={conversation.contact_name} contactPhone={conversation.contact_phone} saving={savingCall}
+        <CallLogDialog open={showCallDialog} onOpenChange={setShowCallDialog} contactName={conversation.contact_name} contactPhone={conversation.contact_phone} deal={openDeals[0] ? { id: openDeals[0].id, title: openDeals[0].title } : null} saving={savingCall}
           onLogCall={async (callData) => { setSavingCall(true); try { const result = await logCall(conversation.id, callData); if (result) { toast.success('Chamada registrada'); setShowCallDialog(false); } } finally { setSavingCall(false); } }}
         />
       )}

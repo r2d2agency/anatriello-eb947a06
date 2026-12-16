@@ -9,6 +9,8 @@
 import { query } from '../db.js';
 import { logInfo, logError } from '../logger.js';
 import * as whatsappProvider from './whatsapp-provider.js';
+import { recordSecretaryEvent } from './group-secretary-diagnostic.js';
+import { normalizeBrazilDateTime } from './timezone.js';
 
 /**
  * Analyze a group message with AI to detect requests and identify mentioned members
@@ -21,6 +23,8 @@ export async function analyzeGroupMessage({
   senderPhone,
   groupName,
   mentionedJids = [],
+  messageId = null,
+  provider = 'unknown',
 }) {
   const startTime = Date.now();
 
@@ -31,7 +35,14 @@ export async function analyzeGroupMessage({
       [organizationId]
     );
 
-    if (configResult.rows.length === 0) return null;
+    if (configResult.rows.length === 0) {
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'skipped', level: 'warn',
+        message: 'Secretária não está ativa para esta organização',
+      });
+      return null;
+    }
     const config = configResult.rows[0];
 
     // 2. Check if sender is excluded (team members whose messages should be ignored)
@@ -47,6 +58,10 @@ export async function analyzeGroupMessage({
         });
         if (isExcluded) {
           logInfo('group_secretary', `Sender ${senderName} (phone: ${phoneToCheck}) is in excluded_senders list, skipping`);
+          recordSecretaryEvent({
+            organizationId, provider, messageId, conversationId, groupName, senderName,
+            stage: 'skipped', message: `Remetente está na lista de excluídos (${phoneToCheck})`,
+          });
           return null;
         }
       }
@@ -60,6 +75,10 @@ export async function analyzeGroupMessage({
       );
       const remoteJid = convResult.rows[0]?.remote_jid;
       if (remoteJid && !config.group_jids.includes(remoteJid)) {
+        recordSecretaryEvent({
+          organizationId, provider, messageId, conversationId, groupName, senderName,
+          stage: 'skipped', message: `Grupo ${remoteJid} não está na lista monitorada`,
+        });
         return null; // Group not monitored
       }
     }
@@ -73,7 +92,14 @@ export async function analyzeGroupMessage({
       [organizationId]
     );
 
-    if (membersResult.rows.length === 0) return null;
+    if (membersResult.rows.length === 0) {
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'skipped', level: 'warn',
+        message: 'Nenhum membro cadastrado na Secretária IA',
+      });
+      return null;
+    }
 
     const members = membersResult.rows;
 
@@ -81,6 +107,11 @@ export async function analyzeGroupMessage({
     const aiConfig = await getAIConfig(organizationId, config);
     if (!aiConfig || !aiConfig.apiKey) {
       logInfo('group_secretary', 'No AI config available, skipping analysis');
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'skipped', level: 'error',
+        message: 'Sem chave de IA configurada (secretária ou organização)',
+      });
       return null;
     }
 
@@ -183,14 +214,44 @@ Remetente: ${senderName || 'Desconhecido'}
 Mensagem: "${processedMessage}"`;
 
     // 6. Call AI
-    const aiResult = await callAI(aiConfig, systemPrompt, userPrompt);
-    if (!aiResult) return null;
+    recordSecretaryEvent({
+      organizationId, provider, messageId, conversationId, groupName, senderName,
+      stage: 'ai_called',
+      message: `Chamando IA (${aiConfig.provider}/${aiConfig.model})`,
+      details: { content: String(messageContent || '').slice(0, 200) },
+    });
+    let aiResult;
+    try {
+      aiResult = await callAI(aiConfig, systemPrompt, userPrompt);
+    } catch (aiErr) {
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'error', level: 'error',
+        message: 'Erro na chamada da IA',
+        error: aiErr?.message || String(aiErr),
+      });
+      throw aiErr;
+    }
+    if (!aiResult) {
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'error', level: 'error',
+        message: 'IA retornou resposta vazia ou inválida',
+      });
+      return null;
+    }
 
     const processingTime = Date.now() - startTime;
 
     // 7. Check confidence threshold
     if (!aiResult.is_request || aiResult.confidence < (config.min_confidence || 0.6)) {
       logInfo('group_secretary', `Message below threshold: confidence=${aiResult.confidence}, is_request=${aiResult.is_request}`);
+      recordSecretaryEvent({
+        organizationId, provider, messageId, conversationId, groupName, senderName,
+        stage: 'no_detection',
+        message: `Mensagem ignorada (is_request=${aiResult.is_request}, confiança=${aiResult.confidence}, mínimo=${config.min_confidence || 0.6})`,
+        details: { reason: aiResult.reason },
+      });
       return null;
     }
 
@@ -307,7 +368,7 @@ Mensagem: "${processedMessage}"`;
       }
 
       // 10b. Notify matched member via WhatsApp if enabled
-      if (config.notify_members_whatsapp) {
+      if (config.notify_members_whatsapp && (config.individual_notifications_enabled !== false)) {
         await notifyMatchedMember({
           organizationId,
           matchedUserId: matchedMember.user_id,
@@ -323,7 +384,7 @@ Mensagem: "${processedMessage}"`;
     }
 
     // 10c. Notify external WhatsApp number if enabled
-    if (config.notify_external_enabled && config.notify_external_phone) {
+    if (config.notify_external_enabled && config.notify_external_phone && (config.individual_notifications_enabled !== false)) {
       const matchedNames = matchedMembers.map(m => m.user_name).join(', ') || 'Não identificado';
       await notifyExternalNumber({
         organizationId,
@@ -359,6 +420,19 @@ Mensagem: "${processedMessage}"`;
 
     logInfo('group_secretary', `Detection: request="${aiResult.detected_request}", users=${matchedMembers.map(m=>m.user_name).join(',')||'none'}, priority=${priority}, confidence=${aiResult.confidence}, time=${processingTime}ms`);
 
+    recordSecretaryEvent({
+      organizationId, provider, messageId, conversationId, groupName, senderName,
+      stage: 'detected',
+      message: `✅ Detectado: ${aiResult.detected_request}`,
+      details: {
+        matched: matchedMembers.map(m => m.user_name),
+        priority,
+        confidence: aiResult.confidence,
+        sentiment,
+        processing_ms: processingTime,
+      },
+    });
+
     return {
       isRequest: true,
       detectedRequest: aiResult.detected_request,
@@ -372,6 +446,12 @@ Mensagem: "${processedMessage}"`;
     };
   } catch (error) {
     logError('group_secretary.analyze_error', error);
+    recordSecretaryEvent({
+      organizationId, provider, messageId, conversationId, groupName, senderName,
+      stage: 'error', level: 'error',
+      message: 'Erro inesperado durante análise',
+      error: error?.message || String(error),
+    });
     return null;
   }
 }
@@ -379,7 +459,7 @@ Mensagem: "${processedMessage}"`;
 /**
  * Get AI configuration (secretary override → org default)
  */
-async function getAIConfig(organizationId, config) {
+export async function getAIConfig(organizationId, config) {
   // Use secretary-specific config if available
   if (config.ai_api_key && config.ai_provider) {
     return {
@@ -432,7 +512,7 @@ async function callAI(config, systemPrompt, userPrompt) {
       });
     } else if (config.provider === 'gemini') {
       response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${config.model || 'gemini-1.5-flash'}:generateContent?key=${config.apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${config.model || 'gemini-2.0-flash'}:generateContent?key=${config.apiKey}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -480,7 +560,8 @@ async function callAI(config, systemPrompt, userPrompt) {
  */
 async function createCRMTask({ organizationId, assignedTo, title, description, priority, dueDate, source }) {
   try {
-    const actualDueDate = dueDate || new Date(Date.now() + 24 * 60 * 60 * 1000);
+    // Default: same day (+2h) so the task shows up in the "Hoje" view instead of tomorrow
+    const actualDueDate = normalizeBrazilDateTime(dueDate) || new Date(Date.now() + 2 * 60 * 60 * 1000);
     const result = await query(
       `INSERT INTO crm_tasks (organization_id, assigned_to, title, description, type, priority, status, due_date, source)
        VALUES ($1, $2, $3, $4, 'task', $5, 'pending', $6, $7)
@@ -640,23 +721,25 @@ export async function generateMeetingMinutes({ organizationId, conversationId, h
        WHERE c.id = $1 AND conn.organization_id = $2`,
       [conversationId, organizationId]
     );
-    if (convResult.rows.length === 0) return null;
+    if (convResult.rows.length === 0) throw new Error('Conversa não encontrada');
     const conv = convResult.rows[0];
 
     // Get recent messages
     const messagesResult = await query(
-      `SELECT m.content, m.sender_name, m.from_me, m.created_at, m.media_type
-       FROM messages m
+      `SELECT m.content, m.sender_name, m.from_me, m.timestamp as created_at, m.message_type
+       FROM chat_messages m
        WHERE m.conversation_id = $1 
-         AND m.created_at >= NOW() - INTERVAL '1 hour' * $2
+         AND m.timestamp >= NOW() - INTERVAL '1 hour' * $2
          AND m.content IS NOT NULL AND m.content != ''
-         AND m.media_type IN ('text', 'extendedTextMessage', 'conversation')
-       ORDER BY m.created_at ASC
+         AND m.message_type IN ('text', 'extendedTextMessage', 'conversation', 'chat')
+       ORDER BY m.timestamp ASC
        LIMIT 500`,
       [conversationId, hours]
     );
 
-    if (messagesResult.rows.length < 3) return null;
+    if (messagesResult.rows.length < 3) {
+      throw new Error(`Não há mensagens suficientes no período selecionado (${messagesResult.rows.length} encontradas). São necessárias pelo menos 3 mensagens de texto.`);
+    }
 
     const messages = messagesResult.rows;
     const participants = [...new Set(messages.map(m => m.sender_name).filter(Boolean))];
@@ -668,7 +751,9 @@ export async function generateMeetingMinutes({ organizationId, conversationId, h
     );
     const config = configResult.rows[0] || {};
     const aiConfig = await getAIConfig(organizationId, config);
-    if (!aiConfig || !aiConfig.apiKey) return null;
+    if (!aiConfig || !aiConfig.apiKey) {
+      throw new Error('Configuração de IA não encontrada. Configure a API Key na aba Configurações ou na Organização.');
+    }
 
     // Get team members for context
     const membersResult = await query(
@@ -720,7 +805,9 @@ MENSAGENS:
 ${messageLog}`;
 
     const aiResult = await callAI(aiConfig, systemPrompt, userPrompt);
-    if (!aiResult) return null;
+    if (!aiResult) {
+      throw new Error('A IA não retornou um resultado válido para a ata. Tente novamente mais tarde.');
+    }
 
     // Save to database
     const periodStart = messages[0]?.created_at;
@@ -752,6 +839,168 @@ ${messageLog}`;
     return insertResult.rows[0];
   } catch (error) {
     logError('group_secretary.meeting_minutes_error', error);
+    throw error; // Rethrow to let the router handle it
+  }
+}
+
+/**
+ * Call AI provider with a larger token budget for narrative outputs.
+ */
+async function callAINarrative(config, systemPrompt, userPrompt) {
+  try {
+    let response;
+    if (config.provider === 'openai') {
+      response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${config.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: config.model || 'gpt-4o-mini',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.4,
+          max_tokens: 1800,
+          response_format: { type: 'json_object' },
+        }),
+      });
+    } else if (config.provider === 'gemini') {
+      response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${config.model || 'gemini-2.0-flash'}:generateContent?key=${config.apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+            generationConfig: {
+              temperature: 0.4,
+              maxOutputTokens: 1800,
+              responseMimeType: 'application/json',
+            },
+          }),
+        }
+      );
+    } else {
+      return null;
+    }
+    if (!response.ok) {
+      const txt = await response.text();
+      logError('group_secretary.narrative_ai_call', new Error(`AI ${response.status}: ${txt}`));
+      return null;
+    }
+    const data = await response.json();
+    const content = config.provider === 'openai'
+      ? data.choices?.[0]?.message?.content
+      : data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!content) return null;
+    return JSON.parse(content);
+  } catch (e) {
+    logError('group_secretary.narrative_parse', e);
     return null;
   }
+}
+
+/**
+ * Generate AI narrative summaries for each monitored group over the last N hours.
+ * Returns an array of { groupName, summary, key_points, decisions, action_items, participants, messageCount }
+ */
+export async function generateGroupsNarrativeSummary({ organizationId, hours = 24, maxGroups = 10 }) {
+  const configResult = await query(
+    `SELECT * FROM group_secretary_config WHERE organization_id = $1`,
+    [organizationId]
+  );
+  const config = configResult.rows[0] || {};
+  const aiConfig = await getAIConfig(organizationId, config);
+  if (!aiConfig || !aiConfig.apiKey) {
+    return { error: 'no_ai_config', groups: [] };
+  }
+
+  // Find candidate groups: monitored groups with recent messages
+  let groupsQuery = `
+    SELECT c.id, c.group_name, c.remote_jid
+    FROM conversations c
+    JOIN connections conn ON conn.id = c.connection_id
+    WHERE conn.organization_id = $1 AND c.is_group = true
+  `;
+  const params = [organizationId];
+  if (config.group_jids && config.group_jids.length > 0) {
+    params.push(config.group_jids);
+    groupsQuery += ` AND c.remote_jid = ANY($${params.length})`;
+  }
+  if (config.connection_ids && config.connection_ids.length > 0) {
+    params.push(config.connection_ids);
+    groupsQuery += ` AND c.connection_id = ANY($${params.length})`;
+  }
+  groupsQuery += ` ORDER BY c.last_message_at DESC NULLS LAST LIMIT 50`;
+  const groupsResult = await query(groupsQuery, params);
+
+  const results = [];
+  for (const grp of groupsResult.rows) {
+    if (results.length >= maxGroups) break;
+    try {
+      const msgs = await query(
+        `SELECT content, sender_name, timestamp
+         FROM chat_messages
+         WHERE conversation_id = $1
+           AND timestamp >= NOW() - INTERVAL '1 hour' * $2
+           AND content IS NOT NULL AND content != ''
+           AND message_type IN ('text','extendedTextMessage','conversation','chat')
+         ORDER BY timestamp ASC
+         LIMIT 400`,
+        [grp.id, hours]
+      );
+      if (msgs.rows.length < 3) continue;
+      const participants = [...new Set(msgs.rows.map(m => m.sender_name).filter(Boolean))];
+      const log = msgs.rows.map(m => {
+        const t = new Date(m.timestamp).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+        return `[${t}] ${m.sender_name || 'Desconhecido'}: ${m.content}`;
+      }).join('\n');
+
+      const systemPrompt = `Você é uma secretária executiva analisando conversas de grupos de WhatsApp.
+Produza um resumo NARRATIVO e DETALHADO do que foi discutido, no estilo de uma ata, mas em formato corrido e completo.
+
+Retorne SOMENTE JSON válido:
+{
+  "summary": "Resumo narrativo completo em 2 a 4 parágrafos, descrevendo claramente os assuntos discutidos, contexto, posições dos participantes e desdobramentos. NÃO seja superficial.",
+  "key_points": ["Ponto-chave 1", "Ponto-chave 2", "..."],
+  "decisions": ["Decisão tomada 1", "..."],
+  "action_items": [{"task": "Tarefa", "responsible": "Nome ou null", "deadline": "Prazo ou null"}],
+  "highlights": ["Trecho ou citação relevante 1", "..."]
+}
+
+REGRAS:
+- Escreva em português do Brasil
+- Cite nomes de participantes quando relevante
+- Inclua TODOS os temas tratados (não resuma demais)
+- Ignore apenas saudações e mensagens triviais
+- Se não houve decisões ou ações, retorne arrays vazios`;
+
+      const userPrompt = `Grupo: ${grp.group_name || 'Sem nome'}
+Período: últimas ${hours} horas
+Participantes (${participants.length}): ${participants.join(', ')}
+Total de mensagens: ${msgs.rows.length}
+
+MENSAGENS:
+${log}`;
+
+      const ai = await callAINarrative(aiConfig, systemPrompt, userPrompt);
+      if (!ai) continue;
+      results.push({
+        groupName: grp.group_name || 'Grupo',
+        summary: ai.summary || '',
+        key_points: ai.key_points || [],
+        decisions: ai.decisions || [],
+        action_items: ai.action_items || [],
+        highlights: ai.highlights || [],
+        participants,
+        messageCount: msgs.rows.length,
+      });
+    } catch (err) {
+      logError('group_secretary.group_narrative_error', err);
+    }
+  }
+  return { groups: results };
 }

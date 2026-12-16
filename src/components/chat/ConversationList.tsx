@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -53,12 +54,17 @@ import {
   Users,
   Building2,
   Smartphone,
+  Instagram,
+  Facebook,
   BellOff,
+  Bell,
   Pin,
   Star,
   Bot,
+  Zap,
+  MessageCircleReply,
 } from "lucide-react";
-import { formatDistanceToNow } from "date-fns";
+import { formatDistanceToNow, format, subDays, startOfDay, endOfDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { cn } from "@/lib/utils";
 import { Conversation, ConversationTag, TeamMember, Connection } from "@/hooks/use-chat";
@@ -69,6 +75,10 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { SwipeableConversationItem } from "./SwipeableConversationItem";
 import { GlobalSearchDialog } from "./GlobalSearchDialog";
 import { useNotificationSound } from "@/hooks/use-notification-sound";
+
+import { Calendar as CalendarIcon, CalendarDays, Filter, X } from "lucide-react";
+import { Calendar } from "@/components/ui/calendar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 interface ConversationListProps {
   conversations: Conversation[];
@@ -84,10 +94,14 @@ interface ConversationListProps {
     assigned: string;
     archived: boolean;
     connection: string;
+    selectedConnections?: string[];
     is_group: boolean;
     attendance_status: 'waiting' | 'attending' | 'finished';
     department: string;
     favorite: boolean;
+    hasReply?: boolean;
+    startDate?: string;
+    endDate?: string;
   };
   onFiltersChange: (filters: {
     search: string;
@@ -95,15 +109,21 @@ interface ConversationListProps {
     assigned: string;
     archived: boolean;
     connection: string;
+    selectedConnections?: string[];
     is_group: boolean;
     attendance_status: 'waiting' | 'attending' | 'finished';
     department: string;
     favorite: boolean;
+    hasReply?: boolean;
+    startDate?: string;
+    endDate?: string;
   }) => void;
+
   isAdmin?: boolean;
   connections?: Connection[];
   onPinConversation?: (id: string, pinned: boolean) => Promise<void>;
   onFavoriteConversation?: (id: string, favorite: boolean) => Promise<void>;
+  onMuteConversation?: (id: string, muted: boolean) => Promise<void>;
   onNewConversation?: () => void;
   onAcceptConversation?: (id: string) => Promise<void>;
   onReleaseConversation?: (id: string) => Promise<void>;
@@ -112,6 +132,9 @@ interface ConversationListProps {
   onFinishConversation?: (id: string) => Promise<void>;
   onReopenConversation?: (id: string) => Promise<void>;
   onGlobalSearchSelect?: (conversationId: string, messageId?: string) => void;
+  onLoadMore?: () => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
 }
 
 // Predefined color palette for connection indicators
@@ -130,6 +153,27 @@ function getConnectionColor(connectionId: string | undefined, connections: Conne
   if (!connections || connections.length <= 1 || !connectionId) return null;
   const idx = connections.findIndex(c => c.id === connectionId);
   return CONNECTION_COLORS[idx >= 0 ? idx % CONNECTION_COLORS.length : 0];
+}
+
+// Meta's Cloud API only allows free-form replies within 24h of the contact's last
+// message - after that, only template messages work again. Warn as that window
+// approaches so agents can act (or template-resend) before it closes.
+interface MetaWindowInfo {
+  state: 'warning' | 'critical' | 'expired';
+  hoursRemaining: number;
+}
+
+function getMetaWindowInfo(conv: Conversation): MetaWindowInfo | null {
+  if (conv.connection_provider !== 'meta') return null;
+  if (conv.attendance_status === 'finished') return null;
+  if (!conv.last_message_from_me || !conv.last_message_at) return null;
+
+  const hoursElapsed = (Date.now() - new Date(conv.last_message_at).getTime()) / (1000 * 60 * 60);
+  if (hoursElapsed < 10) return null;
+
+  const hoursRemaining = Math.max(0, 24 - hoursElapsed);
+  const state: MetaWindowInfo['state'] = hoursElapsed >= 24 ? 'expired' : hoursElapsed >= 20 ? 'critical' : 'warning';
+  return { state, hoursRemaining };
 }
 
 const getMessageTypeIcon = (type: string | null) => {
@@ -159,11 +203,11 @@ const getMessagePreview = (message: string | null, type: string | null) => {
 };
 
 export function ConversationList({
-  conversations,
+  conversations = [],
   selectedId,
   onSelect,
-  tags,
-  team,
+  tags = [],
+  team = [],
   loading,
   onRefresh,
   filters,
@@ -180,6 +224,10 @@ export function ConversationList({
   onGlobalSearchSelect,
   onPinConversation,
   onFavoriteConversation,
+  onMuteConversation,
+  onLoadMore,
+  hasMore = false,
+  loadingMore = false,
 }: ConversationListProps) {
   const isMobile = useIsMobile();
   const [localSearch, setLocalSearch] = useState(filters.search);
@@ -192,7 +240,7 @@ export function ConversationList({
   const [myDepartments, setMyDepartments] = useState<Department[]>([]);
   const [allDepartments, setAllDepartments] = useState<Department[]>([]);
   const { toast } = useToast();
-  const { isConversationMuted } = useNotificationSound();
+  const { isConversationMuted, isGroupMuted, settings: notifSettings, toggleGroupAllowed } = useNotificationSound();
 
   // Load departments
   useEffect(() => {
@@ -348,6 +396,79 @@ export function ConversationList({
     }
   };
 
+  const handleMergePhoneDuplicates = async () => {
+    setDeleting(true);
+    try {
+      type Preview = {
+        groups: number;
+        conversations_to_merge: number;
+        items: Array<{ contact_name: string; keep: { phone: string }; merge: Array<{ phone: string; messages: number }> }>;
+      };
+      const preview = await api<Preview>('/api/chat/conversations/merge-phone-duplicates', {
+        method: 'POST',
+        body: { dry_run: true },
+      });
+      if (!preview.groups) {
+        toast({ title: "Nada para juntar", description: "Nenhum contato com conversas duplicadas pelo 9º dígito." });
+        return;
+      }
+      const sample = preview.items.slice(0, 10).map(g =>
+        `• ${g.contact_name || g.keep.phone}: ${g.merge.map(m => `${m.phone} (${m.messages} msg)`).join(', ')} → ${g.keep.phone}`
+      ).join('\n');
+      const more = preview.items.length > 10 ? `\n... e mais ${preview.items.length - 10} contato(s)` : '';
+      const ok = window.confirm(
+        `${preview.groups} contato(s) têm conversas duplicadas (com/sem o 9º dígito).\n\n${sample}${more}\n\n` +
+        `As mensagens serão movidas para a conversa mais recente de cada contato e as duplicadas serão arquivadas (nada é apagado). Continuar?`
+      );
+      if (!ok) return;
+
+      const result = await api<{ message: string; errors?: Array<{ contact: string }> }>(
+        '/api/chat/conversations/merge-phone-duplicates',
+        { method: 'POST', body: {}, timeoutMs: 300000 }
+      );
+      toast({
+        title: "Conversas juntadas",
+        description: result.errors?.length
+          ? `${result.message} ${result.errors.length} contato(s) não puderam ser juntados.`
+          : result.message,
+      });
+      onRefresh();
+    } catch (error: any) {
+      toast({
+        title: "Erro ao juntar duplicadas",
+        description: error.message || "Não foi possível juntar as conversas",
+        variant: "destructive"
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleFinishStaleMeta = async () => {
+    setDeleting(true);
+    try {
+      const result = await api<{ finished: number }>(
+        '/api/chat/conversations/finish-stale',
+        { method: 'POST' }
+      );
+      toast({
+        title: "Limpeza concluída",
+        description: result.finished > 0
+          ? `${result.finished} conversa(s) sem resposta há mais de 24h foram finalizadas.`
+          : "Nenhuma conversa parada há mais de 24h encontrada."
+      });
+      onRefresh();
+    } catch (error: any) {
+      toast({
+        title: "Erro ao finalizar conversas paradas",
+        description: error.message || "Não foi possível finalizar as conversas",
+        variant: "destructive"
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleCleanupEmpty = async () => {
     setDeleting(true);
     try {
@@ -381,10 +502,45 @@ export function ConversationList({
       .toUpperCase();
   };
 
+  const handleQuickDate = (type: 'today' | 'yesterday' | 'week' | 'month' | 'clear') => {
+    let start: Date | undefined;
+    let end: Date | undefined;
+
+    switch (type) {
+      case 'today':
+        start = startOfDay(new Date());
+        end = endOfDay(new Date());
+        break;
+      case 'yesterday':
+        start = startOfDay(subDays(new Date(), 1));
+        end = endOfDay(subDays(new Date(), 1));
+        break;
+      case 'week':
+        start = startOfDay(subDays(new Date(), 7));
+        end = endOfDay(new Date());
+        break;
+      case 'month':
+        start = startOfDay(subDays(new Date(), 30));
+        end = endOfDay(new Date());
+        break;
+      case 'clear':
+        onFiltersChange({ ...filters, startDate: undefined, endDate: undefined });
+        return;
+    }
+
+    if (start && end) {
+      onFiltersChange({
+        ...filters,
+        startDate: start.toISOString(),
+        endDate: end.toISOString()
+      });
+    }
+  };
+
   return (
     <div className="flex flex-col h-full border-r bg-card overflow-hidden max-w-full">
       {/* Header */}
-      <div className="p-4 border-b space-y-3 flex-shrink-0">
+      <div className={cn("p-4 border-b space-y-3 flex-shrink-0", isMobile && "pl-16")}>
         <div className="flex items-center justify-between min-w-0">
           <h2 className="font-semibold text-lg flex items-center gap-2">
             <MessageSquare className="h-5 w-5 text-primary" />
@@ -424,6 +580,14 @@ export function ConversationList({
                   <DropdownMenuItem onClick={handleCleanupDuplicates} disabled={deleting}>
                     <Sparkles className="h-4 w-4 mr-2" />
                     Limpar duplicadas (@lid)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleMergePhoneDuplicates} disabled={deleting}>
+                    <Sparkles className="h-4 w-4 mr-2" />
+                    Juntar duplicadas (9º dígito)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleFinishStaleMeta} disabled={deleting}>
+                    <Clock className="h-4 w-4 mr-2" />
+                    Finalizar paradas 24h+ (Meta)
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -547,25 +711,74 @@ export function ConversationList({
             </SelectContent>
           </Select>
 
+          {/* Date Filter */}
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
+                variant="outline"
+                size="sm"
+                className={cn(
+                  "h-8 text-xs px-2 gap-1 min-w-[32px] max-w-[120px]",
+                  (filters.startDate || filters.endDate) && "border-primary text-primary"
+                )}
+              >
+                <CalendarDays className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {filters.startDate ? format(new Date(filters.startDate), 'dd/MM') : 'Data'}
+                </span>
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="w-auto p-0" align="start">
+              <div className="flex flex-col border-b p-2 gap-1 bg-muted/50">
+                <div className="flex flex-wrap gap-1">
+                  <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={() => handleQuickDate('today')}>Hoje</Button>
+                  <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={() => handleQuickDate('yesterday')}>Ontem</Button>
+                  <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={() => handleQuickDate('week')}>7 dias</Button>
+                  <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={() => handleQuickDate('month')}>30 dias</Button>
+                  {(filters.startDate || filters.endDate) && (
+                    <Button variant="ghost" size="sm" className="h-7 text-xs px-2 text-destructive" onClick={() => handleQuickDate('clear')}>Limpar</Button>
+                  )}
+                </div>
+              </div>
+              <Calendar
+                initialFocus
+                mode="range"
+                selected={{
+                  from: filters.startDate ? new Date(filters.startDate) : undefined,
+                  to: filters.endDate ? new Date(filters.endDate) : undefined,
+                }}
+                onSelect={(range) => {
+                  onFiltersChange({
+                    ...filters,
+                    startDate: range?.from?.toISOString(),
+                    endDate: range?.to?.toISOString(),
+                  });
+                }}
+                numberOfMonths={1}
+                locale={ptBR}
+              />
+            </PopoverContent>
+          </Popover>
+
           {/* Tag filter */}
           <Select
             value={filters.tag}
             onValueChange={(v) => onFiltersChange({ ...filters, tag: v })}
           >
-            <SelectTrigger className="flex-1 h-8 text-xs min-w-[70px] max-w-[90px]">
+            <SelectTrigger className="flex-1 h-8 text-xs min-w-[100px] max-w-[130px]">
               <Tag className="h-3 w-3 mr-1" />
               <SelectValue placeholder="Tag" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">Todas</SelectItem>
-              {tags.map(tag => (
+              <SelectItem value="all">Todas as Tags</SelectItem>
+              {Array.isArray(tags) && tags.map(tag => (
                 <SelectItem key={tag.id} value={tag.id}>
                   <div className="flex items-center gap-2">
                     <div 
                       className="w-2 h-2 rounded-full" 
                       style={{ backgroundColor: tag.color }}
                     />
-                    {tag.name}
+                    <span className="truncate max-w-[80px]">{tag.name}</span>
                   </div>
                 </SelectItem>
               ))}
@@ -573,34 +786,102 @@ export function ConversationList({
           </Select>
 
           {/* Connection filter */}
-          {connections && connections.length > 1 && (
+          <div className="flex-shrink-0">
             <Select
-              value={filters.connection}
-              onValueChange={(v) => onFiltersChange({ ...filters, connection: v })}
+              value={filters.selectedConnections && filters.selectedConnections.length > 0 
+                ? (filters.selectedConnections.length === (connections?.length || 0) ? "all" : "multiple") 
+                : filters.connection}
+              onValueChange={(v) => {
+                if (v === 'all') {
+                  onFiltersChange({ ...filters, connection: 'all', selectedConnections: [] });
+                } else if (v !== 'multiple') {
+                  onFiltersChange({ ...filters, connection: v, selectedConnections: [v] });
+                }
+              }}
             >
-              <SelectTrigger className="flex-1 h-8 text-xs min-w-[80px] max-w-[100px]">
+              <SelectTrigger className="flex-1 h-8 text-xs min-w-[100px] max-w-[140px]">
                 <Smartphone className="h-3 w-3 mr-1" />
-                <SelectValue placeholder="Conexão" />
+                <SelectValue>
+                  {filters.selectedConnections && filters.selectedConnections.length > 1
+                    ? `${filters.selectedConnections.length} Conexões`
+                    : (filters.connection === 'all' ? "Todas conexões" : "Conexão")}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">Todas conexões</SelectItem>
-                {connections.map(conn => (
-                  <SelectItem key={conn.id} value={conn.id}>
-                    <div className="flex items-center gap-2">
-                      <div className={cn(
-                        "w-2 h-2 rounded-full",
-                        conn.status === 'connected' ? "bg-green-500" : "bg-red-400"
-                      )} />
-                      {conn.name}
-                    </div>
-                  </SelectItem>
-                ))}
+                <div 
+                  className={cn(
+                    "relative flex w-full cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none hover:bg-accent hover:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+                    (filters.connection === 'all' || (filters.selectedConnections?.length === connections?.length && connections?.length > 0)) && "bg-accent"
+                  )}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onFiltersChange({ ...filters, connection: 'all', selectedConnections: [] });
+                  }}
+                >
+                  <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+                    {(filters.connection === 'all' || (filters.selectedConnections?.length === connections?.length && connections?.length > 0)) && (
+                      <CheckCircle className="h-4 w-4" />
+                    )}
+                  </span>
+                  Todas conexões
+                </div>
+                
+                <div className="max-h-[300px] overflow-y-auto border-t mt-1 pt-1">
+                  {connections && connections.map(conn => {
+                    const isSelected = filters.selectedConnections?.includes(conn.id) || filters.connection === conn.id;
+                    return (
+                      <div 
+                        key={conn.id} 
+                        className={cn(
+                          "relative flex w-full cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none hover:bg-accent hover:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+                          isSelected && "bg-accent"
+                        )}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          
+                          let newSelected = [...(filters.selectedConnections || [])];
+                          if (filters.connection !== 'all' && filters.connection !== 'multiple' && !newSelected.includes(filters.connection)) {
+                            newSelected.push(filters.connection);
+                          }
+                          
+                          if (newSelected.includes(conn.id)) {
+                            newSelected = newSelected.filter(id => id !== conn.id);
+                          } else {
+                            newSelected.push(conn.id);
+                          }
+                          
+                          const allSelected = newSelected.length === connections.length;
+                          onFiltersChange({ 
+                            ...filters, 
+                            connection: allSelected ? 'all' : (newSelected.length === 0 ? 'all' : 'multiple'),
+                            selectedConnections: allSelected ? [] : newSelected 
+                          });
+                        }}
+                      >
+                        <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+                          {isSelected && <CheckCircle className="h-4 w-4" />}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <div className={cn(
+                            "w-2 h-2 rounded-full",
+                            String(conn.status || '').toLowerCase() === 'connected' ? "bg-green-500" : "bg-red-400"
+                          )} />
+                          {conn.name}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </SelectContent>
             </Select>
-          )}
+          </div>
+
+
 
           {/* Department filter - show if there are any departments */}
-          {allDepartments.length > 0 && (
+          {Array.isArray(allDepartments) && allDepartments.length > 0 && (
             <Select
               value={filters.department}
               onValueChange={(v) => onFiltersChange({ ...filters, department: v })}
@@ -611,10 +892,10 @@ export function ConversationList({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">Todos</SelectItem>
-                {myDepartments.length > 0 && (
+                {Array.isArray(myDepartments) && myDepartments.length > 0 && (
                   <SelectItem value="my">Meus deptos</SelectItem>
                 )}
-                {allDepartments.map(dept => (
+                {Array.isArray(allDepartments) && allDepartments.map(dept => (
                   <SelectItem key={dept.id} value={dept.id}>
                     <div className="flex items-center gap-2">
                       <div 
@@ -641,6 +922,22 @@ export function ConversationList({
             title={filters.favorite ? "Ver todas" : "Ver favoritas"}
           >
             <Star className={cn("h-3 w-3", filters.favorite && "fill-current")} />
+          </Button>
+
+          {/* Has-reply filter toggle: separates campaign/disparo sends still awaiting
+              a first reply from ones where the contact already answered (both sit in
+              attendance_status 'waiting' otherwise, with no other way to tell them apart) */}
+          <Button
+            variant={filters.hasReply ? "default" : "ghost"}
+            size="icon"
+            className={cn(
+              "h-8 w-8 flex-shrink-0 transition-colors",
+              filters.hasReply && "bg-primary hover:bg-primary/90 text-primary-foreground"
+            )}
+            onClick={() => onFiltersChange({ ...filters, hasReply: !filters.hasReply })}
+            title={filters.hasReply ? "Ver todas" : "Ver só com resposta do contato"}
+          >
+            <MessageCircleReply className="h-3.5 w-3.5" />
           </Button>
 
           {/* Archive toggle */}
@@ -688,20 +985,25 @@ export function ConversationList({
           </div>
         ) : (
           <div className="divide-y">
-            {conversations.map((conv) => {
+            {Array.isArray(conversations) && conversations.map((conv) => {
               // Use the actual conversation status, not the filter
               const isWaiting = conv.attendance_status === 'waiting';
               const isAttending = conv.attendance_status === 'attending';
               const isFinished = conv.attendance_status === 'finished';
               const connColor = getConnectionColor(conv.connection_id, connections);
-              
+              const metaWindow = getMetaWindowInfo(conv);
+
               const conversationContent = (
                 <div
                   className={cn(
                     "flex items-start gap-3 p-4 cursor-pointer transition-colors hover:bg-accent/50 group relative",
-                    selectedId === conv.id && "bg-accent"
+                    selectedId === conv.id && "bg-accent",
+                    selectedId !== conv.id && metaWindow?.state === 'expired' && "bg-red-500/10",
+                    selectedId !== conv.id && metaWindow?.state === 'critical' && "bg-orange-500/10",
+                    selectedId !== conv.id && metaWindow?.state === 'warning' && "bg-amber-500/10"
                   )}
                   style={connColor ? { borderLeft: `3px solid ${connColor}` } : undefined}
+                  onClick={() => onSelect(conv)}
                 >
                   {/* Avatar with profile picture */}
                   <Avatar 
@@ -727,12 +1029,37 @@ export function ConversationList({
                     </AvatarFallback>
                   </Avatar>
 
-                  {/* Content */}
-                  <div className="flex-1 min-w-0" onClick={() => onSelect(conv)}>
+                   {/* Content - improved z-index and click area */}
+                   <div className="flex-1 min-w-0 relative" onClick={() => onSelect(conv)}>
+                     <div className="absolute -inset-y-4 -inset-x-4 cursor-pointer z-0" onClick={() => onSelect(conv)} />
+                    <div className="relative z-10 flex flex-col gap-0.5">
                     <div className="flex items-start justify-between gap-2">
                       <span className="font-medium truncate flex-1 min-w-0 flex items-center gap-1">
                         {conv.is_pinned && <Pin className="h-3 w-3 text-primary flex-shrink-0" />}
                         {conv.is_favorite && <Star className="h-3 w-3 text-yellow-500 fill-yellow-500 flex-shrink-0" />}
+                        {conv.is_muted && <BellOff className="h-3 w-3 text-muted-foreground flex-shrink-0" />}
+                         {(conv.automation_active || conv.active_flow) && (
+                           <Tooltip>
+                             <TooltipTrigger asChild>
+                               <Zap className={cn("h-3 w-3 flex-shrink-0 fill-current", conv.active_flow ? "text-blue-500" : "text-purple-500 animate-pulse")} />
+                             </TooltipTrigger>
+                             <TooltipContent side="right" className="max-w-[250px]">
+                               {conv.active_flow ? (
+                                 <div className="space-y-1">
+                                   <p className="font-semibold text-xs flex items-center gap-1">
+                                     <Zap className="h-3 w-3" /> Fluxo: {conv.active_flow.flow_name}
+                                   </p>
+                                   <p className="text-[10px] opacity-90">Etapa: {conv.active_flow.node_name || 'Início'}</p>
+                                   {conv.active_flow.wait_reply_expires_at && (
+                                     <p className="text-[10px] text-blue-400 font-medium">Aguardando resposta do contato</p>
+                                   )}
+                                 </div>
+                               ) : (
+                                 <p>Automação ativa aguardando resposta</p>
+                               )}
+                             </TooltipContent>
+                           </Tooltip>
+                         )}
                         {conv.is_group 
                           ? (conv.group_name || 'Grupo sem nome')
                           : (conv.contact_name || conv.contact_phone || 'Desconhecido')}
@@ -769,6 +1096,25 @@ export function ConversationList({
 
                     {/* Tags and Department row */}
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                      {/* Meta 24h reply-window countdown */}
+                      {metaWindow && (
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[10px] px-1.5 py-0 gap-1",
+                            metaWindow.state === 'expired' && "border-red-500/50 text-red-600 dark:text-red-400 bg-red-500/10",
+                            metaWindow.state === 'critical' && "border-orange-500/50 text-orange-600 dark:text-orange-400 bg-orange-500/10",
+                            metaWindow.state === 'warning' && "border-amber-500/50 text-amber-600 dark:text-amber-400 bg-amber-500/10"
+                          )}
+                          title={metaWindow.state === 'expired'
+                            ? "Janela de 24h da Meta fechada - só é possível responder enviando um template novamente"
+                            : `Janela de 24h da Meta fecha em ${Math.floor(metaWindow.hoursRemaining)}h - depois disso só é possível responder com template`}
+                        >
+                          <Clock className="h-2.5 w-2.5" />
+                          {metaWindow.state === 'expired' ? 'Janela expirada' : `${Math.floor(metaWindow.hoursRemaining)}h p/ expirar`}
+                        </Badge>
+                      )}
+
                       {/* Department badge */}
                       {conv.department_name && (() => {
                         const deptColor = allDepartments.find(d => d.id === conv.department_id)?.color || '#6b7280';
@@ -789,7 +1135,7 @@ export function ConversationList({
                       })()}
                       
                       {/* Tags */}
-                      {conv.tags.slice(0, 2).map(tag => (
+                      {(Array.isArray(conv.tags) ? conv.tags : []).slice(0, 2).map(tag => (
                         <Badge
                           key={tag.id}
                           variant="outline"
@@ -799,7 +1145,7 @@ export function ConversationList({
                           {tag.name}
                         </Badge>
                       ))}
-                      {conv.tags.length > 2 && (
+                      {(Array.isArray(conv.tags) ? conv.tags : []).length > 2 && (
                         <span className="text-[10px] text-muted-foreground">
                           +{conv.tags.length - 2}
                         </span>
@@ -809,7 +1155,13 @@ export function ConversationList({
                     {/* Connection name, Assigned user, and Unread count */}
                     <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                       {/* Connection name - prominent when multiple connections */}
-                      {conv.connection_name && connections && connections.length > 1 && (
+                      {(conv.connection_provider === 'instagram' || conv.connection_provider === 'messenger') && (
+                        <Badge variant="outline" className={`text-[10px] px-1.5 py-0 gap-0.5 ${conv.connection_provider === 'instagram' ? 'border-pink-400 text-pink-600 bg-pink-50 dark:bg-pink-950/30' : 'border-blue-400 text-blue-600 bg-blue-50 dark:bg-blue-950/30'}`}>
+                          {conv.connection_provider === 'instagram' ? <Instagram className="h-2.5 w-2.5" /> : <Facebook className="h-2.5 w-2.5" />}
+                          {conv.connection_provider === 'instagram' ? 'Direct' : 'Messenger'}
+                        </Badge>
+                      )}
+                      {conv.connection_name && connections && connections.length > 1 && conv.connection_provider !== 'instagram' && conv.connection_provider !== 'messenger' && (
                         <Badge 
                           variant="outline" 
                           className="text-[10px] px-1.5 py-0 gap-0.5"
@@ -837,7 +1189,7 @@ export function ConversationList({
                       )}
 
                       {/* Muted indicator */}
-                      {isConversationMuted(conv.id) && (
+                      {(isConversationMuted(conv.id) || isGroupMuted(conv.is_group, conv.id)) && (
                         <BellOff className="h-3 w-3 text-muted-foreground" />
                       )}
 
@@ -848,46 +1200,58 @@ export function ConversationList({
                         </Badge>
                       )}
                     </div>
-
-                    {/* Accept button for waiting conversations - only show on desktop */}
-                    {!isMobile && isWaiting && onAcceptConversation && (
-                      <Button
-                        size="sm"
-                        variant="default"
-                        className="h-6 px-2 text-[10px] mt-2 max-w-full truncate"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onAcceptConversation(conv.id);
-                        }}
-                      >
-                        <CheckCircle className="h-3 w-3 mr-1 flex-shrink-0" />
-                        <span className="truncate">Aceitar</span>
-                      </Button>
-                    )}
-
-                    {/* Reopen button for finished conversations - only show on desktop */}
-                    {!isMobile && isFinished && onReopenConversation && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-6 px-2 text-[10px] mt-2 max-w-full truncate text-blue-600 border-blue-300"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onReopenConversation(conv.id);
-                        }}
-                      >
-                        <RotateCcw className="h-3 w-3 mr-1 flex-shrink-0" />
-                        <span className="truncate">Reabrir</span>
-                      </Button>
-                    )}
-
-                    {/* Swipe hint for mobile */}
-                    {isMobile && (isWaiting || isAttending || isFinished) && (
-                      <p className="text-[9px] text-muted-foreground mt-1.5 italic">
-                        {isWaiting ? '→ Deslize para aceitar' : isFinished ? '→ Deslize para reabrir' : '→ Deslize para liberar/finalizar'}
-                      </p>
-                    )}
+                    </div>
                   </div>
+
+                  {/* Accept button - visible for waiting conversations */}
+                  {isWaiting && onAcceptConversation && (
+                    <Button
+                      variant="default"
+                      size="sm"
+                      className="h-7 px-2 text-xs bg-green-600 hover:bg-green-700 text-white flex-shrink-0 gap-1"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onAcceptConversation(conv.id);
+                      }}
+                    >
+                      <CheckCircle className="h-3.5 w-3.5" />
+                      Aceitar
+                    </Button>
+                  )}
+
+                  {/* Finish button - visible for attending conversations */}
+                  {isAttending && onFinishConversation && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-xs flex-shrink-0 gap-1 text-muted-foreground hover:bg-green-50 hover:text-green-600 hover:border-green-200"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        console.log('Clicking Finish button for:', conv.id);
+                        onFinishConversation(conv.id);
+                      }}
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      Finalizar
+                    </Button>
+                  )}
+
+                  {/* Reopen button - standalone on mobile too, since the "..." actions
+                      dropdown below (which also has this action) is desktop-only */}
+                  {isFinished && onReopenConversation && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-xs flex-shrink-0 gap-1 text-blue-600 border-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReopenConversation(conv.id);
+                      }}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Reabrir
+                    </Button>
+                  )}
 
                   {/* Actions dropdown - desktop only */}
                   {!isMobile && (
@@ -896,13 +1260,35 @@ export function ConversationList({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-8 w-8 opacity-0 group-hover:opacity-100 flex-shrink-0"
+                          className="h-7 w-7 flex-shrink-0 opacity-60 hover:opacity-100"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <MoreVertical className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
+                        {isWaiting && onAcceptConversation && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAcceptConversation(conv.id);
+                            }}
+                          >
+                            <CheckCircle className="h-4 w-4 mr-2 text-green-500" />
+                            Aceitar conversa
+                          </DropdownMenuItem>
+                        )}
+                        {isFinished && onReopenConversation && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onReopenConversation(conv.id);
+                            }}
+                          >
+                            <RotateCcw className="h-4 w-4 mr-2 text-blue-500" />
+                            Reabrir conversa
+                          </DropdownMenuItem>
+                        )}
                         {onPinConversation && (
                           <DropdownMenuItem
                             onClick={(e) => {
@@ -923,6 +1309,31 @@ export function ConversationList({
                           >
                             <Star className={cn("h-4 w-4 mr-2", conv.is_favorite && "text-yellow-500 fill-yellow-500")} />
                             {conv.is_favorite ? 'Remover favorito' : 'Favoritar'}
+                          </DropdownMenuItem>
+                        )}
+                        {onMuteConversation && !(conv.is_group && notifSettings.muteGroups) && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMuteConversation(conv.id, !conv.is_muted);
+                            }}
+                          >
+                            <BellOff className={cn("h-4 w-4 mr-2", conv.is_muted && "text-muted-foreground")} />
+                            {conv.is_muted ? 'Reativar notificações' : 'Silenciar notificações'}
+                          </DropdownMenuItem>
+                        )}
+                        {conv.is_group && notifSettings.muteGroups && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleGroupAllowed(conv.id);
+                            }}
+                          >
+                            {(notifSettings.allowedGroups || []).includes(conv.id) ? (
+                              <><BellOff className="h-4 w-4 mr-2 text-muted-foreground" />Silenciar este grupo</>
+                            ) : (
+                              <><Bell className="h-4 w-4 mr-2" />Reativar notificações</>
+                            )}
                           </DropdownMenuItem>
                         )}
                         {isAdmin && (
@@ -967,6 +1378,28 @@ export function ConversationList({
 
               return <div key={conv.id}>{conversationContent}</div>;
             })}
+            
+            {/* Load More Button */}
+            {hasMore && (
+              <div className="p-4 flex justify-center">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={onLoadMore}
+                  disabled={loadingMore}
+                  className="text-primary hover:text-primary hover:bg-primary/10"
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      Carregando mais...
+                    </>
+                  ) : (
+                    "Carregar mais conversas"
+                  )}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </ScrollArea>

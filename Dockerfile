@@ -20,8 +20,12 @@ RUN npm run build
 # Production stage
 FROM nginx:alpine
 
-# Copy custom nginx config
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Endereço do backend deste ambiente. Para outro ambiente (ex.: teste), defina BACKEND_URL
+# nas variáveis do serviço; o padrão é a produção, que assim não precisa de configuração nova.
+ENV BACKEND_URL=https://ayratech-anatriello-backend.isyhhh.easypanel.host
+# Na partida, o nginx troca só esta variável; $uri, $host etc. ficam como estão
+ENV NGINX_ENVSUBST_FILTER=BACKEND_URL
+COPY nginx.conf /etc/nginx/templates/default.conf.template
 
 # Copy built assets from build stage
 COPY --from=build /app/dist /usr/share/nginx/html

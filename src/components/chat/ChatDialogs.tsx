@@ -88,9 +88,9 @@ export function TransferDialog({ open, onOpenChange, conversation, team, availab
       }
 
       setLoadingAgents(true);
-      api<Array<{ id: string; name: string; is_active: boolean }>>('/api/ai-agents', { auth: true })
+      api<Array<{ id: string; name: string; is_active: boolean; agent_mode?: string }>>('/api/ai-agents', { auth: true })
         .then(data => {
-          const active = (data || []).filter(a => a.is_active);
+          const active = (data || []).filter((a: any) => a.is_active && ((a as any).agent_mode || 'standard') === 'standard');
           setTransferAgents(active);
           if (active.length === 0) setAgentsError("Nenhum agente IA ativo encontrado");
         })
@@ -380,7 +380,7 @@ interface SyncDialogProps {
 }
 
 export function SyncDialog({ open, onOpenChange, onSync, syncing }: SyncDialogProps) {
-  const [days, setDays] = useState("7");
+  const [days, setDays] = useState("30");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -469,7 +469,7 @@ export function EditContactDialog({ open, onOpenChange, conversation }: EditCont
     if (open) {
       setName(conversation?.contact_name || conversation?.contact_phone || '');
     }
-  }, [open, conversation]);
+  }, [open, conversation?.id, conversation?.contact_phone]);
 
   const handleSave = async () => {
     if (!conversation || !name.trim()) return;
@@ -486,6 +486,15 @@ export function EditContactDialog({ open, onOpenChange, conversation }: EditCont
       toast.success('Contato salvo com sucesso');
       onOpenChange(false);
       window.dispatchEvent(new CustomEvent('refresh-conversations'));
+      // Forçar atualização local para evitar que o nome antigo permaneça no estado do componente pai
+      if (conversation) {
+        window.dispatchEvent(new CustomEvent('update-conversation-local', { 
+          detail: { 
+            id: conversation.id, 
+            contact_name: name.trim() 
+          } 
+        }));
+      }
     } catch (error: any) {
       toast.error(error.message || 'Erro ao salvar contato');
     } finally {

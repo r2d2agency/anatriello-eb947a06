@@ -59,9 +59,45 @@ function paramTypes(params) {
   });
 }
 
-const dbConfig = parseConnectionString(process.env.DATABASE_URL);
+const rawUrl = process.env.DATABASE_URL || '';
+const parsed = parseConnectionString(rawUrl);
+
+// SSL:
+// - PGSSL=disable força sem SSL; PGSSL=require força com SSL (aceita certificado próprio)
+// - sem PGSSL, vale o sslmode da DATABASE_URL; sem sslmode, conecta SEM SSL
+//   (é como a Anatriello sempre rodou na rede interna do EasyPanel)
+const pgSsl = String(process.env.PGSSL || '').toLowerCase();
+if (pgSsl === 'disable') {
+  parsed.ssl = false;
+} else if (pgSsl === 'require') {
+  parsed.ssl = { rejectUnauthorized: false };
+}
+
+const dbConfig = {
+  ...parsed,
+  max: Number(process.env.PG_POOL_MAX || 20),
+  idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
+  connectionTimeoutMillis: Number(process.env.PG_CONNECTION_TIMEOUT_MS || 15000),
+  statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 300000),
+  query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 300000),
+  keepAlive: true,
+};
+
+logInfo('db.config_resolved', {
+  ssl: parsed.ssl ? 'relaxed' : 'disabled',
+  has_database_url: Boolean(rawUrl),
+});
 
 export const pool = new Pool(dbConfig);
+
+pool.on('error', (err) => {
+  logError('db.pool_error', err);
+});
+
+// Auto-healing: reconnect if connection is lost
+pool.on('connect', () => {
+  logInfo('db.client_connected');
+});
 
 export async function query(text, params) {
   const startedAt = Date.now();

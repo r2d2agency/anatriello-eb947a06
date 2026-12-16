@@ -2,6 +2,7 @@ import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { log, logError } from '../logger.js';
+import { callAI } from '../lib/ai-caller.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -12,32 +13,278 @@ async function getUserOrg(userId) {
     `SELECT om.organization_id, om.role 
      FROM organization_members om 
      WHERE om.user_id = $1 
+     ORDER BY CASE om.role
+       WHEN 'owner' THEN 1
+       WHEN 'admin' THEN 2
+       WHEN 'manager' THEN 3
+       WHEN 'agent' THEN 4
+       ELSE 5
+     END, om.created_at ASC
      LIMIT 1`,
     [userId]
   );
   return result.rows[0];
 }
 
-// Helper: Get AI config from organization or agent
-async function getAIConfig(organizationId) {
-  // First try to get from a configured AI agent
-  const agentResult = await query(`
-    SELECT ai_provider, ai_model, ai_api_key
-    FROM ai_agents 
-    WHERE organization_id = $1 AND is_active = true AND ai_api_key IS NOT NULL
-    LIMIT 1
-  `, [organizationId]);
+async function getConnectionOrgId(connectionId) {
+  if (!connectionId) return null;
+  const result = await query(
+    `SELECT organization_id FROM connections WHERE id = $1 LIMIT 1`,
+    [connectionId]
+  ).catch(() => ({ rows: [] }));
+  return result.rows[0]?.organization_id || null;
+}
 
-  if (agentResult.rows[0]) {
-    return agentResult.rows[0];
+function normalizeProvider(provider) {
+  const value = String(provider || '').trim().toLowerCase();
+  return ['openai', 'gemini', 'openrouter'].includes(value) ? value : null;
+}
+
+function defaultModel(provider) {
+  if (provider === 'openai') return 'gpt-4o-mini';
+  if (provider === 'openrouter') return 'openai/gpt-4o-mini';
+  return 'gemini-2.5-flash';
+}
+
+function cleanAIKey(value) {
+  const key = String(value || '').trim();
+  if (!key || key === '***' || key.startsWith('••')) return null;
+  return key;
+}
+
+function hasUsableApiKey(value) {
+  return Boolean(cleanAIKey(value));
+}
+
+function inferProviderFromKey(apiKey, fallbackProvider = null) {
+  const key = String(apiKey || '').trim();
+  if (key.startsWith('sk-or-')) return 'openrouter';
+  if (key.startsWith('AIza')) return 'gemini';
+  if (key.startsWith('sk-')) return 'openai';
+  return normalizeProvider(fallbackProvider) || 'gemini';
+}
+
+function modelMatchesProvider(provider, model) {
+  const value = String(model || '').trim().toLowerCase();
+  if (!value) return false;
+  if (provider === 'gemini') return value.startsWith('gemini-');
+  if (provider === 'openrouter') return value.includes('/');
+  if (provider === 'openai') return !value.includes('/') && !value.startsWith('gemini-');
+  return false;
+}
+
+function resolveModel(provider, model) {
+  return modelMatchesProvider(provider, model) ? String(model).trim() : defaultModel(provider);
+}
+
+function envKeyForProvider(provider) {
+  if (provider === 'openai') return cleanAIKey(process.env.OPENAI_API_KEY);
+  if (provider === 'openrouter') return cleanAIKey(process.env.OPENROUTER_API_KEY);
+  if (provider === 'gemini') return cleanAIKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
+  return null;
+}
+
+function buildAIConfig(row, fallbackApiKey = null) {
+  const apiKey = cleanAIKey(row?.ai_api_key) || cleanAIKey(fallbackApiKey);
+  if (!apiKey) return null;
+  const provider = normalizeProvider(row?.ai_provider) || inferProviderFromKey(apiKey);
+  return {
+    ai_provider: provider,
+    ai_model: resolveModel(provider, row?.ai_model),
+    ai_api_key: apiKey,
+  };
+}
+
+function pickLegacyAIConfig(row, preferredProvider = null, preferredModel = null) {
+  if (!row) return null;
+
+  const providerPriority = [
+    normalizeProvider(preferredProvider),
+    normalizeProvider(row.ai_provider),
+    normalizeProvider(row.provider),
+    normalizeProvider(row.default_provider),
+    'gemini',
+    'openrouter',
+    'openai',
+  ].filter(Boolean);
+
+  const keyAliases = {
+    openai: ['openai_api_key', 'openai_key', 'OPENAI_API_KEY'],
+    gemini: ['gemini_api_key', 'google_api_key', 'gemini_key', 'GOOGLE_API_KEY', 'GEMINI_API_KEY'],
+    openrouter: ['openrouter_api_key', 'openrouter_key', 'OPENROUTER_API_KEY'],
+  };
+
+  for (const provider of [...new Set(providerPriority)]) {
+    const apiKey = (keyAliases[provider] || []).map((field) => cleanAIKey(row[field])).find(Boolean);
+    if (!apiKey) continue;
+    return {
+      ai_provider: provider,
+      ai_model: resolveModel(provider, row[`${provider}_model`] || row.ai_model || row.model || preferredModel),
+      ai_api_key: apiKey,
+    };
   }
 
-  // Fallback to organization settings if available
-  const orgResult = await query(`
-    SELECT ai_api_key, ai_provider, ai_model FROM organizations WHERE id = $1
-  `, [organizationId]);
+  return null;
+}
 
-  return orgResult.rows[0] || null;
+// Helper: Get AI config from organization or agent
+async function getAIConfig(organizationId, connectionId = null) {
+  let orgFallbackKey = null;
+  let preferredProvider = null;
+  let preferredModel = null;
+  const connectionOrgId = await getConnectionOrgId(connectionId);
+  const orgIds = [...new Set([connectionOrgId, organizationId].filter(Boolean))];
+
+  // 1) Preferred: organization-level AI provider (set in Settings)
+  for (const orgId of orgIds) {
+    try {
+      const orgResult = await query(
+        `SELECT ai_provider, ai_model, ai_api_key
+           FROM organizations
+          WHERE id = $1`,
+        [orgId]
+      );
+      const org = orgResult.rows[0];
+      preferredProvider = normalizeProvider(org?.ai_provider) || preferredProvider;
+      preferredModel = org?.ai_model || preferredModel;
+      orgFallbackKey = cleanAIKey(org?.ai_api_key) || orgFallbackKey;
+
+      const orgConfig = buildAIConfig(org);
+      if (orgConfig) {
+        return orgConfig;
+      }
+    } catch (e) { /* org may lack columns on legacy installs */ }
+  }
+
+  // 1b) Legacy/global organization AI config used by older settings screens.
+  for (const orgId of orgIds) {
+    try {
+      const legacyResult = await query(
+        `SELECT *
+           FROM organization_ai_config
+          WHERE organization_id = $1
+          LIMIT 1`,
+        [orgId]
+      );
+      const legacyConfig = pickLegacyAIConfig(legacyResult.rows[0], preferredProvider, preferredModel);
+      if (legacyConfig) {
+        orgFallbackKey = legacyConfig.ai_api_key;
+        preferredProvider = legacyConfig.ai_provider;
+        preferredModel = legacyConfig.ai_model;
+        return legacyConfig;
+      }
+    } catch (e) { /* legacy table may not exist */ }
+  }
+
+  // 2) Fallback: active local AutoResponse/AI agent from the organization.
+  // Agents may keep provider/model locally while using the organization/provider key.
+  try {
+    const agentResult = await query(
+      `SELECT a.ai_provider::text AS ai_provider, a.ai_model, a.ai_api_key,
+              a.organization_id AS agent_organization_id
+         FROM ai_agents a
+         LEFT JOIN ai_agent_autoreply_config arc ON arc.agent_id = a.id
+         LEFT JOIN ai_agent_connections ac ON ac.agent_id = a.id
+        WHERE a.organization_id = ANY($1::uuid[])
+          AND a.is_active = true
+           AND (COALESCE(a.agent_mode, 'standard') = 'autoreply' OR arc.id IS NOT NULL OR ac.id IS NOT NULL)
+           AND ($2::uuid IS NULL
+               OR arc.id IS NULL
+               OR COALESCE(cardinality(arc.connection_ids), 0) = 0
+                OR $2::uuid = ANY(arc.connection_ids)
+                OR ac.connection_id = $2::uuid)
+        ORDER BY
+           CASE WHEN ac.connection_id = $2::uuid THEN 0 ELSE 1 END,
+          CASE WHEN arc.is_active = true THEN 0 ELSE 1 END,
+          CASE WHEN NULLIF(BTRIM(a.ai_api_key), '') IS NOT NULL THEN 0 ELSE 1 END,
+          a.updated_at DESC NULLS LAST,
+          a.created_at DESC
+        LIMIT 1`,
+      [orgIds, connectionId]
+    );
+    const agent = agentResult.rows[0];
+    let fallbackKey = orgFallbackKey;
+    if (!fallbackKey && agent?.agent_organization_id && agent.agent_organization_id !== organizationId) {
+      const agentOrg = await query(
+        `SELECT ai_provider, ai_model, ai_api_key FROM organizations WHERE id = $1 LIMIT 1`,
+        [agent.agent_organization_id]
+      ).catch(() => ({ rows: [] }));
+      fallbackKey = cleanAIKey(agentOrg.rows[0]?.ai_api_key);
+      preferredProvider = normalizeProvider(agentOrg.rows[0]?.ai_provider) || preferredProvider;
+      preferredModel = agentOrg.rows[0]?.ai_model || preferredModel;
+
+      if (!fallbackKey) {
+        const legacyAgentOrg = await query(
+          `SELECT * FROM organization_ai_config WHERE organization_id = $1 LIMIT 1`,
+          [agent.agent_organization_id]
+        ).catch(() => ({ rows: [] }));
+        const legacyAgentConfig = pickLegacyAIConfig(legacyAgentOrg.rows[0], preferredProvider, preferredModel);
+        fallbackKey = legacyAgentConfig?.ai_api_key || null;
+        preferredProvider = legacyAgentConfig?.ai_provider || preferredProvider;
+        preferredModel = legacyAgentConfig?.ai_model || preferredModel;
+      }
+    }
+    const agentProvider = normalizeProvider(agent?.ai_provider) || preferredProvider;
+    const agentConfig = buildAIConfig(
+      { ...agent, ai_provider: agentProvider || agent?.ai_provider },
+      fallbackKey || envKeyForProvider(agentProvider)
+    );
+    if (agentConfig) return agentConfig;
+  } catch (e) {
+    try {
+      const agentResult = await query(
+        `SELECT ai_provider::text AS ai_provider, ai_model, ai_api_key
+           FROM ai_agents
+          WHERE organization_id = ANY($1::uuid[])
+            AND is_active = true
+             AND COALESCE(agent_mode, 'standard') = 'autoreply'
+          ORDER BY
+            CASE WHEN NULLIF(BTRIM(ai_api_key), '') IS NOT NULL THEN 0 ELSE 1 END,
+            updated_at DESC NULLS LAST,
+            created_at DESC
+          LIMIT 1`,
+        [orgIds]
+      );
+      const agent = agentResult.rows[0];
+      const agentProvider = normalizeProvider(agent?.ai_provider) || preferredProvider;
+      const agentConfig = buildAIConfig(
+        { ...agent, ai_provider: agentProvider || agent?.ai_provider },
+        orgFallbackKey || envKeyForProvider(agentProvider)
+      );
+      if (agentConfig) return agentConfig;
+    } catch (fallbackError) { /* table may not exist */ }
+  }
+
+  // 3) Fallback: active global agent activation with client key
+  for (const orgId of orgIds) {
+    try {
+      const globalResult = await query(
+        `SELECT ga.ai_provider, ga.ai_model,
+                COALESCE(NULLIF(BTRIM(act.client_ai_api_key), ''), NULLIF(BTRIM(ga.ai_api_key), '')) AS ai_api_key
+           FROM global_agent_activations act
+           JOIN global_ai_agents ga ON ga.id = act.global_agent_id
+          WHERE act.organization_id = $1
+            AND act.is_active = true
+            AND ($2::uuid IS NULL OR act.connection_id = $2::uuid)
+          ORDER BY CASE WHEN act.connection_id = $2::uuid THEN 0 ELSE 1 END,
+                   act.updated_at DESC NULLS LAST,
+                   act.created_at DESC
+          LIMIT 1`,
+        [orgId, connectionId]
+      );
+      const globalAgent = globalResult.rows[0];
+      const globalConfig = buildAIConfig(globalAgent, orgFallbackKey || envKeyForProvider(normalizeProvider(globalAgent?.ai_provider)));
+      if (globalConfig) return globalConfig;
+    } catch (e) { /* table may not exist */ }
+  }
+
+  // 4) Last resort: org/provider selected but key is provided by deploy environment.
+  const envKey = envKeyForProvider(preferredProvider);
+  if (preferredProvider && hasUsableApiKey(envKey)) {
+    return buildAIConfig({ ai_provider: preferredProvider, ai_model: preferredModel, ai_api_key: envKey });
+  }
+
+  return null;
 }
 
 // Helper: Call AI API to generate summary
@@ -72,59 +319,21 @@ Regras:
   const userPrompt = `Analise esta conversa:\n\n${conversationText}`;
 
   try {
-    let response;
-    
-    if (provider === 'openai') {
-      response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model: model || 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          temperature: 0.3,
-          max_tokens: 800,
-          response_format: { type: 'json_object' }
-        })
-      });
-    } else if (provider === 'gemini') {
-      response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model || 'gemini-1.5-flash'}:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }]
-          }],
-          generationConfig: {
-            temperature: 0.3,
-            maxOutputTokens: 800,
-            responseMimeType: 'application/json'
-          }
-        })
-      });
-    } else {
-      throw new Error(`Provider ${provider} não suportado`);
-    }
+    const normalizedProvider = normalizeProvider(provider);
+    if (!normalizedProvider) throw new Error(`Provider ${provider} não suportado`);
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`AI API error: ${response.status} - ${errorText}`);
-    }
+    const result = await callAI(
+      { provider: normalizedProvider, model: model || defaultModel(normalizedProvider), apiKey },
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ],
+      { temperature: 0.3, maxTokens: 800, responseFormat: { type: 'json_object' } }
+    );
 
-    const data = await response.json();
     const processingTime = Date.now() - startTime;
-    
-    let content;
-    if (provider === 'openai') {
-      content = data.choices?.[0]?.message?.content;
-    } else if (provider === 'gemini') {
-      content = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    }
+
+    const content = result.content?.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
 
     if (!content) {
       throw new Error('No content in AI response');
@@ -183,32 +392,55 @@ router.post('/:conversationId/generate', async (req, res) => {
 
     const { conversationId } = req.params;
 
-    // Check conversation exists and belongs to org
+    // Check conversation exists. Allow if it has no connection (CRM-provisioned)
+    // OR if its connection belongs to the user's organization.
     const convCheck = await query(`
-      SELECT c.id, c.connection_id, conn.organization_id
+      SELECT c.id, c.connection_id, conn.organization_id AS conn_org
       FROM conversations c
-      JOIN connections conn ON conn.id = c.connection_id
-      WHERE c.id = $1 AND conn.organization_id = $2
-    `, [conversationId, org.organization_id]);
+      LEFT JOIN connections conn ON conn.id = c.connection_id
+      WHERE c.id = $1
+    `, [conversationId]);
 
     if (!convCheck.rows[0]) {
       return res.status(404).json({ error: 'Conversa não encontrada' });
     }
+    // Não bloqueia por org da conexão: conexões podem ser compartilhadas
+    // entre orgs (connection_members) ou a conversa pode ter sido transferida.
+    // O INSERT abaixo escopa o resumo pela org do usuário autenticado.
 
     // Get AI configuration
-    const aiConfig = await getAIConfig(org.organization_id);
+    const aiConfig = await getAIConfig(org.organization_id, convCheck.rows[0].connection_id);
     if (!aiConfig?.ai_api_key) {
-      return res.status(400).json({ error: 'Nenhum agente de IA configurado com API key' });
+      log('warn', 'conversation_summary.no_ai_config', {
+        conversation_id: conversationId,
+        user_org_id: org.organization_id,
+        connection_id: convCheck.rows[0].connection_id,
+        connection_org_id: convCheck.rows[0].conn_org,
+      });
+      return res.status(400).json({
+        error: 'Nenhuma chave de IA encontrada para esta conversa',
+        details: 'Verifique se a Configuração de IA da organização dona da conexão ou o agente Auto-Resposta ativo possui API key válida.',
+      });
     }
 
-    // Get conversation messages (limit to last 100 for performance)
-    const messagesResult = await query(`
-      SELECT content, from_me, message_type, created_at
-      FROM chat_messages
-      WHERE conversation_id = $1
-      ORDER BY created_at ASC
-      LIMIT 100
-    `, [conversationId]);
+    // Optional time window (?days=N). Default: all messages (capped at 200).
+    const daysParam = parseInt(req.query.days, 10);
+    const useWindow = Number.isFinite(daysParam) && daysParam > 0;
+    const messagesResult = await query(
+      useWindow
+        ? `SELECT content, from_me, message_type, created_at
+             FROM chat_messages
+             WHERE conversation_id = $1
+               AND created_at >= NOW() - ($2 || ' days')::interval
+             ORDER BY created_at ASC
+             LIMIT 200`
+        : `SELECT content, from_me, message_type, created_at
+             FROM chat_messages
+             WHERE conversation_id = $1
+             ORDER BY created_at ASC
+             LIMIT 200`,
+      useWindow ? [conversationId, String(daysParam)] : [conversationId]
+    );
 
     if (messagesResult.rows.length === 0) {
       return res.status(400).json({ error: 'Conversa sem mensagens' });
@@ -245,13 +477,40 @@ router.post('/:conversationId/generate', async (req, res) => {
         updated_at = NOW()
       RETURNING *
     `, [
-      conversationId, org.organization_id, aiResult.summary, 
+      conversationId, org.organization_id, `📝 Resumo IA: ${aiResult.summary}`, 
       JSON.stringify(aiResult.key_points), aiResult.sentiment,
       JSON.stringify(aiResult.topics), JSON.stringify(aiResult.action_items),
       aiResult.resolution, messagesResult.rows.length, 'ai_agent',
       aiConfig.ai_provider, aiConfig.ai_model, aiResult.processing_time_ms,
       req.userId
     ]);
+
+    // Also link this summary to associated CRM deals as a note
+    try {
+      const contactResult = await query(
+        `SELECT contact_phone FROM conversations WHERE id = $1`,
+        [conversationId]
+      );
+      const phone = contactResult.rows[0]?.contact_phone;
+      if (phone) {
+        const dealsResult = await query(
+          `SELECT d.id FROM crm_deals d
+           JOIN crm_deal_contacts dc ON dc.deal_id = d.id
+           JOIN contacts c ON c.id = dc.contact_id
+           WHERE c.phone = $1 AND d.status = 'open'`,
+          [phone]
+        );
+        for (const deal of dealsResult.rows) {
+          await query(
+            `INSERT INTO crm_deal_history (deal_id, user_id, action, notes)
+             VALUES ($1, $2, 'note', $3)`,
+            [deal.id, req.userId, `📝 Resumo IA: ${aiResult.summary}`]
+          );
+        }
+      }
+    } catch (e) {
+      logError('Error linking auto-summary to CRM:', e);
+    }
 
     // Update conversation with quick-access fields
     await query(`
@@ -279,9 +538,9 @@ router.post('/:conversationId/finish-with-summary', async (req, res) => {
     const convCheck = await query(`
       SELECT c.id, c.connection_id, conn.organization_id
       FROM conversations c
-      JOIN connections conn ON conn.id = c.connection_id
-      WHERE c.id = $1 AND conn.organization_id = $2
-    `, [conversationId, org.organization_id]);
+      LEFT JOIN connections conn ON conn.id = c.connection_id
+      WHERE c.id = $1
+    `, [conversationId]);
 
     if (!convCheck.rows[0]) {
       return res.status(404).json({ error: 'Conversa não encontrada' });
@@ -297,11 +556,11 @@ router.post('/:conversationId/finish-with-summary', async (req, res) => {
     // Try to generate summary (non-blocking)
     let summary = null;
     try {
-      const aiConfig = await getAIConfig(org.organization_id);
+      const aiConfig = await getAIConfig(org.organization_id, convCheck.rows[0].connection_id);
       
       if (aiConfig?.ai_api_key) {
         const messagesResult = await query(`
-          SELECT content, direction, message_type, created_at
+          SELECT content, from_me, message_type, created_at
           FROM chat_messages
           WHERE conversation_id = $1
           ORDER BY created_at ASC

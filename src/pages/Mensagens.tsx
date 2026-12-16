@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { MainLayout } from "@/components/layout/MainLayout";
+import { HelpInfo } from "@/components/HelpInfo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -40,6 +41,7 @@ import { SortableMessageItem } from "@/components/mensagens/SortableMessageItem"
 import { AddMessageButton } from "@/components/mensagens/AddMessageButton";
 import { MessagePreview } from "@/components/mensagens/MessagePreview";
 import { useMessages, MessageTemplate } from "@/hooks/use-messages";
+import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -55,9 +57,19 @@ const Mensagens = () => {
     { id: crypto.randomUUID(), type: "text", content: "" },
   ]);
   const [previewName, setPreviewName] = useState("João");
+  const [hasUazapi, setHasUazapi] = useState(false);
 
   useEffect(() => {
     loadMessages();
+    // Detecta se a organização tem alguma conexão UAZAPI para liberar recursos interativos
+    (async () => {
+      try {
+        const conns = await api<any[]>("/api/connections");
+        setHasUazapi(Array.isArray(conns) && conns.some((c) => String(c?.provider || "").toLowerCase() === "uazapi"));
+      } catch {
+        setHasUazapi(false);
+      }
+    })();
   }, []);
 
   const loadMessages = async () => {
@@ -202,10 +214,34 @@ const Mensagens = () => {
         </div>
 
         <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList>
-            <TabsTrigger value="list">Mensagens Salvas</TabsTrigger>
-            <TabsTrigger value="create">{editingId ? "Editar" : "Criar"} Mensagem</TabsTrigger>
-          </TabsList>
+          <div className="flex items-center gap-2">
+            <TabsList>
+              <TabsTrigger value="list">Mensagens Salvas</TabsTrigger>
+              <TabsTrigger value="create">{editingId ? "Editar" : "Criar"} Mensagem</TabsTrigger>
+            </TabsList>
+            {activeTab === "list" ? (
+              <HelpInfo
+                title="Mensagens salvas"
+                steps={[
+                  "Aqui ficam os modelos de mensagem prontos para usar nas campanhas de disparo.",
+                  "Use os botões de cada mensagem para ver, editar ou excluir.",
+                  "Para enviar, vá em Campanhas, crie uma campanha e escolha a mensagem salva.",
+                ]}
+                tip="Resposta pronta no chat (digitando /atalho) fica em Respostas Rápidas. Mensagens automáticas em sequência ficam em Sequências."
+              />
+            ) : (
+              <HelpInfo
+                title="Criar mensagem"
+                steps={[
+                  "Dê um nome fácil de achar, por exemplo \"Boas-vindas\" ou \"Promoção dezembro\".",
+                  "Monte a mensagem com texto, imagem, vídeo, áudio ou documento. Dá para juntar várias partes e arrastar para mudar a ordem.",
+                  "Use o botão de variável para inserir o nome do contato ({{nome}}).",
+                  "Confira a prévia ao lado e salve. Ela passa a aparecer em \"Mensagens Salvas\".",
+                ]}
+                tip="Mensagem com o nome da pessoa parece menos disparo em massa e tem mais resposta."
+              />
+            )}
+          </div>
 
           <TabsContent value="list" className="space-y-4 mt-6">
             {loading && messages.length === 0 ? (
@@ -359,7 +395,7 @@ const Mensagens = () => {
                       </SortableContext>
                     </DndContext>
 
-                    <AddMessageButton onAdd={addMessageItem} />
+                    <AddMessageButton onAdd={addMessageItem} isUazapi={hasUazapi} />
                   </div>
 
                   <Button 

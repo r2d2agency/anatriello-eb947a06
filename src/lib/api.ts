@@ -27,7 +27,9 @@ const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 const MAX_GET_RETRIES = 2;
 const ERROR_LOG_COOLDOWN_MS = 15000;
 const AUTH_EVENT_COOLDOWN_MS = 3000;
+const REQUEST_TIMEOUT_MS = 120000;
 const lastErrorLogByKey = new Map<string, number>();
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
 let lastAuthEventAt = 0;
 const LIVE_ROUTES_ENDPOINT = '/api/merch/routes/live';
 const LIVE_ROUTES_COOLDOWN_MS = 10 * 60 * 1000;
@@ -161,6 +163,10 @@ interface ApiOptions {
   headers?: Record<string, string>;
   silent?: boolean;
   fallbackToOtherBases?: boolean;
+  timeoutMs?: number;
+  retryCount?: number;
+  /** Mesmo efeito de fallbackToOtherBases (nome usado nas telas de Atendimento/CRM) */
+  allowBaseFallback?: boolean;
 }
 
 const getScopedAuthToken = (endpoint: string) => {
@@ -243,8 +249,18 @@ const notifyAuthInvalid = (endpoint?: string) => {
 };
 
 
-export const api = async <T>(endpoint: string, options: ApiOptions = {}): Promise<T> => {
-  const { method = 'GET', body, auth = true, headers: customHeaders, silent = false, fallbackToOtherBases = true } = options;
+const executeApiRequest = async <T>(endpoint: string, options: ApiOptions = {}): Promise<T> => {
+  const {
+    method = 'GET',
+    body,
+    auth = true,
+    headers: customHeaders,
+    silent = false,
+    fallbackToOtherBases = options.allowBaseFallback ?? true,
+    timeoutMs,
+    retryCount,
+  } = options;
+  const effectiveTimeout = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : REQUEST_TIMEOUT_MS;
 
   const normalizedEndpoint = normalizeEndpoint(endpoint);
   const endpointResilience = getResilienceConfig(normalizedEndpoint);
@@ -271,7 +287,7 @@ export const api = async <T>(endpoint: string, options: ApiOptions = {}): Promis
   }
 
   const baseCandidates = getBaseCandidates(normalizedEndpoint);
-  const retries = method === 'GET' ? endpointResilience?.maxRetries ?? MAX_GET_RETRIES : 0;
+  const retries = method === 'GET' ? Math.max(0, retryCount ?? endpointResilience?.maxRetries ?? MAX_GET_RETRIES) : 0;
   let lastError: Error | null = null;
 
   for (let baseIndex = 0; baseIndex < baseCandidates.length; baseIndex++) {
@@ -279,11 +295,14 @@ export const api = async <T>(endpoint: string, options: ApiOptions = {}): Promis
     const url = buildUrl(base, normalizedEndpoint);
 
     for (let attempt = 0; attempt <= retries; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
       try {
         const response = await fetch(url, {
           method,
           headers,
           body: body ? JSON.stringify(body) : undefined,
+          signal: controller.signal,
         });
 
         const contentType = response.headers.get('content-type') || '';
@@ -377,12 +396,27 @@ export const api = async <T>(endpoint: string, options: ApiOptions = {}): Promis
           throw requestError;
         }
 
+        // Resposta 200 com a página do site no lugar de JSON: a rota não existe nesse endereço
+        // (acontece no fallback para o próprio site). Nunca entregar isso à tela como se fosse dado.
+        if (normalizedEndpoint.startsWith('/api/') && typeof data?.raw === 'string' && /^\s*<(!doctype|html)/i.test(data.raw)) {
+          if (baseIndex < baseCandidates.length - 1) {
+            lastError = lastError || new Error('Resposta inválida do servidor');
+            break;
+          }
+          const invalid = (lastError || new Error('Resposta inválida do servidor')) as Error & { status?: number };
+          invalid.status = invalid.status ?? 502;
+          throw invalid;
+        }
+
         if (response.status >= 502 && response.status <= 504 && isBrowser && !endpoint.includes('/auth/login')) {
           window.location.href = '/maintenance';
         }
 
         return data as T;
-      } catch (error: any) {
+      } catch (caught: any) {
+        const error = caught?.name === 'AbortError'
+          ? new Error('Tempo limite excedido ao conectar com a API') as any
+          : caught;
         if (typeof error?.status === 'number') {
           if (error.status === 401 && auth) {
             notifyAuthInvalid(normalizedEndpoint);
@@ -426,12 +460,30 @@ export const api = async <T>(endpoint: string, options: ApiOptions = {}): Promis
         }
 
         throw error;
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
   }
 
   if (lastError) throw lastError;
   throw new Error('Falha inesperada na requisição');
+};
+
+// Duas telas pedindo o mesmo GET ao mesmo tempo compartilham uma única chamada
+export const api = <T>(endpoint: string, options: ApiOptions = {}): Promise<T> => {
+  if ((options.method || 'GET') !== 'GET') return executeApiRequest<T>(endpoint, options);
+
+  const token = options.auth === false ? 'public' : getScopedAuthToken(normalizeEndpoint(endpoint)) || '';
+  const key = [endpoint, token, JSON.stringify(options.headers || {}), options.silent ? 's' : '', options.timeoutMs ?? ''].join('|');
+  const existing = inFlightGetRequests.get(key);
+  if (existing) return existing as Promise<T>;
+
+  const request = executeApiRequest<T>(endpoint, options).finally(() => {
+    if (inFlightGetRequests.get(key) === request) inFlightGetRequests.delete(key);
+  });
+  inFlightGetRequests.set(key, request);
+  return request;
 };
 
 // Auth helpers

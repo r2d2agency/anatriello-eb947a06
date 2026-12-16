@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { MainLayout } from '@/components/layout/MainLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -10,14 +10,16 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { useGlobalAgents, GlobalAgentForClient, GlobalAgentActivation, ScheduleWindow } from '@/hooks/use-global-agents';
+import { useAIAgents } from '@/hooks/use-ai-agents';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
-import { Bot, Clock, Plug, Plus, Trash2, Settings, Loader2, Calendar, Key, MessageSquare, Send, Mic, Image, Brain, Sparkles, FileText, User } from 'lucide-react';
+ import { Bot, Clock, Plug, Plus, Trash2, Settings, Loader2, Calendar, Key, MessageSquare, Send, Mic, Image, Brain, Sparkles, FileText, User, Scissors, RefreshCw, Package, Users, CreditCard, Save } from 'lucide-react';
 
 const DAYS_OF_WEEK = [
   { value: 0, label: 'Dom' },
@@ -125,7 +127,9 @@ type ActivationSettings = {
   customName: string;
   voiceTone: string;
   voiceGender: 'female' | 'male';
-  selectedModel: string;
+   selectedModel: string;
+   appbarberApiKey: string;
+   appbarberEstablishmentCode: string;
 };
 
 const extractActivationSettings = (activation?: GlobalAgentActivation | null): ActivationSettings => {
@@ -148,7 +152,9 @@ const extractActivationSettings = (activation?: GlobalAgentActivation | null): A
     customName: normalizedFields._custom_name || '',
     voiceTone: TONE_OPTIONS.some((option) => option.value === tone) ? tone : 'professional',
     voiceGender: gender === 'male' ? 'male' : 'female',
-    selectedModel: normalizedFields._selected_model || '',
+     selectedModel: normalizedFields._selected_model || '',
+     appbarberApiKey: normalizedFields._appbarber_api_key || '',
+     appbarberEstablishmentCode: normalizedFields._appbarber_establishment_code || '',
   };
 };
 
@@ -172,7 +178,9 @@ export default function AgentesIACliente() {
   const [customName, setCustomName] = useState('');
   const [voiceTone, setVoiceTone] = useState('professional');
   const [voiceGender, setVoiceGender] = useState<'female' | 'male'>('female');
-  const [selectedModel, setSelectedModel] = useState('');
+   const [selectedModel, setSelectedModel] = useState('');
+   const [appbarberApiKey, setAppbarberApiKey] = useState('');
+   const [appbarberEstablishmentCode, setAppbarberEstablishmentCode] = useState('');
   const [saving, setSaving] = useState(false);
   const [showTestSettings, setShowTestSettings] = useState(false);
   // Test chat state
@@ -199,7 +207,7 @@ export default function AgentesIACliente() {
     const [agentsData, modelsData, orgScopedConns, assignedConns, orgDirectConns] = await Promise.all([
       getAvailableAgents(),
       getAIModels(),
-      api<Connection[]>('/api/connections?scope=organization', { auth: true }).catch(() => []),
+      api<Connection[]>('/api/connections', { auth: true }).catch(() => []),
       api<Connection[]>('/api/connections', { auth: true }).catch(() => []),
       user?.organization_id
         ? api<Connection[]>(`/api/organizations/${user.organization_id}/connections`, { auth: true }).catch(() => [])
@@ -253,8 +261,10 @@ export default function AgentesIACliente() {
     setClientAiApiKey(activation?.client_ai_api_key ? '***' : '');
     setCustomName(settings.customName);
     setVoiceTone(settings.voiceTone);
-    setVoiceGender(settings.voiceGender);
-    setSelectedModel(settings.selectedModel || agent.ai_model || '');
+     setVoiceGender(settings.voiceGender);
+     setSelectedModel(settings.selectedModel || agent.ai_model || '');
+     setAppbarberApiKey(settings.appbarberApiKey || agent.appbarber_api_key || '');
+     setAppbarberEstablishmentCode(settings.appbarberEstablishmentCode || agent.appbarber_establishment_code || '');
     // Reset test messages for inline test tab
     setTestMessages([{
       id: 'welcome',
@@ -303,8 +313,10 @@ export default function AgentesIACliente() {
       const normalizedSelectedModel = selectedModel?.trim();
       const customFieldPayload: Record<string, string> = {
         ...customFieldValues,
-        _voice_tone: voiceTone,
-        _voice_gender: voiceGender,
+         _voice_tone: voiceTone,
+         _voice_gender: voiceGender,
+         _appbarber_api_key: appbarberApiKey,
+         _appbarber_establishment_code: appbarberEstablishmentCode,
       };
 
       if (normalizedCustomName) customFieldPayload._custom_name = normalizedCustomName;
@@ -430,14 +442,18 @@ export default function AgentesIACliente() {
       const history = testMessages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
       const personalization = buildPersonalizationPrompt();
       const fullPromptAdditions = [promptAdditions, personalization].filter(Boolean).join('\n\n');
+      const normalizedApiKey = clientAiApiKey.trim();
+      const keepingMaskedApiKey = normalizedApiKey === '***' || normalizedApiKey.startsWith('••');
       
       const result = await testAgent(agentData.id, {
         message: userMsg.content,
         history,
-        client_ai_api_key: clientAiApiKey || undefined,
+        client_ai_api_key: keepingMaskedApiKey ? undefined : (normalizedApiKey || undefined),
         custom_name: customName || undefined,
         prompt_additions: fullPromptAdditions || undefined,
         selected_model: selectedModel || undefined,
+        activation_id: selectedActivation?.id || undefined,
+        connection_id: selectedConnection || selectedActivation?.connection_id || undefined,
       });
       setTestMessages(prev => [...prev, {
         id: `a-${Date.now()}`,
@@ -812,11 +828,65 @@ export default function AgentesIACliente() {
                   <Key className="h-3.5 w-3.5" />
                   API Key
                 </TabsTrigger>
-                <TabsTrigger value="test" className="gap-1 text-xs">
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  Testar
-                </TabsTrigger>
+                 <TabsTrigger value="test" className="gap-1 text-xs">
+                   <MessageSquare className="h-3.5 w-3.5" />
+                   Testar
+                 </TabsTrigger>
+                 {selectedAgent?.capabilities?.includes('appbarber') && (
+                   <TabsTrigger value="appbarber" className="gap-1 text-xs">
+                     <Scissors className="h-3.5 w-3.5" />
+                     AppBarber
+                   </TabsTrigger>
+                 )}
               </TabsList>
+                 {/* AppBarber Tab */}
+                 <TabsContent value="appbarber" className="m-0 space-y-4">
+                   <div className="space-y-4">
+                     <div className="flex items-center gap-2">
+                       <Scissors className="h-4 w-4 text-primary" />
+                       <h4 className="font-medium text-sm">Integração AppBarber</h4>
+                     </div>
+                     <p className="text-xs text-muted-foreground">
+                       Configure suas credenciais do AppBarber para habilitar agendamentos automáticos.
+                     </p>
+ 
+                     <div className="space-y-3">
+                       <div className="space-y-1.5">
+                         <Label className="text-xs font-medium">API Key</Label>
+                         <Input
+                           type="password"
+                           placeholder="Sua API Key do AppBarber"
+                           value={appbarberApiKey}
+                           onChange={(e) => setAppbarberApiKey(e.target.value)}
+                           className="text-sm"
+                         />
+                       </div>
+                       <div className="space-y-1.5">
+                         <Label className="text-xs font-medium">Código do Estabelecimento</Label>
+                         <Input
+                           placeholder="Código do seu estabelecimento"
+                           value={appbarberEstablishmentCode}
+                           onChange={(e) => setAppbarberEstablishmentCode(e.target.value)}
+                           className="text-sm"
+                         />
+                       </div>
+                     </div>
+ 
+                      {selectedActivation ? (
+                        <AppBarberActivationSection 
+                          activationId={selectedActivation.id} 
+                          credentials={{
+                            appbarber_api_key: appbarberApiKey,
+                            appbarber_establishment_code: appbarberEstablishmentCode
+                          }}
+                        />
+                      ) : (
+                        <p className="text-xs text-amber-500 bg-amber-50 p-2 rounded border border-amber-200">
+                          ⚠️ Ative o agente primeiro para gerenciar serviços e profissionais.
+                        </p>
+                      )}
+                   </div>
+                 </TabsContent>
 
               <div className="flex-1 overflow-y-auto mt-4 space-y-4">
                 {/* Connection Tab */}
@@ -1027,19 +1097,19 @@ export default function AgentesIACliente() {
                   </div>
                   {renderTestChat()}
                 </TabsContent>
-              </div>
-            </Tabs>
-
-            <DialogFooter className="shrink-0 pt-4 border-t">
-              <Button variant="outline" onClick={() => setConfigDialogOpen(false)}>Cancelar</Button>
-              <Button onClick={handleSave} disabled={saving}>
-                {saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-                {selectedActivation ? 'Salvar' : 'Ativar Agente'}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-
+             </div>
+           </Tabs>
+ 
+           <DialogFooter className="shrink-0 pt-4 border-t">
+             <Button variant="outline" onClick={() => setConfigDialogOpen(false)}>Cancelar</Button>
+             <Button onClick={handleSave} disabled={saving}>
+               {saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+               {selectedActivation ? 'Salvar' : 'Ativar Agente'}
+             </Button>
+           </DialogFooter>
+         </DialogContent>
+       </Dialog>
+ 
         {/* Standalone Test Chat Dialog - Clean chat-first interface */}
         <Dialog open={testDialogOpen} onOpenChange={setTestDialogOpen}>
           <DialogContent className="sm:max-w-2xl h-[85vh] flex flex-col p-0" aria-describedby="test-dialog-desc">
@@ -1234,5 +1304,181 @@ export default function AgentesIACliente() {
         </Dialog>
       </div>
     </MainLayout>
+  );
+}
+
+function AppBarberActivationSection({ activationId, credentials }: { activationId: string; credentials: { appbarber_api_key: string; appbarber_establishment_code: string } }) {
+  const { 
+    getAppBarberServices, 
+    syncAppBarberServices, 
+    saveAppBarberService,
+    getAppBarberProfessionals, 
+    syncAppBarberProfessionals,
+    saveAppBarberProfessional
+  } = useAIAgents();
+  const [services, setServices] = useState<any[]>([]);
+  const [professionals, setProfessionals] = useState<any[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [toggling, setToggling] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    const [s, p] = await Promise.all([
+      getAppBarberServices(activationId),
+      getAppBarberProfessionals(activationId)
+    ]);
+    setServices(s);
+    setProfessionals(p);
+  }, [activationId, getAppBarberServices, getAppBarberProfessionals]);
+
+  useEffect(() => { loadData(); }, [loadData]);
+
+  const handleSyncServices = async () => {
+    setSyncing(true);
+    try {
+      await syncAppBarberServices(activationId, { ...credentials, type: 1 });
+      toast.success('Serviços sincronizados');
+      loadData();
+    } catch (err: any) { toast.error(err.message); }
+    finally { setSyncing(false); }
+  };
+
+  const handleSyncProfessionals = async () => {
+    setSyncing(true);
+    try {
+      await syncAppBarberProfessionals(activationId, credentials);
+      toast.success('Profissionais sincronizados');
+      loadData();
+    } catch (err: any) { toast.error(err.message); }
+    finally { setSyncing(false); }
+  };
+
+  const handleToggleService = async (service: any) => {
+    setToggling(`service-${service.id}`);
+    try {
+      await saveAppBarberService(activationId, {
+        ...service,
+        is_active: !service.is_active
+      });
+      loadData();
+    } catch (err: any) { toast.error(err.message); }
+    finally { setToggling(null); }
+  };
+
+  const handleToggleProfessional = async (prof: any) => {
+    setToggling(`prof-${prof.id}`);
+    try {
+      await saveAppBarberProfessional(activationId, {
+        ...prof,
+        is_active: !prof.is_active
+      });
+      loadData();
+    } catch (err: any) { toast.error(err.message); }
+    finally { setToggling(null); }
+  };
+
+  return (
+    <div className="space-y-6 border-t pt-4">
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Package className="h-4 w-4 text-primary" />
+            <h4 className="font-medium text-sm">Serviços e Produtos Local ({services.length})</h4>
+          </div>
+          <Button size="sm" variant="outline" onClick={handleSyncServices} disabled={syncing}>
+            <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? 'animate-spin' : ''}`} /> Sincronizar
+          </Button>
+        </div>
+
+        <div className="border rounded-md overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/50">
+                <TableHead className="text-xs">Código</TableHead>
+                <TableHead className="text-xs">Descrição</TableHead>
+                <TableHead className="text-xs">Valor</TableHead>
+                <TableHead className="text-xs text-right">Ativo</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {services.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-4">
+                    Nenhum serviço sincronizado.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                services.map(s => (
+                  <TableRow key={s.id} className="text-xs">
+                    <TableCell className="font-mono">{s.service_code}</TableCell>
+                    <TableCell className="font-medium">{s.service_description}</TableCell>
+                    <TableCell>R$ {parseFloat(s.service_value || 0).toFixed(2)}</TableCell>
+                    <TableCell className="text-right">
+                      <Switch 
+                        checked={s.is_active} 
+                        disabled={toggling === `service-${s.id}`}
+                        onCheckedChange={() => handleToggleService(s)}
+                      />
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      </div>
+
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-primary" />
+            <h4 className="font-medium text-sm">Profissionais ({professionals.length})</h4>
+          </div>
+          <Button size="sm" variant="outline" onClick={handleSyncProfessionals} disabled={syncing}>
+            <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? 'animate-spin' : ''}`} /> Sincronizar
+          </Button>
+        </div>
+
+        <div className="border rounded-md overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/50">
+                <TableHead className="text-xs">Código</TableHead>
+                <TableHead className="text-xs">Nome</TableHead>
+                <TableHead className="text-xs">Apelido</TableHead>
+                <TableHead className="text-xs text-right">Ativo</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {professionals.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-4">
+                    Nenhum profissional sincronizado.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                professionals.map(p => (
+                  <TableRow key={p.id} className="text-xs">
+                    <TableCell className="font-mono">{p.employee_code}</TableCell>
+                    <TableCell className="font-medium">{p.employee_name}</TableCell>
+                    <TableCell>{p.employee_nickname || '-'}</TableCell>
+                    <TableCell className="text-right">
+                      <Switch 
+                        checked={p.is_active} 
+                        disabled={toggling === `prof-${p.id}`}
+                        onCheckedChange={() => handleToggleProfessional(p)}
+                      />
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      </div>
+      
+      <p className="text-[10px] text-muted-foreground italic">
+        * A IA usará apenas os itens marcados como ativos para responder clientes e realizar agendamentos.
+      </p>
+    </div>
   );
 }

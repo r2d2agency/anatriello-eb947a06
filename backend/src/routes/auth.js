@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query } from '../db.js';
+import { getUserConnections } from '../lib/user-connections.js';
 
 const router = Router();
 
@@ -143,7 +144,7 @@ router.post('/register', async (req, res) => {
 
     // Fetch role and modules like login does, so the frontend has full context
     const orgRoleResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
@@ -165,7 +166,25 @@ router.post('/register', async (req, res) => {
       scheduled_messages: true, chatbots: true, chat: true, crm: true, rh: true
     };
 
-    res.status(201).json({ 
+    let pagePermissions = null;
+    const templateId = orgRoleResult.rows[0]?.permission_template_id;
+    if (templateId) {
+      try {
+        const templateResult = await query(
+          `SELECT permissions FROM permission_templates
+           WHERE id = $1 AND organization_id = $2`,
+          [templateId, organizationId]
+        );
+        const permissions = templateResult.rows[0]?.permissions;
+        if (permissions && typeof permissions === 'object' && !Array.isArray(permissions)) {
+          pagePermissions = permissions;
+        }
+      } catch (e) {
+        // Permission templates may not exist in older installations.
+      }
+    }
+
+    res.status(201).json({
       user: {
         id: user.id,
         email: user.email,
@@ -173,8 +192,9 @@ router.post('/register', async (req, res) => {
         role,
         organization_id: organizationId,
         modules_enabled: finalModules,
-      }, 
-      token 
+        page_permissions: pagePermissions,
+      },
+      token
     });
   } catch (error) {
     console.error('Register error:', error);
@@ -227,7 +247,7 @@ router.post('/login', async (req, res) => {
 
     // Get role and organization info
     const orgResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
@@ -269,6 +289,23 @@ router.post('/login', async (req, res) => {
       modulesEnabled = orgResult.rows[0]?.modules_enabled || allModulesEnabled;
     }
 
+    // Load the same page permissions used by /auth/me so the menu does not
+    // change after the first session refresh.
+    let pagePermissions = null;
+    const templateId = orgResult.rows[0]?.permission_template_id;
+    if (templateId) {
+      // O login nunca pode cair por causa do modelo de permissões
+      const templateResult = await query(
+        `SELECT permissions FROM permission_templates
+         WHERE id = $1 AND organization_id = $2`,
+        [templateId, organizationId]
+      ).catch(() => ({ rows: [] }));
+      const permissions = templateResult.rows[0]?.permissions;
+      if (permissions && typeof permissions === 'object' && !Array.isArray(permissions)) {
+        pagePermissions = permissions;
+      }
+    }
+
     // Generate token
     const token = jwt.sign(
       { userId: user.id, email: user.email },
@@ -279,11 +316,7 @@ router.post('/login', async (req, res) => {
     // Check if user has any connections assigned
     let hasConnections = false;
     try {
-      const connResult = await query(
-        `SELECT 1 FROM connection_members WHERE user_id = $1 LIMIT 1`,
-        [user.id]
-      );
-      if (connResult.rows.length > 0) {
+      if ((await getUserConnections(user.id)).length > 0) {
         hasConnections = true;
       } else {
         const directConn = await query(
@@ -317,6 +350,7 @@ router.post('/login', async (req, res) => {
         organization_id: organizationId,
         modules_enabled: modulesEnabled,
         has_connections: hasConnections,
+        page_permissions: pagePermissions,
         must_change_password: !!user.must_change_password,
         account_type: user.account_type || 'standard',
         timeclock_kiosk: user.timeclock_kiosk === true,
@@ -325,7 +359,15 @@ router.post('/login', async (req, res) => {
     });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({ error: 'Erro ao fazer login' });
+    const dbCodes = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', '28P01', '3D000'];
+    if (dbCodes.includes(error?.code) || /SSL|does not support SSL|timeout expired/i.test(error?.message || '')) {
+      return res.status(503).json({
+        error: 'Banco de dados indisponível',
+        details: `${error.code || 'DB_ERROR'}: ${error.message}`,
+      });
+    }
+    res.status(500).json({ error: 'Erro ao fazer login', details: error?.message });
+
   }
 });
 
@@ -367,7 +409,7 @@ router.get('/me', async (req, res) => {
 
     // Role and organization info (multi-tenant)
     const orgResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled, om.permission_template_id
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
@@ -388,11 +430,13 @@ router.get('/me', async (req, res) => {
     if (templateId) {
       try {
         const tplResult = await query(
-          `SELECT permissions FROM permission_templates WHERE id = $1`,
-          [templateId]
+          `SELECT permissions FROM permission_templates
+           WHERE id = $1 AND organization_id = $2`,
+          [templateId, orgResult.rows[0]?.organization_id]
         );
-        if (tplResult.rows.length > 0) {
-          pagePermissions = tplResult.rows[0].permissions;
+        const permissions = tplResult.rows[0]?.permissions;
+        if (permissions && typeof permissions === 'object' && !Array.isArray(permissions)) {
+          pagePermissions = permissions;
         }
       } catch (e) {
         // table might not exist yet
@@ -429,11 +473,7 @@ router.get('/me', async (req, res) => {
     // Check if user has any connections assigned
     let hasConnections = false;
     try {
-      const connResult = await query(
-        `SELECT 1 FROM connection_members WHERE user_id = $1 LIMIT 1`,
-        [decoded.userId]
-      );
-      if (connResult.rows.length > 0) {
+      if ((await getUserConnections(decoded.userId)).length > 0) {
         hasConnections = true;
       } else {
         // Also check if user owns connections directly or has org-level access

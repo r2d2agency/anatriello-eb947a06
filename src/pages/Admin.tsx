@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { FileUploadInput } from '@/components/ui/file-upload-input';
 import { MainLayout } from '@/components/layout/MainLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { OrgSocialStorage } from '@/components/social/OrgSocialStorage';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -20,8 +21,9 @@ import { useAdminSettings } from '@/hooks/use-branding';
 import { useUpload } from '@/hooks/use-upload';
 import { BrandingTab } from '@/components/admin/BrandingTab';
 import { toast } from 'sonner';
-import { Shield, Building2, Users, Plus, Trash2, Loader2, Pencil, Crown, Image, Package, CalendarIcon, UserPlus, Eye, MessageSquare, Receipt, Wifi, Upload, Palette, Bot, Clock, Briefcase, Search, AlertTriangle, Mail, Sparkles, Key, Server, Lock } from 'lucide-react';
+import { Shield, Building2, Users, Plus, Trash2, Loader2, Pencil, Crown, Image, Package, CalendarIcon, UserPlus, Eye, MessageSquare, Receipt, Wifi, Upload, Palette, Bot, Clock, Briefcase, Search, AlertTriangle, Mail, Sparkles, Key, Server, Lock, Facebook } from 'lucide-react';
 import { WapiInstancesTab } from '@/components/admin/WapiInstancesTab';
+import { UazapiInstancesTab } from '@/components/admin/UazapiInstancesTab';
 import { GlobalAgentsTab } from '@/components/admin/GlobalAgentsTab';
 import { MerchImportTab } from '@/components/admin/MerchImportTab';
 import { api } from '@/lib/api';
@@ -29,6 +31,8 @@ import { useNavigate } from 'react-router-dom';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
+
+const AdminMetaSaas = lazy(() => import("./AdminMetaSaas"));
 
 interface UserOrganization {
   org_id: string;
@@ -71,6 +75,7 @@ interface Plan {
   has_projects: boolean;
   has_lead_gleego: boolean;
   has_doc_signatures: boolean;
+  has_supervisor?: boolean;
   doc_signatures_limit: number;
   price: number;
   billing_period: string;
@@ -91,6 +96,7 @@ interface Organization {
   plan_price?: number;
   expires_at: string | null;
   member_count?: number;
+  modules_enabled?: Record<string, boolean>;
   created_at: string;
 }
 
@@ -100,6 +106,7 @@ interface OrgMember {
   email: string;
   name: string;
   role: string;
+  permission_template_id?: string | null;
   created_at: string;
 }
 
@@ -110,6 +117,8 @@ export default function Admin() {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSuperadmin, setIsSuperadmin] = useState(false);
+  const [templates, setTemplates] = useState<any[]>([]);
+  const [editingOrgModules, setEditingOrgModules] = useState<Record<string, boolean>>({});
   
   // W-API token
   const [wapiToken, setWapiToken] = useState('');
@@ -187,6 +196,7 @@ export default function Admin() {
   const [newPlanGhost, setNewPlanGhost] = useState(false);
   const [newPlanProjects, setNewPlanProjects] = useState(false);
   const [newPlanLeadGleego, setNewPlanLeadGleego] = useState(false);
+  const [newPlanSupervisor, setNewPlanSupervisor] = useState(false);
   const [newPlanDocSignatures, setNewPlanDocSignatures] = useState(false);
   const [newPlanDocSignaturesLimit, setNewPlanDocSignaturesLimit] = useState('0');
   const [newPlanPeriod, setNewPlanPeriod] = useState('monthly');
@@ -365,6 +375,15 @@ export default function Admin() {
     loadWapiToken();
   };
 
+  const loadOrgTemplates = async (orgId: string) => {
+    try {
+      const tpls = await api<any[]>(`/api/organizations/${orgId}/permission-templates`);
+      setTemplates(tpls);
+    } catch {
+      setTemplates([]);
+    }
+  };
+
   // Reload users with search/filter
   const reloadUsers = async () => {
     setSearchingUsers(true);
@@ -444,6 +463,7 @@ export default function Admin() {
       has_ghost: newPlanGhost,
       has_projects: newPlanProjects,
       has_lead_gleego: newPlanLeadGleego,
+      has_supervisor: newPlanSupervisor,
       has_doc_signatures: newPlanDocSignatures,
       doc_signatures_limit: parseInt(newPlanDocSignaturesLimit) || 0,
       price: parseFloat(newPlanPrice) || 0,
@@ -486,6 +506,7 @@ export default function Admin() {
     setNewPlanGhost(false);
     setNewPlanProjects(false);
     setNewPlanLeadGleego(false);
+    setNewPlanSupervisor(false);
     setNewPlanDocSignatures(false);
     setNewPlanDocSignaturesLimit('0');
     setNewPlanPeriod('monthly');
@@ -611,7 +632,8 @@ export default function Admin() {
       name: editOrgName,
       logo_url: editOrgLogo || undefined,
       plan_id: editOrgPlan || undefined,
-      expires_at: editOrgExpires?.toISOString()
+      expires_at: editOrgExpires?.toISOString(),
+      modules_enabled: editingOrgModules
     });
 
     if (updated) {
@@ -640,6 +662,16 @@ export default function Admin() {
     setEditOrgLogo(org.logo_url || '');
     setEditOrgPlan(org.plan_id || '');
     setEditOrgExpires(org.expires_at ? new Date(org.expires_at) : undefined);
+    setEditingOrgModules(org.modules_enabled || {
+      campaigns: true,
+      billing: true,
+      groups: true,
+      scheduled_messages: true,
+      chatbots: true,
+      chat: true,
+      crm: true,
+      supervisor: false
+    });
     setEditOrgDialogOpen(true);
   };
 
@@ -655,6 +687,7 @@ export default function Admin() {
     setOrgMembers(result.members);
     setOrgLimits(result.limits);
     setLoadingMembers(false);
+    loadOrgTemplates(org.id);
   };
 
   const reloadMembers = async () => {
@@ -697,7 +730,7 @@ export default function Admin() {
   const handleUpdateRole = async (memberId: string, newRole: string) => {
     if (!selectedOrg) return;
     
-    const success = await updateMemberRole(selectedOrg.id, memberId, newRole);
+    const success = await updateMemberRole(selectedOrg.id, memberId, { role: newRole });
     if (success) {
       toast.success('Permissão atualizada!');
       await reloadMembers();
@@ -798,7 +831,7 @@ export default function Admin() {
         </div>
 
         <Tabs defaultValue="plans" className="space-y-6">
-          <TabsList className="grid w-full max-w-6xl grid-cols-9">
+          <TabsList className="grid w-full max-w-6xl grid-cols-3 md:grid-cols-9 h-auto">
             <TabsTrigger value="plans" className="flex items-center gap-2">
               <Package className="h-4 w-4" />
               Planos
@@ -849,6 +882,13 @@ export default function Admin() {
                 </Button>
               </CardContent>
             </Card>
+          </TabsContent>
+
+          {/* Plans Tab */}
+          <TabsContent value="meta-saas" className="space-y-4">
+            <Suspense fallback={<div className="flex justify-center py-10"><Loader2 className="animate-spin h-8 w-8 text-primary" /></div>}>
+              <AdminMetaSaas />
+            </Suspense>
           </TabsContent>
 
           {/* Plans Tab */}
@@ -1807,7 +1847,7 @@ export default function Admin() {
                           </TableCell>
                           <TableCell className="text-muted-foreground">{user.email}</TableCell>
                           <TableCell>
-                            {user.organizations && user.organizations.length > 0 ? (
+                            {Array.isArray(user.organizations) && user.organizations.length > 0 ? (
                               <div className="flex flex-wrap gap-1">
                                 {user.organizations.slice(0, 2).map((org, i) => (
                                   <Badge key={i} variant="secondary" className="text-xs">
@@ -1926,6 +1966,11 @@ export default function Admin() {
           {/* W-API Instances Tab */}
           <TabsContent value="wapi-instances" className="space-y-4">
             <WapiInstancesTab />
+          </TabsContent>
+
+          {/* UAZAPI Instances Tab */}
+          <TabsContent value="uazapi-instances" className="space-y-4">
+            <UazapiInstancesTab />
           </TabsContent>
 
           {/* Integrations Tab */}
@@ -2197,6 +2242,7 @@ export default function Admin() {
                 </Popover>
               </div>
             </div>
+            <OrgSocialStorage orgId={editingOrg?.id || null} />
             <div className="space-y-2">
               <Label>Logo</Label>
               <FileUploadInput
@@ -2215,6 +2261,48 @@ export default function Admin() {
                   />
                 </div>
               )}
+            </div>
+            
+            <div className="space-y-4">
+              <Label className="text-sm font-medium">Módulos Ativos (Substituição de Plano)</Label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[250px] overflow-y-auto pr-2">
+                <div className="flex items-center justify-between p-2 border rounded-md">
+                  <div className="flex flex-col">
+                    <span className="font-medium text-xs">Supervisor IA</span>
+                  </div>
+                  <Switch 
+                    checked={editingOrgModules?.supervisor || false}
+                    onCheckedChange={(checked) => setEditingOrgModules({...editingOrgModules, supervisor: checked})}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-2 border rounded-md">
+                  <div className="flex flex-col">
+                    <span className="font-medium text-xs">CRM</span>
+                  </div>
+                  <Switch 
+                    checked={editingOrgModules?.crm || false}
+                    onCheckedChange={(checked) => setEditingOrgModules({...editingOrgModules, crm: checked})}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-2 border rounded-md">
+                  <div className="flex flex-col">
+                    <span className="font-medium text-xs">Chatbots</span>
+                  </div>
+                  <Switch 
+                    checked={editingOrgModules?.chatbots || false}
+                    onCheckedChange={(checked) => setEditingOrgModules({...editingOrgModules, chatbots: checked})}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-2 border rounded-md">
+                  <div className="flex flex-col">
+                    <span className="font-medium text-xs">Campanhas</span>
+                  </div>
+                  <Switch 
+                    checked={editingOrgModules?.campaigns || false}
+                    onCheckedChange={(checked) => setEditingOrgModules({...editingOrgModules, campaigns: checked})}
+                  />
+                </div>
+              </div>
             </div>
           </div>
           <DialogFooter>
@@ -2437,6 +2525,14 @@ export default function Admin() {
                     onCheckedChange={(v) => setEditingPlan({ ...editingPlan!, has_doc_signatures: v })}
                   />
                 </div>
+                <div className="flex items-center justify-between rounded-lg border p-3">
+                  <Label htmlFor="edit-supervisor">Supervisor IA</Label>
+                  <Switch
+                    id="edit-supervisor"
+                    checked={editingPlan?.has_supervisor || false}
+                    onCheckedChange={(v) => setEditingPlan({ ...editingPlan!, has_supervisor: v })}
+                  />
+                </div>
                 {editingPlan?.has_doc_signatures && (
                   <div className="rounded-lg border p-3 ml-4">
                     <Label htmlFor="edit-doc-sig-limit" className="text-sm">Limite mensal de documentos</Label>
@@ -2653,6 +2749,7 @@ export default function Admin() {
                     <TableHead>Nome</TableHead>
                     <TableHead>Email</TableHead>
                     <TableHead>Permissão</TableHead>
+                    <TableHead>Template de Páginas</TableHead>
                     <TableHead className="w-[100px]">Ações</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -2666,13 +2763,44 @@ export default function Admin() {
                           value={member.role}
                           onValueChange={(value) => handleUpdateRole(member.id, value)}
                         >
-                          <SelectTrigger className="w-[140px]">
+                          <SelectTrigger className="w-[130px]">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="owner">Proprietário</SelectItem>
                             <SelectItem value="admin">Admin</SelectItem>
                             <SelectItem value="agent">Agente</SelectItem>
+                            <SelectItem value="supervisor">Supervisor IA</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </TableCell>
+                      <TableCell>
+                        <Select
+                          value={member.permission_template_id || 'none'}
+                          onValueChange={async (value) => {
+                            if (!selectedOrg) return;
+                            const success = await updateMemberRole(selectedOrg.id, member.id, { 
+                              permission_template_id: value === 'none' ? null : value 
+                            });
+                            if (success) {
+                              toast.success('Template de permissões atualizado!');
+                              await reloadMembers();
+                            }
+                          }}
+                        >
+                          <SelectTrigger className="w-[180px]">
+                            <SelectValue placeholder="Sem template" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="none">Nenhum (Padrão Role)</SelectItem>
+                            {templates.map(tpl => (
+                              <SelectItem key={tpl.id} value={tpl.id}>
+                                <div className="flex items-center gap-2">
+                                  <div className="w-2 h-2 rounded-full" style={{ backgroundColor: tpl.color }} />
+                                  {tpl.name}
+                                </div>
+                              </SelectItem>
+                            ))}
                           </SelectContent>
                         </Select>
                       </TableCell>

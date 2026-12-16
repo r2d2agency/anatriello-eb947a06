@@ -3,7 +3,8 @@ import { setRequestContext } from '../request-context.js';
 import { query } from '../db.js';
 
 export const authenticate = async (req, res, next) => {
-  const authHeader = req.headers.authorization;
+  // ?token= é usado pelo EventSource (SSE), que não permite enviar cabeçalhos.
+  const authHeader = req.headers.authorization || (req.query.token ? `Bearer ${req.query.token}` : null);
 
   if (!authHeader?.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Token não fornecido' });

@@ -21,12 +21,30 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   CheckCircle,
   Edit2,
@@ -39,16 +57,25 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Tag as TagIcon,
   Trash2,
   Upload,
   Users,
+  X,
   XCircle,
 } from "lucide-react";
+import { CreateTagDialog } from "@/components/chat/ChatDialogs";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { ExcelImportDialog } from "@/components/contatos/ExcelImportDialog";
+
+interface ContactTag {
+  id: string;
+  name: string;
+  color: string;
+}
 
 interface ChatContact {
   id: string;
@@ -58,6 +85,7 @@ interface ChatContact {
   connection_id: string;
   connection_name: string | null;
   has_conversation: boolean;
+  tags: ContactTag[];
   created_at: string | null;
 }
 
@@ -142,7 +170,13 @@ const ContatosChat = () => {
   const [selectedContactIds, setSelectedContactIds] = useState<Set<string>>(new Set());
   const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
   const [deletingBulk, setDeletingBulk] = useState(false);
-  
+  const [contactToDelete, setContactToDelete] = useState<ChatContact | null>(null);
+  const [deletingContact, setDeletingContact] = useState(false);
+
+  // Tags
+  const [allTags, setAllTags] = useState<ContactTag[]>([]);
+  const [showCreateTagDialog, setShowCreateTagDialog] = useState(false);
+
   // Pagination for chat contacts
   const [visibleCount, setVisibleCount] = useState(100);
 
@@ -172,17 +206,54 @@ const ContatosChat = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [contactsData, connectionsData] = await Promise.all([
+      const [contactsData, connectionsData, tagsData] = await Promise.all([
         api<ChatContact[]>("/api/chat/contacts"),
+        // Agora respeita os grupos de acesso ao não usar scope=organization
         api<Connection[]>("/api/connections"),
+        api<ContactTag[]>("/api/chat/tags"),
       ]);
       setChatContacts(contactsData);
       setConnections(connectionsData);
+      setAllTags(tagsData);
     } catch (error) {
       console.error("Error loading data:", error);
       toast.error("Erro ao carregar contatos");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleAddTagToContact = async (contactId: string, tagId: string) => {
+    try {
+      await api(`/api/chat/contacts/${contactId}/tags`, {
+        method: "POST",
+        body: { tag_id: tagId },
+      });
+      loadData();
+    } catch (err) {
+      toast.error("Erro ao adicionar tag");
+    }
+  };
+
+  const handleRemoveTagFromContact = async (contactId: string, tagId: string) => {
+    try {
+      await api(`/api/chat/contacts/${contactId}/tags/${tagId}`, { method: "DELETE" });
+      loadData();
+    } catch (err) {
+      toast.error("Erro ao remover tag");
+    }
+  };
+
+  const handleCreateTag = async (name: string, color: string) => {
+    try {
+      const newTag = await api<ContactTag>("/api/chat/tags", {
+        method: "POST",
+        body: { name, color },
+      });
+      setAllTags(prev => [...prev, newTag]);
+      toast.success("Tag criada");
+    } catch (err) {
+      toast.error("Erro ao criar tag");
     }
   };
 
@@ -495,16 +566,29 @@ const ContatosChat = () => {
     }
   };
 
-  // Delete contact from agenda
-  const handleDeleteChatContact = async (contactId: string) => {
-    if (!confirm("Tem certeza que deseja excluir este contato da agenda?")) return;
+  // Delete contact from agenda (opens confirmation dialog)
+  const handleDeleteChatContact = (contact: ChatContact) => {
+    setContactToDelete(contact);
+  };
 
+  // Confirm deletion of the contact (and its conversation, if any)
+  const confirmDeleteChatContact = async () => {
+    if (!contactToDelete) return;
+
+    setDeletingContact(true);
     try {
-      await api(`/api/chat/contacts/${contactId}`, { method: "DELETE" });
-      toast.success("Contato excluído da agenda");
+      await api(`/api/chat/contacts/${contactToDelete.id}`, { method: "DELETE" });
+      toast.success(
+        contactToDelete.has_conversation
+          ? "Contato e conversa excluídos com sucesso"
+          : "Contato excluído da agenda"
+      );
+      setContactToDelete(null);
       loadData();
     } catch (err) {
       toast.error("Erro ao excluir contato");
+    } finally {
+      setDeletingContact(false);
     }
   };
 
@@ -536,7 +620,7 @@ const ContatosChat = () => {
 
     setDeletingBulk(true);
     try {
-      const result = await api<{ success: boolean; deleted: number }>("/api/chat/contacts/bulk-delete", {
+      const result = await api<{ success: boolean; deleted: number; conversations_deleted?: number }>("/api/chat/contacts/bulk-delete", {
         method: "POST",
         body: { contact_ids: Array.from(selectedContactIds) },
       });
@@ -545,6 +629,10 @@ const ContatosChat = () => {
         toast.error("Nenhum contato foi excluído", {
           description: "Esses itens não estavam na agenda ou você não tem permissão.",
         });
+      } else if (result.conversations_deleted) {
+        toast.success(
+          `${result.deleted} contato(s) e ${result.conversations_deleted} conversa(s) excluído(s)`
+        );
       } else {
         toast.success(`${result.deleted} contato(s) excluído(s) da agenda`);
       }
@@ -801,12 +889,57 @@ const ContatosChat = () => {
                               <Phone className="h-3 w-3" />
                               <span>{contact.phone || "Sem telefone"}</span>
                             </div>
-                            <span className="text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded">
-                              {contact.connection_name || "Sem conexão"}
-                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                              <span className="text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded">
+                                {contact.connection_name || "Sem conexão"}
+                              </span>
+                              {(contact.tags || []).map(tag => (
+                                <Badge
+                                  key={tag.id}
+                                  variant="outline"
+                                  className="text-xs"
+                                  style={{ borderColor: tag.color, color: tag.color }}
+                                >
+                                  {tag.name}
+                                </Badge>
+                              ))}
+                            </div>
                           </div>
 
                           <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <Button variant="ghost" size="icon" title="Tags">
+                                  <TagIcon className="h-4 w-4" />
+                                </Button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="max-h-[60vh] overflow-y-auto">
+                                {allTags.filter(t => !(contact.tags || []).some(ct => ct.id === t.id)).map(tag => (
+                                  <DropdownMenuItem key={tag.id} onClick={() => handleAddTagToContact(contact.id, tag.id)}>
+                                    <div className="w-3 h-3 rounded-full mr-2 flex-shrink-0" style={{ backgroundColor: tag.color }} />
+                                    {tag.name}
+                                  </DropdownMenuItem>
+                                ))}
+                                {(contact.tags || []).length > 0 && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuLabel className="text-[10px] text-muted-foreground">Remover tag</DropdownMenuLabel>
+                                    {contact.tags.map(tag => (
+                                      <DropdownMenuItem key={tag.id} onClick={() => handleRemoveTagFromContact(contact.id, tag.id)}>
+                                        <div className="w-3 h-3 rounded-full mr-2 flex-shrink-0" style={{ backgroundColor: tag.color }} />
+                                        {tag.name}
+                                        <X className="h-3 w-3 ml-auto text-muted-foreground" />
+                                      </DropdownMenuItem>
+                                    ))}
+                                  </>
+                                )}
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem onClick={() => setShowCreateTagDialog(true)}>
+                                  <Plus className="h-4 w-4 mr-2" />
+                                  Nova tag
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
                             <Button
                               variant="ghost"
                               size="icon"
@@ -826,7 +959,7 @@ const ContatosChat = () => {
                             <Button
                               variant="ghost"
                               size="icon"
-                              onClick={() => handleDeleteChatContact(contact.id)}
+                              onClick={() => handleDeleteChatContact(contact)}
                               title="Excluir da agenda"
                               className="text-destructive hover:text-destructive"
                             >
@@ -906,44 +1039,121 @@ const ContatosChat = () => {
               </DialogContent>
             </Dialog>
 
+            {/* Single Delete Confirmation Dialog */}
+            <AlertDialog
+              open={!!contactToDelete}
+              onOpenChange={(open) => { if (!open && !deletingContact) setContactToDelete(null); }}
+            >
+              <AlertDialogContent
+                onEscapeKeyDown={(e) => { if (deletingContact) e.preventDefault(); }}
+              >
+                <AlertDialogHeader>
+                  <AlertDialogTitle>
+                    {deletingContact ? "Excluindo..." : "Excluir contato"}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription asChild>
+                    {deletingContact ? (
+                      <div className="flex flex-col items-center gap-3 py-6">
+                        <Loader2 className="h-8 w-8 animate-spin text-destructive" />
+                        <p className="text-center text-foreground">
+                          {contactToDelete?.has_conversation
+                            ? "Excluindo o contato e a conversa associada. Isso pode levar alguns instantes, aguarde..."
+                            : "Excluindo o contato. Aguarde..."}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p>
+                          Tem certeza que deseja excluir{" "}
+                          <strong>{contactToDelete?.name || contactToDelete?.phone || "este contato"}</strong> da agenda?
+                        </p>
+                        {contactToDelete?.has_conversation && (
+                          <p className="text-destructive font-medium">
+                            Este contato possui uma conversa ativa. A conversa e todo o histórico de mensagens também serão excluídos permanentemente.
+                          </p>
+                        )}
+                        <p>Esta ação não pode ser desfeita.</p>
+                      </div>
+                    )}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                {!deletingContact && (
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                    <AlertDialogAction
+                      onClick={(e) => { e.preventDefault(); confirmDeleteChatContact(); }}
+                      className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                    >
+                      Excluir
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                )}
+              </AlertDialogContent>
+            </AlertDialog>
+
             {/* Bulk Delete Confirmation Dialog */}
-            <Dialog open={showBulkDeleteDialog} onOpenChange={setShowBulkDeleteDialog}>
-              <DialogContent>
+            <Dialog
+              open={showBulkDeleteDialog}
+              onOpenChange={(open) => { if (!open && !deletingBulk) setShowBulkDeleteDialog(false); }}
+            >
+              <DialogContent
+                onEscapeKeyDown={(e) => { if (deletingBulk) e.preventDefault(); }}
+                onInteractOutside={(e) => { if (deletingBulk) e.preventDefault(); }}
+              >
                 <DialogHeader>
-                  <DialogTitle>Confirmar exclusão</DialogTitle>
-                  <DialogDescription>
-                    Tem certeza que deseja excluir {selectedContactIds.size} contato(s) da agenda?
-                    Esta ação não pode ser desfeita.
+                  <DialogTitle>
+                    {deletingBulk ? "Excluindo..." : "Confirmar exclusão"}
+                  </DialogTitle>
+                  <DialogDescription asChild>
+                    {deletingBulk ? (
+                      <div className="flex flex-col items-center gap-3 py-6">
+                        <Loader2 className="h-8 w-8 animate-spin text-destructive" />
+                        <p className="text-center text-foreground">
+                          Excluindo {selectedContactIds.size} contato(s) e as conversas associadas. Isso pode levar alguns instantes, aguarde...
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p>
+                          Tem certeza que deseja excluir {selectedContactIds.size} contato(s) da agenda?
+                        </p>
+                        {Array.from(selectedContactIds).some(
+                          id => chatContacts.find(c => c.id === id)?.has_conversation
+                        ) && (
+                          <p className="text-destructive font-medium">
+                            Alguns contatos selecionados possuem conversa ativa. As conversas e o histórico de mensagens também serão excluídos permanentemente.
+                          </p>
+                        )}
+                        <p>Esta ação não pode ser desfeita.</p>
+                      </div>
+                    )}
                   </DialogDescription>
                 </DialogHeader>
-                <DialogFooter className="gap-2 sm:gap-0">
-                  <Button 
-                    variant="outline" 
-                    onClick={() => setShowBulkDeleteDialog(false)}
-                    disabled={deletingBulk}
-                  >
-                    Cancelar
-                  </Button>
-                  <Button 
-                    variant="destructive" 
-                    onClick={handleBulkDelete}
-                    disabled={deletingBulk}
-                  >
-                    {deletingBulk ? (
-                      <>
-                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                        Excluindo...
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 className="h-4 w-4 mr-2" />
-                        Excluir {selectedContactIds.size} contato(s)
-                      </>
-                    )}
-                  </Button>
-                </DialogFooter>
+                {!deletingBulk && (
+                  <DialogFooter className="gap-2 sm:gap-0">
+                    <Button
+                      variant="outline"
+                      onClick={() => setShowBulkDeleteDialog(false)}
+                    >
+                      Cancelar
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onClick={handleBulkDelete}
+                    >
+                      <Trash2 className="h-4 w-4 mr-2" />
+                      Excluir {selectedContactIds.size} contato(s)
+                    </Button>
+                  </DialogFooter>
+                )}
               </DialogContent>
             </Dialog>
+
+            <CreateTagDialog
+              open={showCreateTagDialog}
+              onOpenChange={setShowCreateTagDialog}
+              onCreateTag={handleCreateTag}
+            />
           </TabsContent>
 
           {/* Contact Lists Tab */}

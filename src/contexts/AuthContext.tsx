@@ -17,6 +17,8 @@ interface ModulesEnabled {
   projects: boolean;
   lead_gleego: boolean;
   doc_signatures: boolean;
+  supervisor: boolean;
+  social_media?: boolean;
 }
 
 // Page-level permissions from permission templates
@@ -72,15 +74,23 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     projects: false,
     lead_gleego: false,
     doc_signatures: false,
+    supervisor: false,
+    social_media: false,
   };
 
   const refreshUser = async () => {
     const token = getAuthToken();
     if (token) {
       try {
-        const { user } = await authApi.getMe();
+        const { user: userData } = await authApi.getMe();
+        const user = userData as any;
         setUser(user);
-      } catch {
+        if (user.organization_id) {
+          sessionStorage.setItem('user_org_id', user.organization_id);
+        }
+      } catch (error) {
+        // Sem internet ou servidor reiniciando não encerra a sessão; só token recusado encerra
+        if ((error as { status?: number })?.status !== 401) return;
         clearAuthToken();
         sessionStorage.removeItem('user_org_id');
         setUser(null);
@@ -89,25 +99,48 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   };
 
   useEffect(() => {
+    let mounted = true;
     const checkAuth = async () => {
-      const token = getAuthToken();
-      if (token) {
-        try {
-          const { user: userData } = await authApi.getMe();
-          const u = userData as any;
-          setUser(u);
-          if (u.organization_id) {
-            sessionStorage.setItem('user_org_id', u.organization_id);
+      try {
+        const token = getAuthToken();
+        if (token) {
+          try {
+            const { user: userData } = await authApi.getMe();
+            if (!mounted) return;
+            const u = userData as any;
+            setUser(u);
+            if (u.organization_id) {
+              sessionStorage.setItem('user_org_id', u.organization_id);
+            }
+          } catch (error) {
+            // Servidor reiniciando ou sem internet não apaga o acesso salvo; só token recusado apaga
+            if ((error as { status?: number })?.status === 401) clearAuthToken();
           }
-        } catch {
-          clearAuthToken();
         }
+      } finally {
+        if (mounted) setIsLoading(false);
       }
-      setIsLoading(false);
     };
     checkAuth();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
+  // Revalidate session when the tab/window regains focus (e.g. after the PC
+  // wakes from sleep), so an expired session is caught quickly instead of
+  // only when the next background poll happens to fail.
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && getAuthToken()) {
+        refreshUser();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
+  // 401 em qualquer chamada: encerra a sessão em vez de deixar a tela "logada" falhando em silêncio
   useEffect(() => {
     const handleUnauthorized = () => {
       // Only clear the main app token. Scoped tokens (promotor/agency/supermarket)
@@ -149,6 +182,11 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
   const logout = () => {
     clearAuthToken();
+    sessionStorage.removeItem('user_org_id');
+    sessionStorage.removeItem('app-branding-cache:global');
+    document.getElementById('theme-override-light')?.remove();
+    document.getElementById('theme-override-dark')?.remove();
+    window.dispatchEvent(new CustomEvent('branding-invalidated', { detail: { orgId: 'global' } }));
     setUser(null);
     toast({ title: 'Logout realizado' });
   };

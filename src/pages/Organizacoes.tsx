@@ -46,7 +46,7 @@ interface OrganizationMember {
   user_id: string;
   name: string;
   email: string;
-  role: 'owner' | 'admin' | 'manager' | 'agent';
+  role: 'owner' | 'admin' | 'manager' | 'agent' | 'supervisor';
   is_active?: boolean;
   assigned_connections: AssignedConnection[];
   assigned_departments: AssignedDepartment[];
@@ -85,8 +85,9 @@ interface OrgDepartment {
 const roleLabels = {
   owner: { label: 'Proprietário', icon: Crown, color: 'bg-amber-500' },
   admin: { label: 'Admin', icon: Shield, color: 'bg-blue-500' },
-  manager: { label: 'Supervisor', icon: Briefcase, color: 'bg-green-500' },
-  agent: { label: 'Agente', icon: User, color: 'bg-gray-500' }
+  manager: { label: 'Gerente', icon: Briefcase, color: 'bg-green-500' },
+  agent: { label: 'Agente', icon: User, color: 'bg-gray-500' },
+  supervisor: { label: 'Supervisor IA', icon: Shield, color: 'bg-indigo-500' }
 };
 
 export default function Organizacoes() {
@@ -120,6 +121,7 @@ export default function Organizacoes() {
   const [newMemberAccountType, setNewMemberAccountType] = useState<string>('standard');
   const [newMemberConnectionIds, setNewMemberConnectionIds] = useState<string[]>([]);
   const [newMemberDepartmentIds, setNewMemberDepartmentIds] = useState<string[]>([]);
+  const [newMemberDefaultConnectionId, setNewMemberDefaultConnectionId] = useState<string | null>(null);
 
   // Edit member dialog
   const [editMemberDialogOpen, setEditMemberDialogOpen] = useState(false);
@@ -127,6 +129,7 @@ export default function Organizacoes() {
   const [editMemberRole, setEditMemberRole] = useState<string>('agent');
   const [editMemberConnectionIds, setEditMemberConnectionIds] = useState<string[]>([]);
   const [editMemberDepartmentIds, setEditMemberDepartmentIds] = useState<string[]>([]);
+  const [editMemberDefaultConnectionId, setEditMemberDefaultConnectionId] = useState<string | null>(null);
 
   // Edit password dialog
   const [editPasswordDialogOpen, setEditPasswordDialogOpen] = useState(false);
@@ -149,6 +152,7 @@ export default function Organizacoes() {
     projects: false,
     lead_gleego: false,
     shared_conversations: false,
+    supervisor: false,
   });
   const [leadGleegoApiKey, setLeadGleegoApiKey] = useState('');
   const [leadGleegoApiKeyMasked, setLeadGleegoApiKeyMasked] = useState('');
@@ -174,6 +178,17 @@ export default function Organizacoes() {
   // Edit member template
   const [editMemberTemplateId, setEditMemberTemplateId] = useState<string>('');
 
+  // Access Groups
+  const [accessGroups, setAccessGroups] = useState<any[]>([]);
+  const [loadingAccessGroups, setLoadingAccessGroups] = useState(false);
+  const [accessGroupDialogOpen, setAccessGroupDialogOpen] = useState(false);
+  const [editingAccessGroup, setEditingAccessGroup] = useState<any | null>(null);
+  const [accessGroupName, setAccessGroupName] = useState('');
+  const [accessGroupDescription, setAccessGroupDescription] = useState('');
+  const [accessGroupUserIds, setAccessGroupUserIds] = useState<string[]>([]);
+  const [accessGroupConnectionIds, setAccessGroupConnectionIds] = useState<string[]>([]);
+  const [savingAccessGroup, setSavingAccessGroup] = useState(false);
+
   const { 
     loading, 
     error,
@@ -189,6 +204,7 @@ export default function Organizacoes() {
     updateMemberPassword 
   } = useOrganizations();
 
+
   const { checkSuperadmin } = useSuperadmin();
 
   useEffect(() => {
@@ -203,8 +219,10 @@ export default function Organizacoes() {
       loadDepartments(selectedOrg.id);
       loadModules(selectedOrg.id);
       loadTemplates(selectedOrg.id);
+      loadAccessGroups(selectedOrg.id);
     }
   }, [selectedOrg]);
+
 
   const loadOrganizations = async () => {
     setLoadingOrgs(true);
@@ -250,6 +268,7 @@ export default function Organizacoes() {
         projects: modules.projects ?? false,
         lead_gleego: modules.lead_gleego ?? false,
         shared_conversations: modules.shared_conversations ?? false,
+        supervisor: modules.supervisor ?? false,
       });
     } catch (error) {
       console.error('Error loading modules:', error);
@@ -299,6 +318,73 @@ export default function Organizacoes() {
     setLoadingTemplates(false);
   };
 
+  const loadAccessGroups = async (orgId: string) => {
+    setLoadingAccessGroups(true);
+    try {
+      const groups = await api<any[]>(`/api/organizations/${orgId}/access-groups`);
+      setAccessGroups(groups);
+    } catch {
+      setAccessGroups([]);
+    }
+    setLoadingAccessGroups(false);
+  };
+
+  const handleSaveAccessGroup = async () => {
+    if (!selectedOrg || !accessGroupName.trim()) {
+      toast.error('Nome é obrigatório');
+      return;
+    }
+    setSavingAccessGroup(true);
+    try {
+      const data = { 
+        name: accessGroupName, 
+        description: accessGroupDescription, 
+        user_ids: accessGroupUserIds, 
+        connection_ids: accessGroupConnectionIds 
+      };
+      if (editingAccessGroup) {
+        await api(`/api/organizations/${selectedOrg.id}/access-groups/${editingAccessGroup.id}`, { method: 'PATCH', body: data });
+        toast.success('Grupo de acesso atualizado!');
+      } else {
+        await api(`/api/organizations/${selectedOrg.id}/access-groups`, { method: 'POST', body: data });
+        toast.success('Grupo de acesso criado!');
+      }
+      setAccessGroupDialogOpen(false);
+      loadAccessGroups(selectedOrg.id);
+    } catch (error: any) {
+      toast.error(error.message || 'Erro ao salvar grupo de acesso');
+    }
+    setSavingAccessGroup(false);
+  };
+
+  const handleDeleteAccessGroup = async (groupId: string) => {
+    if (!selectedOrg) return;
+    try {
+      await api(`/api/organizations/${selectedOrg.id}/access-groups/${groupId}`, { method: 'DELETE' });
+      toast.success('Grupo de acesso excluído!');
+      loadAccessGroups(selectedOrg.id);
+    } catch (error: any) {
+      toast.error(error.message || 'Erro ao excluir grupo de acesso');
+    }
+  };
+
+  const openAccessGroupDialog = (group?: any) => {
+    if (group) {
+      setEditingAccessGroup(group);
+      setAccessGroupName(group.name);
+      setAccessGroupDescription(group.description || '');
+      setAccessGroupUserIds(group.user_ids || []);
+      setAccessGroupConnectionIds(group.connection_ids || []);
+    } else {
+      setEditingAccessGroup(null);
+      setAccessGroupName('');
+      setAccessGroupDescription('');
+      setAccessGroupUserIds([]);
+      setAccessGroupConnectionIds([]);
+    }
+    setAccessGroupDialogOpen(true);
+  };
+
   const openTemplateDialog = (template?: PermissionTemplate) => {
     if (template) {
       setEditingTemplate(template);
@@ -315,6 +401,7 @@ export default function Organizacoes() {
     }
     setTemplateDialogOpen(true);
   };
+
 
   const handleSaveTemplate = async () => {
     if (!selectedOrg || !templateName.trim()) {
@@ -393,7 +480,15 @@ export default function Organizacoes() {
       body.lead_gleego_deal_title_template = gleegoDealTitleTemplate || '{nome}';
 
       await api('/api/lead-gleego/settings', { method: 'PUT', body });
-      toast.success('Configurações do Lead Gleego salvas!');
+      if (selectedOrg) {
+        await api(`/api/organizations/${selectedOrg.id}`, {
+          method: 'PATCH',
+          body: { modules_enabled: { ...modulesEnabled, lead_gleego: true } },
+        });
+        setModulesEnabled((prev) => ({ ...prev, lead_gleego: true }));
+        await refreshUser();
+      }
+      toast.success('Módulo e configurações do Lead Gleego salvos!');
       setLeadGleegoApiKey('');
       if (selectedOrg) loadModules(selectedOrg.id);
     } catch (error: any) {
@@ -490,6 +585,7 @@ export default function Organizacoes() {
       password: newMemberPassword,
       account_type: newMemberAccountType,
       connection_ids: newMemberConnectionIds.length > 0 ? newMemberConnectionIds : undefined,
+      default_connection_id: newMemberDefaultConnectionId || undefined,
       department_ids: newMemberDepartmentIds.length > 0 ? newMemberDepartmentIds : undefined
     });
 
@@ -511,6 +607,7 @@ export default function Organizacoes() {
     setNewMemberAccountType('standard');
     setNewMemberConnectionIds([]);
     setNewMemberDepartmentIds([]);
+    setNewMemberDefaultConnectionId(null);
   };
 
   const handleOpenEditMember = (member: OrganizationMember) => {
@@ -518,6 +615,7 @@ export default function Organizacoes() {
     setEditMemberRole(member.role);
     setEditMemberConnectionIds(member.assigned_connections?.map(c => c.id) || []);
     setEditMemberDepartmentIds(member.assigned_departments?.map(d => d.id) || []);
+    setEditMemberDefaultConnectionId((member as any).default_connection_id || null);
     setEditMemberTemplateId(member.permission_template_id || '');
     setEditMemberDialogOpen(true);
   };
@@ -525,9 +623,10 @@ export default function Organizacoes() {
   const handleUpdateMember = async () => {
     if (!selectedOrg || !editingMember) return;
 
-    const updateData: { role?: string; connection_ids?: string[]; department_ids?: string[] } = {
+    const updateData: { role?: string; connection_ids?: string[]; department_ids?: string[]; default_connection_id?: string | null } = {
       connection_ids: editMemberConnectionIds,
       department_ids: editMemberDepartmentIds,
+      default_connection_id: editMemberDefaultConnectionId,
     };
     
     // Only include role if it's different and member is not owner
@@ -834,10 +933,14 @@ export default function Organizacoes() {
 
                 {/* Tabs for Members and Settings */}
                 <Tabs value={activeTab} onValueChange={setActiveTab}>
-                  <TabsList className="grid w-full grid-cols-3">
+                  <TabsList className="grid w-full grid-cols-4">
                     <TabsTrigger value="members" className="flex items-center gap-2">
                       <Users className="h-4 w-4" />
                       Membros
+                    </TabsTrigger>
+                    <TabsTrigger value="access-groups" className="flex items-center gap-2">
+                      <UsersRound className="h-4 w-4" />
+                      Grupos de Acesso
                     </TabsTrigger>
                     <TabsTrigger value="permissions" className="flex items-center gap-2">
                       <Lock className="h-4 w-4" />
@@ -849,8 +952,126 @@ export default function Organizacoes() {
                     </TabsTrigger>
                   </TabsList>
 
+
+                  {/* Access Groups Tab */}
+                  <TabsContent value="access-groups">
+                    <Card>
+                      <CardHeader>
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <CardTitle className="flex items-center gap-2">
+                              <UsersRound className="h-5 w-5" />
+                              Grupos de Acesso
+                            </CardTitle>
+                            <CardDescription>
+                              Defina quais usuários podem ver quais conexões e as conversas uns dos outros.
+                            </CardDescription>
+                          </div>
+                          {canManageOrg && (
+                            <Button size="sm" onClick={() => openAccessGroupDialog()}>
+                              <Plus className="h-4 w-4 mr-2" />
+                              Novo Grupo
+                            </Button>
+                          )}
+                        </div>
+                      </CardHeader>
+                      <CardContent>
+                        {loadingAccessGroups ? (
+                          <div className="flex items-center justify-center py-8">
+                            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+                          </div>
+                        ) : (
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead>Nome</TableHead>
+                                <TableHead>Usuários</TableHead>
+                                <TableHead>Conexões</TableHead>
+                                <TableHead>Ações</TableHead>
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {accessGroups.map((group) => (
+                                <TableRow key={group.id}>
+                                  <TableCell className="font-medium">
+                                    <div>{group.name}</div>
+                                    <div className="text-xs text-muted-foreground">{group.description}</div>
+                                  </TableCell>
+                                  <TableCell>
+                                    <div className="flex -space-x-2">
+                                      {(group.user_ids || []).map((uid: string) => {
+                                        const member = members.find(m => m.user_id === uid);
+                                        return member ? (
+                                          <div key={uid} className="h-8 w-8 rounded-full border bg-muted flex items-center justify-center text-[10px]" title={member.name}>
+                                            {member.name.charAt(0)}
+                                          </div>
+                                        ) : null;
+                                      })}
+                                      {(!group.user_ids || group.user_ids.length === 0) && <span className="text-xs text-muted-foreground">Nenhum usuário</span>}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell>
+                                    <div className="flex flex-wrap gap-1">
+                                      {(group.connection_ids || []).map((cid: string) => {
+                                        const conn = connections.find(c => c.id === cid);
+                                        return conn ? (
+                                          <Badge key={cid} variant="secondary" className="text-[10px]">
+                                            {conn.name}
+                                          </Badge>
+                                        ) : null;
+                                      })}
+                                      {(!group.connection_ids || group.connection_ids.length === 0) && <span className="text-xs text-muted-foreground">Nenhuma conexão</span>}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell>
+                                    {canManageOrg && (
+                                      <div className="flex items-center gap-1">
+                                        <Button size="icon" variant="ghost" onClick={() => openAccessGroupDialog(group)}>
+                                          <Pencil className="h-4 w-4" />
+                                        </Button>
+                                        <AlertDialog>
+                                          <AlertDialogTrigger asChild>
+                                            <Button size="icon" variant="ghost" className="text-destructive">
+                                              <Trash2 className="h-4 w-4" />
+                                            </Button>
+                                          </AlertDialogTrigger>
+                                          <AlertDialogContent>
+                                            <AlertDialogHeader>
+                                              <AlertDialogTitle>Excluir grupo de acesso?</AlertDialogTitle>
+                                              <AlertDialogDescription>
+                                                Esta ação não pode ser desfeita.
+                                              </AlertDialogDescription>
+                                            </AlertDialogHeader>
+                                            <AlertDialogFooter>
+                                              <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                                              <AlertDialogAction onClick={() => handleDeleteAccessGroup(group.id)} className="bg-destructive text-destructive-foreground">
+                                                Excluir
+                                              </AlertDialogAction>
+                                            </AlertDialogFooter>
+                                          </AlertDialogContent>
+                                        </AlertDialog>
+                                      </div>
+                                    )}
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                              {accessGroups.length === 0 && (
+                                <TableRow>
+                                  <TableCell colSpan={4} className="text-center py-8 text-muted-foreground">
+                                    Nenhum grupo de acesso criado.
+                                  </TableCell>
+                                </TableRow>
+                              )}
+                            </TableBody>
+                          </Table>
+                        )}
+                      </CardContent>
+                    </Card>
+                  </TabsContent>
+
                   {/* Members Tab */}
                   <TabsContent value="members">
+
                     <Card>
                       <CardHeader>
                         <div className="flex items-center justify-between">
@@ -919,8 +1140,9 @@ export default function Organizacoes() {
                                       </SelectTrigger>
                                       <SelectContent>
                                         <SelectItem value="admin">Admin - Gerencia tudo</SelectItem>
-                                        <SelectItem value="manager">Supervisor - Apenas visualização</SelectItem>
-                                        <SelectItem value="agent">Agente - Acesso básico</SelectItem>
+                                        <SelectItem value="manager">Gerente - Gestão de equipe</SelectItem>
+                                        <SelectItem value="supervisor">Supervisor IA - Auditoria e Monitoramento</SelectItem>
+                                        <SelectItem value="agent">Agente - Vendedor / Atendente</SelectItem>
                                       </SelectContent>
                                     </Select>
                                   </div>
@@ -944,7 +1166,7 @@ export default function Organizacoes() {
                                         Conexões permitidas
                                       </Label>
                                       <p className="text-xs text-muted-foreground mb-2">
-                                        Selecione as conexões que este usuário pode acessar. Se nenhuma for selecionada, ele verá todas.
+                                        Selecione as conexões que este usuário pode acessar. Se nenhuma for selecionada, ele não verá conversas (ou verá só as do grupo de acesso dele, se a organização usa grupos).
                                       </p>
                                       <div className="space-y-2 border rounded-md p-3 max-h-40 overflow-y-auto">
                                         {connections.map((conn) => (
@@ -952,7 +1174,10 @@ export default function Organizacoes() {
                                             <Checkbox
                                               id={`conn-new-${conn.id}`}
                                               checked={newMemberConnectionIds.includes(conn.id)}
-                                              onCheckedChange={() => toggleConnection(conn.id, newMemberConnectionIds, setNewMemberConnectionIds)}
+                                              onCheckedChange={() => {
+                                                toggleConnection(conn.id, newMemberConnectionIds, setNewMemberConnectionIds);
+                                                if (newMemberDefaultConnectionId === conn.id) setNewMemberDefaultConnectionId(null);
+                                              }}
                                             />
                                             <label
                                               htmlFor={`conn-new-${conn.id}`}
@@ -965,6 +1190,20 @@ export default function Organizacoes() {
                                                 </span>
                                               )}
                                             </label>
+                                            {newMemberConnectionIds.includes(conn.id) && (
+                                              <button
+                                                type="button"
+                                                onClick={() => setNewMemberDefaultConnectionId(conn.id)}
+                                                className={`text-[10px] px-2 py-0.5 rounded-full border transition ${
+                                                  newMemberDefaultConnectionId === conn.id
+                                                    ? 'bg-primary text-primary-foreground border-primary'
+                                                    : 'bg-muted text-muted-foreground border-border hover:bg-primary/10'
+                                                }`}
+                                                title="Definir como conexão padrão deste vendedor"
+                                              >
+                                                {newMemberDefaultConnectionId === conn.id ? '★ Padrão' : 'Tornar padrão'}
+                                              </button>
+                                            )}
                                           </div>
                                         ))}
                                       </div>
@@ -1057,7 +1296,7 @@ export default function Organizacoes() {
                                         <span className="text-muted-foreground text-sm">Todas</span>
                                       ) : (
                                         <div className="flex flex-wrap gap-1">
-                                          {assignedConns.slice(0, 2).map((c) => (
+                                          {(Array.isArray(assignedConns) ? assignedConns : []).slice(0, 2).map((c) => (
                                             <Badge key={c.id} variant="outline" className="text-xs">
                                               {c.name}
                                             </Badge>
@@ -1588,6 +1827,26 @@ export default function Organizacoes() {
                           )}
                         </div>
 
+                        {/* Supervisor IA */}
+                        <div className="flex items-center justify-between rounded-lg border p-4">
+                          <div className="flex items-center gap-4">
+                            <div className="h-10 w-10 rounded-lg bg-indigo-500/10 flex items-center justify-center">
+                              <Shield className="h-5 w-5 text-indigo-500" />
+                            </div>
+                            <div>
+                              <p className="font-medium">Supervisor IA</p>
+                              <p className="text-sm text-muted-foreground">
+                                Auditoria automática de SLA, monitoramento de vendedores e alertas inteligentes
+                              </p>
+                            </div>
+                          </div>
+                          <Switch
+                            checked={modulesEnabled.supervisor}
+                            onCheckedChange={(checked) => setModulesEnabled(prev => ({ ...prev, supervisor: checked }))}
+                            disabled={!canManageOrg}
+                          />
+                        </div>
+
                         {/* Shared Conversations */}
                         <div className="flex items-center justify-between rounded-lg border border-primary/30 bg-primary/5 p-4">
                           <div className="flex items-center gap-4">
@@ -1663,8 +1922,9 @@ export default function Organizacoes() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="admin">Admin - Gerencia tudo</SelectItem>
-                      <SelectItem value="manager">Supervisor - Visualização avançada</SelectItem>
-                      <SelectItem value="agent">Agente - Acesso básico</SelectItem>
+                      <SelectItem value="manager">Gerente - Gestão de equipe</SelectItem>
+                      <SelectItem value="supervisor">Supervisor IA - Auditoria e Monitoramento</SelectItem>
+                      <SelectItem value="agent">Agente - Vendedor / Atendente</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -1701,6 +1961,9 @@ export default function Organizacoes() {
                   <Link2 className="h-4 w-4" />
                   Conexões permitidas
                 </Label>
+                <p className="text-xs text-muted-foreground">
+                  Se nenhuma for selecionada, ele não verá conversas (ou verá só as do grupo de acesso dele, se a organização usa grupos).
+                </p>
                 {connections.length === 0 ? (
                   <p className="text-muted-foreground text-sm py-2">
                     Nenhuma conexão disponível
@@ -1712,7 +1975,10 @@ export default function Organizacoes() {
                         <Checkbox
                           id={`edit-conn-${conn.id}`}
                           checked={editMemberConnectionIds.includes(conn.id)}
-                          onCheckedChange={() => toggleConnection(conn.id, editMemberConnectionIds, setEditMemberConnectionIds)}
+                          onCheckedChange={() => {
+                            toggleConnection(conn.id, editMemberConnectionIds, setEditMemberConnectionIds);
+                            if (editMemberDefaultConnectionId === conn.id) setEditMemberDefaultConnectionId(null);
+                          }}
                         />
                         <label
                           htmlFor={`edit-conn-${conn.id}`}
@@ -1725,12 +1991,26 @@ export default function Organizacoes() {
                             </span>
                           )}
                         </label>
+                        {editMemberConnectionIds.includes(conn.id) && (
+                          <button
+                            type="button"
+                            onClick={() => setEditMemberDefaultConnectionId(conn.id)}
+                            className={`text-[10px] px-2 py-0.5 rounded-full border transition ${
+                              editMemberDefaultConnectionId === conn.id
+                                ? 'bg-primary text-primary-foreground border-primary'
+                                : 'bg-muted text-muted-foreground border-border hover:bg-primary/10'
+                            }`}
+                            title="Definir como conexão padrão deste vendedor"
+                          >
+                            {editMemberDefaultConnectionId === conn.id ? '★ Padrão' : 'Tornar padrão'}
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
                 <p className="text-xs text-muted-foreground">
-                  Sem seleção = acesso a todas as conexões
+                  Sem seleção = sem acesso às conversas. A conexão marcada como ★ <b>Padrão</b> é a usada para envios automáticos do CRM.
                 </p>
               </div>
 
@@ -1897,6 +2177,86 @@ export default function Organizacoes() {
           </DialogContent>
         </Dialog>
       </div>
+      {/* Access Group Dialog */}
+      <Dialog open={accessGroupDialogOpen} onOpenChange={setAccessGroupDialogOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{editingAccessGroup ? 'Editar Grupo de Acesso' : 'Novo Grupo de Acesso'}</DialogTitle>
+            <DialogDescription>
+              Gerencie membros e conexões deste grupo.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-4 max-h-[60vh] overflow-y-auto">
+            <div className="space-y-2">
+              <Label>Nome do Grupo *</Label>
+              <Input
+                placeholder="Ex: Comercial Sul"
+                value={accessGroupName}
+                onChange={(e) => setAccessGroupName(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label>Descrição</Label>
+              <Input
+                placeholder="Breve descrição do grupo"
+                value={accessGroupDescription}
+                onChange={(e) => setAccessGroupDescription(e.target.value)}
+              />
+            </div>
+            
+            <div className="space-y-2">
+              <Label>Usuários do Grupo</Label>
+              <div className="space-y-2 border rounded-md p-3 max-h-40 overflow-y-auto">
+                {members.map((member) => (
+                  <div key={member.user_id} className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`ag-user-${member.user_id}`}
+                      checked={accessGroupUserIds.includes(member.user_id)}
+                      onCheckedChange={(checked) => {
+                        if (checked) setAccessGroupUserIds(prev => [...prev, member.user_id]);
+                        else setAccessGroupUserIds(prev => prev.filter(id => id !== member.user_id));
+                      }}
+                    />
+                    <label htmlFor={`ag-user-${member.user_id}`} className="text-sm cursor-pointer">
+                      {member.name} ({member.email})
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Conexões do Grupo</Label>
+              <div className="space-y-2 border rounded-md p-3 max-h-40 overflow-y-auto">
+                {connections.map((conn) => (
+                  <div key={conn.id} className="flex items-center space-x-2">
+                    <Checkbox
+                      id={`ag-conn-${conn.id}`}
+                      checked={accessGroupConnectionIds.includes(conn.id)}
+                      onCheckedChange={(checked) => {
+                        if (checked) setAccessGroupConnectionIds(prev => [...prev, conn.id]);
+                        else setAccessGroupConnectionIds(prev => prev.filter(id => id !== conn.id));
+                      }}
+                    />
+                    <label htmlFor={`ag-conn-${conn.id}`} className="text-sm cursor-pointer">
+                      {conn.name}
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAccessGroupDialogOpen(false)}>
+              Cancelar
+            </Button>
+            <Button onClick={handleSaveAccessGroup} disabled={savingAccessGroup}>
+              {savingAccessGroup && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+              {editingAccessGroup ? 'Salvar Alterações' : 'Criar Grupo'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </MainLayout>
   );
 }

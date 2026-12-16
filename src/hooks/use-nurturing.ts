@@ -35,6 +35,7 @@ export interface NurturingStep {
   whatsapp_content?: string;
   whatsapp_media_url?: string;
   whatsapp_media_type?: string;
+  meta_template?: import("@/hooks/use-crm-automation").WelcomeMetaTemplate | null;
   email_subject?: string;
   email_body?: string;
   email_template_id?: string;

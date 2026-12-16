@@ -26,6 +26,8 @@ import { useUpload } from "@/hooks/use-upload";
 import { resolveMediaUrl } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { StageWelcomeTemplate, isWelcomeTemplateIncomplete } from "@/components/crm/StageWelcomeTemplate";
+import { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 
 interface NurturingStepDialogProps {
   open: boolean;
@@ -73,6 +75,7 @@ export function NurturingStepDialog({
   const [whatsappContent, setWhatsappContent] = useState("");
   const [whatsappMediaUrl, setWhatsappMediaUrl] = useState("");
   const [whatsappMediaType, setWhatsappMediaType] = useState("");
+  const [metaTemplate, setMetaTemplate] = useState<WelcomeMetaTemplate | null>(null);
 
   // Email content
   const [emailSubject, setEmailSubject] = useState("");
@@ -89,6 +92,7 @@ export function NurturingStepDialog({
         setWhatsappContent(step.whatsapp_content || "");
         setWhatsappMediaUrl(step.whatsapp_media_url || "");
         setWhatsappMediaType(step.whatsapp_media_type || "");
+        setMetaTemplate(step.meta_template || null);
         setEmailSubject(step.email_subject || "");
         setEmailBody(step.email_body || "");
       } else {
@@ -99,6 +103,7 @@ export function NurturingStepDialog({
         setWhatsappContent("");
         setWhatsappMediaUrl("");
         setWhatsappMediaType("");
+        setMetaTemplate(null);
         setEmailSubject("");
         setEmailBody("");
       }
@@ -114,6 +119,7 @@ export function NurturingStepDialog({
       whatsapp_content: channel === "whatsapp" ? whatsappContent : null,
       whatsapp_media_url: channel === "whatsapp" && whatsappMediaUrl ? whatsappMediaUrl : null,
       whatsapp_media_type: channel === "whatsapp" && whatsappMediaType ? whatsappMediaType : null,
+      meta_template: channel === "whatsapp" ? metaTemplate : null,
       email_subject: channel === "email" ? emailSubject : null,
       email_body: channel === "email" ? emailBody : null,
     };
@@ -169,7 +175,7 @@ export function NurturingStepDialog({
   };
 
   const isValid =
-    (channel === "whatsapp" && whatsappContent.trim()) ||
+    (channel === "whatsapp" && whatsappContent.trim() && !isWelcomeTemplateIncomplete(metaTemplate)) ||
     (channel === "email" && emailSubject.trim() && emailBody.trim());
 
   const isPending = addStep.isPending || updateStep.isPending;
@@ -372,6 +378,16 @@ export function NurturingStepDialog({
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* Número da API oficial (Meta) só envia template aprovado */}
+              <div className="space-y-2 rounded-lg border p-3 bg-muted/30">
+                <Label>Template para número da API oficial (Meta)</Label>
+                <p className="text-xs text-muted-foreground">
+                  Quando esta mensagem sair por um número da API oficial, envia este template no lugar do texto.
+                  Nos campos do template use <code className="bg-muted px-1 rounded">{'{nome}'}</code>, <code className="bg-muted px-1 rounded">{'{primeiro_nome}'}</code> ou <code className="bg-muted px-1 rounded">{'{empresa}'}</code>.
+                </p>
+                <StageWelcomeTemplate value={metaTemplate} onChange={setMetaTemplate} />
               </div>
             </div>
           ) : (

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,7 +13,7 @@ import { Plus, Trash2, GripVertical, Zap, Plug } from "lucide-react";
 import { DndContext, closestCenter, DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { StageAutomationEditor } from "./StageAutomationEditor";
+import { StageAutomationEditor, AutomationSavers } from "./StageAutomationEditor";
 import { api } from "@/lib/api";
 
 interface FunnelEditorDialogProps {
@@ -28,11 +28,12 @@ interface StageItemProps {
   allStages: CRMStage[];
   funnelId?: string;
   showAutomation?: boolean;
+  automationSavers: AutomationSavers;
   onChange: (index: number, field: keyof CRMStage, value: any) => void;
   onDelete: (index: number) => void;
 }
 
-function SortableStageItem({ stage, index, allStages, funnelId, showAutomation, onChange, onDelete }: StageItemProps) {
+function SortableStageItem({ stage, index, allStages, funnelId, showAutomation, automationSavers, onChange, onDelete }: StageItemProps) {
   const { attributes, listeners, setNodeRef, transform, transition } = useSortable({
     id: stage.id || `new-${index}`,
   });
@@ -101,11 +102,12 @@ function SortableStageItem({ stage, index, allStages, funnelId, showAutomation, 
           </div>
 
           {/* Automation Editor - only for saved stages */}
-          {showAutomation && stage.id && !stage.is_final && (
+          {showAutomation && stage.id && (
             <StageAutomationEditor 
               stage={stage} 
               allStages={allStages}
               funnelId={funnelId}
+              savers={automationSavers}
             />
           )}
         </div>
@@ -132,6 +134,8 @@ export function FunnelEditorDialog({ funnel, open, onOpenChange }: FunnelEditorD
   const [stages, setStages] = useState<CRMStage[]>([]);
 
   const { createFunnel, updateFunnel } = useCRMFunnelMutations();
+  const automationSavers: AutomationSavers = useRef(new Map());
+  const [saving, setSaving] = useState(false);
 
   // Load connections
   useEffect(() => {
@@ -198,7 +202,17 @@ export function FunnelEditorDialog({ funnel, open, onOpenChange }: FunnelEditorD
     setStages(arrayMove(stages, oldIndex, newIndex));
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    // Automações editadas e ainda não salvas vão junto; se alguma falhar, a janela continua aberta
+    setSaving(true);
+    try {
+      for (const saveAutomation of [...automationSavers.current.values()]) {
+        if (!(await saveAutomation())) return;
+      }
+    } finally {
+      setSaving(false);
+    }
+
     const stagesWithPosition = stages.map((s, i) => ({ ...s, position: i }));
 
     if (funnel) {
@@ -320,6 +334,7 @@ export function FunnelEditorDialog({ funnel, open, onOpenChange }: FunnelEditorD
                         allStages={stages}
                         funnelId={funnel?.id}
                         showAutomation={!!funnel?.id}
+                        automationSavers={automationSavers}
                         onChange={handleStageChange}
                         onDelete={handleDeleteStage}
                       />
@@ -335,7 +350,7 @@ export function FunnelEditorDialog({ funnel, open, onOpenChange }: FunnelEditorD
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button onClick={handleSave} disabled={!name.trim() || stages.length < 2}>
+          <Button onClick={handleSave} disabled={saving || !name.trim() || stages.length < 2}>
             {funnel ? "Salvar" : "Criar Funil"}
           </Button>
         </DialogFooter>

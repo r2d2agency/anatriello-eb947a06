@@ -63,6 +63,9 @@ function resolveBrandingPayload(payload, req) {
 // Public endpoint to get branding settings (no auth required)
 // NOTE: Must be defined before router.use(authenticate)
 router.get('/branding', async (req, res) => {
+  // Branding varies by tenant; never let a shared proxy serve one tenant's theme to another.
+  res.setHeader('Cache-Control', 'private, no-store');
+
   try {
     const branding = { ...DEFAULT_BRANDING };
     const tableCheck = await query(`SELECT to_regclass('public.system_settings') AS table_name`);
@@ -650,7 +653,7 @@ router.post('/plans/sync-all', requireSuperadmin, async (req, res) => {
   try {
     // Get all plans with their modules
     const plansResult = await query(
-      `SELECT id, name, has_campaigns, has_asaas_integration, has_whatsapp_groups, has_scheduled_messages, has_chatbots, has_chat, has_crm, has_ai_agents, has_departments, has_lead_scoring, has_ai_summary, has_group_secretary, has_rh, has_projects, has_lead_gleego, has_doc_signatures FROM plans`
+      `SELECT id, name, has_campaigns, has_asaas_integration, has_whatsapp_groups, has_scheduled_messages, has_chatbots, has_chat, has_crm, has_ai_agents, has_departments, has_lead_scoring, has_ai_summary, has_group_secretary, has_rh, has_projects, has_lead_gleego, has_doc_signatures, has_ghost, has_supervisor FROM plans`
     );
 
     let syncedCount = 0;
@@ -674,6 +677,8 @@ router.post('/plans/sync-all', requireSuperadmin, async (req, res) => {
         projects: plan.has_projects ?? false,
         lead_gleego: plan.has_lead_gleego ?? false,
         doc_signatures: plan.has_doc_signatures ?? false,
+        ghost: plan.has_ghost ?? false,
+        supervisor: plan.has_supervisor ?? false
       };
 
       console.log(`[sync-all] Plan "${plan.name}" (${plan.id}) modules:`, modulesEnabled);
@@ -1049,7 +1054,7 @@ router.patch('/organizations/:id', requireSuperadmin, async (req, res) => {
     let modulesEnabled = null;
     if (plan_id && sync_modules !== false) {
       const planResult = await query(
-        `SELECT has_campaigns, has_asaas_integration, has_whatsapp_groups, has_scheduled_messages, has_chatbots, has_chat, has_crm, has_lead_gleego, has_rh FROM plans WHERE id = $1`,
+        `SELECT has_campaigns, has_asaas_integration, has_whatsapp_groups, has_scheduled_messages, has_chatbots, has_chat, has_crm, has_ai_agents, has_departments, has_lead_scoring, has_ai_summary, has_group_secretary, has_rh, has_projects, has_lead_gleego, has_doc_signatures, has_ghost, has_supervisor FROM plans WHERE id = $1`,
         [plan_id]
       );
       if (planResult.rows.length > 0) {
@@ -1063,7 +1068,16 @@ router.patch('/organizations/:id', requireSuperadmin, async (req, res) => {
           chat: plan.has_chat ?? true,
           crm: plan.has_crm ?? true,
           rh: plan.has_rh ?? true,
+          ai_agents: plan.has_ai_agents ?? true,
+          departments: plan.has_departments ?? true,
+          lead_scoring: plan.has_lead_scoring ?? true,
+          ai_summary: plan.has_ai_summary ?? true,
+          group_secretary: plan.has_group_secretary ?? false,
+          projects: plan.has_projects ?? false,
           lead_gleego: plan.has_lead_gleego ?? false,
+          doc_signatures: plan.has_doc_signatures ?? false,
+          ghost: plan.has_ghost ?? false,
+          supervisor: plan.has_supervisor ?? false
         };
       }
     }
@@ -1124,7 +1138,7 @@ router.get('/organizations/:id/members', requireSuperadmin, async (req, res) => 
     
     // Get members
     const membersResult = await query(
-      `SELECT om.id, om.role, om.created_at,
+      `SELECT om.id, om.role, om.created_at, om.permission_template_id,
               u.id as user_id, u.email, u.name
        FROM organization_members om
        JOIN users u ON u.id = om.user_id
@@ -1281,13 +1295,13 @@ router.post('/organizations/:id/users', requireSuperadmin, async (req, res) => {
 router.patch('/organizations/:orgId/members/:memberId', requireSuperadmin, async (req, res) => {
   try {
     const { orgId, memberId } = req.params;
-    const { role } = req.body;
+    const { role, permission_template_id } = req.body;
 
-    if (!['owner', 'admin', 'agent'].includes(role)) {
+    if (role && !['owner', 'admin', 'agent'].includes(role)) {
       return res.status(400).json({ error: 'Role inválido' });
     }
 
-    // Get current member role
+    // Get current member info
     const currentMember = await query(
       `SELECT role FROM organization_members WHERE id = $1 AND organization_id = $2`,
       [memberId, orgId]
@@ -1298,7 +1312,7 @@ router.patch('/organizations/:orgId/members/:memberId', requireSuperadmin, async
     }
 
     const currentRole = currentMember.rows[0].role;
-    const isPromotingToSupervisor = !['owner', 'admin'].includes(currentRole) && ['owner', 'admin'].includes(role);
+    const isPromotingToSupervisor = role && !['owner', 'admin'].includes(currentRole) && ['owner', 'admin'].includes(role);
 
     // Check supervisor limit if promoting to supervisor role
     if (isPromotingToSupervisor) {
@@ -1329,14 +1343,30 @@ router.patch('/organizations/:orgId/members/:memberId', requireSuperadmin, async
       }
     }
 
+    const updates = [];
+    const values = [];
+    let idx = 1;
+
+    if (role !== undefined) {
+      updates.push(`role = $${idx++}`);
+      values.push(role);
+    }
+    if (permission_template_id !== undefined) {
+      updates.push(`permission_template_id = $${idx++}`);
+      values.push(permission_template_id || null);
+    }
+
+    if (updates.length === 0) return res.status(400).json({ error: 'Nada para atualizar' });
+
+    values.push(memberId, orgId);
     const result = await query(
-      `UPDATE organization_members SET role = $1 WHERE id = $2 AND organization_id = $3 RETURNING *`,
-      [role, memberId, orgId]
+      `UPDATE organization_members SET ${updates.join(', ')} WHERE id = $${idx++} AND organization_id = $${idx++} RETURNING *`,
+      values
     );
 
     res.json(result.rows[0]);
   } catch (error) {
-    console.error('Update member role error:', error);
+    console.error('Update member role/template error:', error);
     res.status(500).json({ error: 'Erro ao atualizar membro' });
   }
 });
@@ -1877,6 +1907,216 @@ router.post('/wapi/instances', requireSuperadmin, async (req, res) => {
   } catch (error) {
     console.error('Create W-API instance error:', error);
     res.status(500).json({ error: 'Erro ao criar instância W-API' });
+  }
+});
+
+// ============================================
+// UAZAPI INSTANCES MANAGEMENT (Superadmin)
+// https://docs.uazapi.com/
+// ============================================
+
+async function getUazapiConfig() {
+  const r = await query(
+    `SELECT key, value FROM system_settings WHERE key IN ('uazapi_url', 'uazapi_admintoken')`
+  );
+  const cfg = { url: '', admintoken: '' };
+  for (const row of r.rows) {
+    if (row.key === 'uazapi_url') cfg.url = row.value || '';
+    if (row.key === 'uazapi_admintoken') cfg.admintoken = row.value || '';
+  }
+  return cfg;
+}
+
+// Pega config global
+router.get('/uazapi/config', requireSuperadmin, async (req, res) => {
+  try {
+    const cfg = await getUazapiConfig();
+    res.json({
+      url: cfg.url || '',
+      admintoken: cfg.admintoken ? '••••••••' + cfg.admintoken.slice(-4) : '',
+      hasToken: Boolean(cfg.admintoken),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Salva config global
+router.put('/uazapi/config', requireSuperadmin, async (req, res) => {
+  try {
+    const { url, admintoken } = req.body || {};
+    if (url !== undefined) {
+      const clean = String(url || '').trim().replace(/\/+$/, '');
+      await query(
+        `INSERT INTO system_settings (key, value) VALUES ('uazapi_url', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [clean]
+      );
+    }
+    if (admintoken !== undefined && admintoken && !String(admintoken).startsWith('••')) {
+      await query(
+        `INSERT INTO system_settings (key, value) VALUES ('uazapi_admintoken', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [String(admintoken).trim()]
+      );
+    }
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Save UAZAPI config error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Valida config (faz uma chamada de teste)
+router.post('/uazapi/validate', requireSuperadmin, async (req, res) => {
+  try {
+    const cfg = await getUazapiConfig();
+    if (!cfg.url || !cfg.admintoken) {
+      return res.json({ valid: false, error: 'URL e admintoken obrigatórios' });
+    }
+
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const result = await uazapiProvider.listInstances(cfg.url, cfg.admintoken);
+    if (result.success) {
+      return res.json({ valid: true, message: `Conexão OK. ${result.instances.length} instância(s) encontrada(s).` });
+    }
+    res.json({ valid: false, error: result.error });
+  } catch (error) {
+    res.status(500).json({ valid: false, error: error.message });
+  }
+});
+
+// Lista instâncias UAZAPI
+router.get('/uazapi/instances', requireSuperadmin, async (req, res) => {
+  try {
+    const cfg = await getUazapiConfig();
+    if (!cfg.url || !cfg.admintoken) {
+      return res.status(400).json({ error: 'UAZAPI não configurado' });
+    }
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const result = await uazapiProvider.listInstances(cfg.url, cfg.admintoken);
+    if (!result.success) {
+      return res.status(500).json({ error: result.error });
+    }
+
+    // Cross reference com connections locais
+    const connResult = await query(`
+      SELECT c.uazapi_token, c.instance_id, c.name as connection_name, c.phone_number,
+             o.id as org_id, o.name as org_name
+      FROM connections c
+      LEFT JOIN organizations o ON o.id = c.organization_id
+      WHERE c.provider = 'uazapi'
+    `);
+    const localMap = {};
+    for (const row of connResult.rows) {
+      const k = row.uazapi_token || row.instance_id;
+      if (k) localMap[k] = row;
+    }
+
+    const enriched = result.instances.map(inst => {
+      const id = inst.id || inst.instanceId || inst.token;
+      const local = localMap[id] || localMap[inst.token];
+      return {
+        ...inst,
+        local: local ? {
+          connectionName: local.connection_name,
+          phoneNumber: local.phone_number,
+          orgId: local.org_id,
+          orgName: local.org_name,
+        } : null,
+      };
+    });
+
+    res.json({ instances: enriched, total: enriched.length });
+  } catch (error) {
+    console.error('List UAZAPI instances error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Cria instância UAZAPI
+router.post('/uazapi/instances', requireSuperadmin, async (req, res) => {
+  try {
+    const { instanceName, webhookUrl } = req.body || {};
+    if (!instanceName) return res.status(400).json({ error: 'instanceName é obrigatório' });
+
+    const cfg = await getUazapiConfig();
+    if (!cfg.url || !cfg.admintoken) {
+      return res.status(400).json({ error: 'UAZAPI não configurado. Configure URL e admintoken primeiro.' });
+    }
+
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const created = await uazapiProvider.createInstance(cfg.url, cfg.admintoken, instanceName);
+
+    // Auto-configura webhook se URL informada
+    let webhooksResult = null;
+    if (webhookUrl && created.token) {
+      try {
+        const wh = await uazapiProvider.configureWebhook(cfg.url, created.token, webhookUrl);
+        webhooksResult = wh;
+      } catch (e) {
+        console.error('UAZAPI auto webhook error:', e);
+      }
+    }
+
+    res.json({ ...created, webhooksResult });
+  } catch (error) {
+    console.error('Create UAZAPI instance error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Status de instância UAZAPI
+router.get('/uazapi/instances/:instanceToken/status', requireSuperadmin, async (req, res) => {
+  try {
+    const { instanceToken } = req.params;
+    const cfg = await getUazapiConfig();
+    if (!cfg.url) return res.status(400).json({ error: 'UAZAPI não configurado' });
+
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const result = await uazapiProvider.checkStatus(cfg.url, instanceToken);
+    res.json({
+      ok: true,
+      connected: result.status === 'connected',
+      status: result.status,
+      phoneNumber: result.phoneNumber,
+      error: result.error || null,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Deleta instância UAZAPI
+router.delete('/uazapi/instances/:instanceToken', requireSuperadmin, async (req, res) => {
+  try {
+    const { instanceToken } = req.params;
+    const cfg = await getUazapiConfig();
+    if (!cfg.url || !cfg.admintoken) return res.status(400).json({ error: 'UAZAPI não configurado' });
+
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const result = await uazapiProvider.deleteInstance(cfg.url, cfg.admintoken, instanceToken, instanceToken);
+    res.json({ success: result.success, data: result.data });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Configura webhook de uma instância
+router.put('/uazapi/instances/:instanceToken/webhook', requireSuperadmin, async (req, res) => {
+  try {
+    const { instanceToken } = req.params;
+    const { webhookUrl } = req.body || {};
+    if (!webhookUrl) return res.status(400).json({ error: 'webhookUrl obrigatório' });
+
+    const cfg = await getUazapiConfig();
+    if (!cfg.url) return res.status(400).json({ error: 'UAZAPI não configurado' });
+
+    const uazapiProvider = await import('../lib/uazapi-provider.js');
+    const result = await uazapiProvider.configureWebhook(cfg.url, instanceToken, webhookUrl);
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
 });
 

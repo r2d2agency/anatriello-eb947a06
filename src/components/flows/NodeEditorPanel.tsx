@@ -20,11 +20,101 @@ import { Slider } from '@/components/ui/slider';
 import { 
   X, Plus, Trash2, GripVertical, MessageSquare, List, 
   FormInput, GitBranch, Zap, ArrowRightLeft, Sparkles, 
-  Clock, Webhook, Image, Images, FileText, Video, Mic, Upload, Loader2, Bot
+  Clock, Webhook, Image, Images, FileText, Video, Mic, Upload, Loader2, Bot, MessageCircleReply, Send
 } from 'lucide-react';
 import { FlowNodeData } from '@/components/chatbots/FlowNodes';
 import { useUpload } from '@/hooks/use-upload';
 import { toast } from 'sonner';
+import { api } from '@/lib/api';
+import { TemplateHeaderMediaField } from '@/components/campanhas/TemplateHeaderMediaField';
+
+// Reusable variables badge panel for flow editors
+function VariablesBadgePanel({ onInsert }: { onInsert: (variable: string) => void }) {
+  const [webhookVars, setWebhookVars] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    loadWebhookVars();
+  }, []);
+
+  const loadWebhookVars = async () => {
+    try {
+      const webhooks = await api<Array<{ field_mapping: Record<string, string> }>>('/api/lead-webhooks');
+      const customVars = new Set<string>();
+      for (const wh of webhooks) {
+        if (wh.field_mapping) {
+          for (const [sourceField, targetField] of Object.entries(wh.field_mapping)) {
+            if (targetField === 'custom_fields' || (typeof targetField === 'string' && targetField.startsWith('custom_fields:'))) {
+              // Use alias if defined (custom_fields:varName), otherwise derive from source
+              const varName = typeof targetField === 'string' && targetField.includes(':')
+                ? targetField.split(':')[1]
+                : sourceField.replace(/\./g, '_').replace(/[^a-zA-Z0-9_]/g, '');
+              customVars.add(varName || sourceField);
+            }
+          }
+        }
+      }
+      setWebhookVars(Array.from(customVars));
+    } catch (e) {
+      // Silently fail
+    }
+  };
+
+  const systemVars = [
+    { name: 'nome', label: 'Nome do contato' },
+    { name: 'telefone', label: 'Telefone' },
+    { name: 'email', label: 'E-mail' },
+    { name: 'deal_title', label: 'Título negociação' },
+    { name: 'deal_value', label: 'Valor negociação' },
+    { name: 'company_name', label: 'Empresa' },
+  ];
+
+  return (
+    <div className="p-3 bg-muted rounded-lg space-y-2">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-medium">📌 Variáveis disponíveis:</p>
+        {webhookVars.length > 0 && (
+          <Button variant="ghost" size="sm" className="h-5 text-[10px] px-1.5" onClick={() => setExpanded(!expanded)}>
+            {expanded ? 'Menos' : `+${webhookVars.length} webhook`}
+          </Button>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1">
+        {systemVars.map(v => (
+          <Badge
+            key={v.name}
+            variant="secondary"
+            className="text-xs cursor-pointer hover:bg-primary/20"
+            title={v.label}
+            onClick={() => onInsert(`{${v.name}}`)}
+          >
+            {`{${v.name}}`}
+          </Badge>
+        ))}
+      </div>
+      {expanded && webhookVars.length > 0 && (
+        <div className="space-y-1 pt-1 border-t">
+          <p className="text-[10px] text-muted-foreground font-medium">Campos de Webhook:</p>
+          <div className="flex flex-wrap gap-1">
+            {webhookVars.map(v => (
+              <Badge
+                key={v}
+                variant="outline"
+                className="text-xs cursor-pointer hover:bg-accent border-dashed"
+                onClick={() => onInsert(`{${v}}`)}
+              >
+                {`{${v}}`}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
+      <p className="text-[10px] text-muted-foreground">
+        Clique para inserir. Variáveis de webhook ficam disponíveis quando o lead vem de um webhook com campos personalizados.
+      </p>
+    </div>
+  );
+}
 
 interface NodeEditorPanelProps {
   node: Node<FlowNodeData>;
@@ -74,6 +164,8 @@ export function NodeEditorPanel({ node, onSave, onClose }: NodeEditorPanelProps)
       transfer: <ArrowRightLeft className="h-5 w-5" />,
       ai_response: <Sparkles className="h-5 w-5" />,
       ai_agent: <Bot className="h-5 w-5" />,
+      wait_reply: <MessageCircleReply className="h-5 w-5" />,
+      external_send: <Send className="h-5 w-5" />,
       delay: <Clock className="h-5 w-5" />,
       webhook: <Webhook className="h-5 w-5" />,
     };
@@ -90,6 +182,8 @@ export function NodeEditorPanel({ node, onSave, onClose }: NodeEditorPanelProps)
       transfer: 'Transferência',
       ai_response: 'Resposta IA',
       ai_agent: 'Agente IA',
+      wait_reply: 'Aguardar Resposta',
+      external_send: 'Enviar Número Externo',
       delay: 'Delay',
       webhook: 'Webhook',
     };
@@ -156,6 +250,12 @@ export function NodeEditorPanel({ node, onSave, onClose }: NodeEditorPanelProps)
           {node.type === 'ai_agent' && (
             <AIAgentNodeEditor content={content} onChange={setContent} />
           )}
+          {node.type === 'wait_reply' && (
+            <WaitReplyNodeEditor content={content} onChange={setContent} />
+          )}
+          {node.type === 'external_send' && (
+            <ExternalSendNodeEditor content={content} onChange={setContent} />
+          )}
         </div>
       </ScrollArea>
 
@@ -176,6 +276,45 @@ function MessageNodeEditor({ content, onChange }: { content: Record<string, any>
   const audioInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const [uploadingGallery, setUploadingGallery] = useState(0);
+
+  // Meta templates (org-wide approved)
+  const [metaTemplates, setMetaTemplates] = useState<any[]>([]);
+  const [loadingMetaTemplates, setLoadingMetaTemplates] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingMetaTemplates(true);
+    api<any[]>('/api/meta/_all/templates')
+      .then((data) => { if (!cancelled) setMetaTemplates(Array.isArray(data) ? data : []); })
+      .catch(() => { if (!cancelled) setMetaTemplates([]); })
+      .finally(() => { if (!cancelled) setLoadingMetaTemplates(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const selectedTemplate = metaTemplates.find(t => t.id === content.template_id);
+  const getBody = (t: any) => (t?.components || []).find((c: any) => (c.type || '').toUpperCase() === 'BODY')?.text || '';
+  const getHeaderText = (t: any) => (t?.components || []).find((c: any) => (c.type || '').toUpperCase() === 'HEADER')?.text || '';
+  const getTemplateParams = (t: any): string[] => {
+    const text = `${getHeaderText(t)} ${getBody(t)}`;
+    const matches = text.match(/\{\{(\d+)\}\}/g) || [];
+    return [...new Set(matches)];
+  };
+  const getHeaderMediaFormat = (t: any): 'IMAGE' | 'VIDEO' | 'DOCUMENT' | null => {
+    const h = (t?.components || []).find((c: any) => (c.type || '').toUpperCase() === 'HEADER');
+    const f = (h?.format || '').toUpperCase();
+    return f === 'IMAGE' || f === 'VIDEO' || f === 'DOCUMENT' ? f : null;
+  };
+  const selectTemplate = (t: any) => {
+    onChange({
+      ...content,
+      media_type: 'meta_template',
+      template_id: t.id,
+      template_name: t.name,
+      template_language: t.language,
+      template_components: t.components || [],
+      template_params: {},
+    });
+  };
 
   const MAX_GALLERY_IMAGES = 10;
   const galleryImages: { url: string; fileName?: string }[] = content.gallery_images || [];
@@ -258,8 +397,15 @@ function MessageNodeEditor({ content, onChange }: { content: Record<string, any>
   };
 
   return (
-    <Tabs defaultValue={content.media_type === 'gallery' ? 'gallery' : 'text'} className="w-full">
-      <TabsList className="grid w-full grid-cols-5">
+    <Tabs defaultValue={
+      content.media_type === 'gallery' ? 'gallery'
+      : content.media_type === 'meta_template' ? 'template'
+      : content.media_type === 'image' ? 'image'
+      : content.media_type === 'video' ? 'video'
+      : content.media_type === 'audio' ? 'audio'
+      : 'text'
+    } className="w-full">
+      <TabsList className="grid w-full grid-cols-6">
         <TabsTrigger value="text" className="text-xs"><FileText className="h-3 w-3" /></TabsTrigger>
         <TabsTrigger value="image" className="text-xs"><Image className="h-3 w-3" /></TabsTrigger>
         <TabsTrigger value="gallery" className="text-xs relative">
@@ -272,6 +418,9 @@ function MessageNodeEditor({ content, onChange }: { content: Record<string, any>
         </TabsTrigger>
         <TabsTrigger value="video" className="text-xs"><Video className="h-3 w-3" /></TabsTrigger>
         <TabsTrigger value="audio" className="text-xs"><Mic className="h-3 w-3" /></TabsTrigger>
+        <TabsTrigger value="template" className="text-xs" title="Template Meta">
+          <Bot className="h-3 w-3" />
+        </TabsTrigger>
       </TabsList>
 
       <TabsContent value="text" className="space-y-3 mt-3">
@@ -284,9 +433,7 @@ function MessageNodeEditor({ content, onChange }: { content: Record<string, any>
             rows={5}
             className="resize-none"
           />
-          <p className="text-xs text-muted-foreground">
-            Use {'{variavel}'} para inserir variáveis coletadas
-          </p>
+          <VariablesBadgePanel onInsert={(v) => onChange({ ...content, text: (content.text || '') + ' ' + v })} />
         </div>
         <div className="flex items-center justify-between">
           <Label className="text-sm">Simular digitação</Label>
@@ -540,6 +687,117 @@ function MessageNodeEditor({ content, onChange }: { content: Record<string, any>
           )}
         </div>
       </TabsContent>
+
+      <TabsContent value="template" className="space-y-3 mt-3">
+        <div className="space-y-2">
+          <Label className="flex items-center gap-2">
+            <Bot className="h-4 w-4 text-primary" />
+            Template Meta WhatsApp
+          </Label>
+          <p className="text-xs text-muted-foreground">
+            Use templates aprovados para iniciar conversa fora da janela de 24h (obrigatório em conexões Meta Cloud API).
+          </p>
+          <Select
+            value={content.template_id || ''}
+            onValueChange={(v) => {
+              const t = metaTemplates.find((x) => x.id === v);
+              if (t) selectTemplate(t);
+            }}
+            disabled={loadingMetaTemplates}
+          >
+            <SelectTrigger>
+              <SelectValue placeholder={
+                loadingMetaTemplates ? 'Carregando...'
+                : metaTemplates.length === 0 ? 'Nenhum template aprovado'
+                : 'Selecione um template'
+              } />
+            </SelectTrigger>
+            <SelectContent>
+              {metaTemplates.map((t) => (
+                <SelectItem key={t.id} value={t.id}>
+                  <div className="flex items-center gap-2">
+                    <span>{t.name}</span>
+                    <Badge variant="outline" className="text-[10px]">{t.language}</Badge>
+                    <Badge variant="outline" className="text-[10px]">{t.category}</Badge>
+                  </div>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        {selectedTemplate && (
+          <div className="rounded-lg border bg-muted/30 p-3 space-y-1">
+            <p className="text-[10px] font-medium text-muted-foreground uppercase">Pré-visualização</p>
+            {getHeaderText(selectedTemplate) && (
+              <p className="text-sm font-semibold">{getHeaderText(selectedTemplate)}</p>
+            )}
+            <p className="text-sm whitespace-pre-wrap">{getBody(selectedTemplate) || '(sem corpo)'}</p>
+          </div>
+        )}
+
+        {selectedTemplate && getHeaderMediaFormat(selectedTemplate) && (
+          <TemplateHeaderMediaField
+            format={getHeaderMediaFormat(selectedTemplate)!}
+            value={(content.template_params || {})['{{header_media}}'] || ''}
+            onChange={(url) => onChange({
+              ...content,
+              template_params: { ...(content.template_params || {}), ['{{header_media}}']: url },
+            })}
+          />
+        )}
+
+        {selectedTemplate && getTemplateParams(selectedTemplate).length > 0 && (
+          <div className="space-y-2">
+            <Label className="text-sm">Parâmetros do template</Label>
+            {getTemplateParams(selectedTemplate).map((p) => (
+              <div key={p} className="space-y-1">
+                <Label className="text-xs text-muted-foreground">{p}</Label>
+                <Input
+                  placeholder={`Valor para ${p} (use {nome}, {telefone}...)`}
+                  value={(content.template_params || {})[p] || ''}
+                  onChange={(e) => onChange({
+                    ...content,
+                    template_params: { ...(content.template_params || {}), [p]: e.target.value },
+                  })}
+                />
+              </div>
+            ))}
+            <VariablesBadgePanel onInsert={(v) => {
+              const params = getTemplateParams(selectedTemplate);
+              if (params.length === 0) return;
+              // Insert into the first empty param, or append to last
+              const firstEmpty = params.find(p => !(content.template_params || {})[p]) || params[params.length - 1];
+              onChange({
+                ...content,
+                template_params: {
+                  ...(content.template_params || {}),
+                  [firstEmpty]: ((content.template_params || {})[firstEmpty] || '') + v,
+                },
+              });
+            }} />
+          </div>
+        )}
+
+        {content.template_id && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="w-full"
+            onClick={() => onChange({
+              ...content,
+              media_type: 'text',
+              template_id: undefined,
+              template_name: undefined,
+              template_language: undefined,
+              template_components: undefined,
+              template_params: undefined,
+            })}
+          >
+            <X className="h-3 w-3 mr-1" /> Remover template
+          </Button>
+        )}
+      </TabsContent>
     </Tabs>
   );
 }
@@ -725,6 +983,82 @@ function InputNodeEditor({ content, onChange }: { content: Record<string, any>; 
 }
 
 // ============ Condition Node Editor ============
+// CRM Deal fields badge panel for conditions
+function CRMDealFieldsBadgePanel({ onInsert }: { onInsert: (variable: string) => void }) {
+  const [customFields, setCustomFields] = useState<Array<{ field_name: string; label: string }>>([]);
+  const [expanded, setExpanded] = useState(false);
+
+  const standardFields = [
+    { variable: 'deal_title', label: 'Título' },
+    { variable: 'deal_value', label: 'Valor' },
+    { variable: 'deal_status', label: 'Status' },
+    { variable: 'deal_stage_name', label: 'Etapa' },
+    { variable: 'deal_funnel_name', label: 'Funil' },
+    { variable: 'deal_company_name', label: 'Empresa' },
+    { variable: 'deal_source', label: 'Origem' },
+    { variable: 'deal_probability', label: 'Probabilidade' },
+  ];
+
+  useEffect(() => {
+    loadCustomFields();
+  }, []);
+
+  const loadCustomFields = async () => {
+    try {
+      const fields = await api<Array<{ field_name: string; label: string }>>('/api/crm/custom-fields?entity_type=deal');
+      setCustomFields(fields || []);
+    } catch (e) {
+      // silently fail
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <button 
+        type="button"
+        className="text-xs text-primary hover:underline flex items-center gap-1"
+        onClick={() => setExpanded(!expanded)}
+      >
+        <GitBranch className="h-3 w-3" />
+        Campos do Card CRM {expanded ? '▲' : '▼'}
+      </button>
+      {expanded && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-1">
+            {standardFields.map(f => (
+              <Badge
+                key={f.variable}
+                variant="secondary"
+                className="cursor-pointer hover:bg-primary hover:text-primary-foreground text-[10px]"
+                onClick={() => onInsert(f.variable)}
+              >
+                {f.label}
+              </Badge>
+            ))}
+          </div>
+          {customFields.length > 0 && (
+            <>
+              <p className="text-[10px] text-muted-foreground">Campos personalizados:</p>
+              <div className="flex flex-wrap gap-1">
+                {customFields.map(f => (
+                  <Badge
+                    key={f.field_name}
+                    variant="outline"
+                    className="cursor-pointer hover:bg-accent text-[10px]"
+                    onClick={() => onInsert(f.field_name)}
+                  >
+                    {f.label || f.field_name}
+                  </Badge>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ConditionNodeEditor({ content, onChange }: { content: Record<string, any>; onChange: (c: Record<string, any>) => void }) {
   const rules: ConditionRule[] = content.rules || [{ id: 'rule_1', variable: '', operator: 'equals', value: '' }];
 
@@ -792,8 +1126,13 @@ function ConditionNodeEditor({ content, onChange }: { content: Record<string, an
                 <Input
                   value={rule.variable}
                   onChange={(e) => updateRule(rule.id, 'variable', e.target.value)}
-                  placeholder="Variável (ex: nome_cliente)"
+                  placeholder="Variável (ex: deal_stage_name)"
                 />
+                <CRMDealFieldsBadgePanel onInsert={(v) => updateRule(rule.id, 'variable', v)} />
+                <VariablesBadgePanel onInsert={(v) => {
+                  const clean = v.replace(/[{}]/g, '');
+                  updateRule(rule.id, 'variable', clean);
+                }} />
                 <Select
                   value={rule.operator}
                   onValueChange={(v) => updateRule(rule.id, 'operator', v)}
@@ -839,12 +1178,25 @@ function ConditionNodeEditor({ content, onChange }: { content: Record<string, an
 function ActionNodeEditor({ content, onChange }: { content: Record<string, any>; onChange: (c: Record<string, any>) => void }) {
   const [tags, setTags] = useState<Array<{ id: string; name: string; color: string }>>([]);
   const [loadingTags, setLoadingTags] = useState(false);
+  const [funnels, setFunnels] = useState<Array<{ id: string; name: string; color: string }>>([]);
+  const [stages, setStages] = useState<Array<{ id: string; name: string; color: string; position: number }>>([]);
+  const [loadingFunnels, setLoadingFunnels] = useState(false);
+  const [loadingStages, setLoadingStages] = useState(false);
 
   useEffect(() => {
     if (content.action_type === 'add_tag' || content.action_type === 'remove_tag') {
       loadTags();
     }
+    if (content.action_type === 'move_kanban') {
+      loadFunnels();
+    }
   }, [content.action_type]);
+
+  useEffect(() => {
+    if (content.action_type === 'move_kanban' && content.funnel_id) {
+      loadStages(content.funnel_id);
+    }
+  }, [content.funnel_id, content.action_type]);
 
   const loadTags = async () => {
     setLoadingTags(true);
@@ -856,6 +1208,32 @@ function ActionNodeEditor({ content, onChange }: { content: Record<string, any>;
       console.error('Error loading tags:', error);
     } finally {
       setLoadingTags(false);
+    }
+  };
+
+  const loadFunnels = async () => {
+    setLoadingFunnels(true);
+    try {
+      const { api } = await import('@/lib/api');
+      const data = await api<Array<{ id: string; name: string; color: string }>>('/api/crm/funnels');
+      setFunnels(data);
+    } catch (error) {
+      console.error('Error loading funnels:', error);
+    } finally {
+      setLoadingFunnels(false);
+    }
+  };
+
+  const loadStages = async (funnelId: string) => {
+    setLoadingStages(true);
+    try {
+      const { api } = await import('@/lib/api');
+      const data = await api<{ stages: Array<{ id: string; name: string; color: string; position: number }> }>(`/api/crm/funnels/${funnelId}`);
+      setStages((data.stages || []).sort((a, b) => a.position - b.position));
+    } catch (error) {
+      console.error('Error loading stages:', error);
+    } finally {
+      setLoadingStages(false);
     }
   };
 
@@ -877,6 +1255,7 @@ function ActionNodeEditor({ content, onChange }: { content: Record<string, any>;
             <SelectItem value="send_email">Enviar e-mail</SelectItem>
             <SelectItem value="notify">Notificar equipe</SelectItem>
             <SelectItem value="notify_external">Notificar externa (WhatsApp)</SelectItem>
+            <SelectItem value="move_kanban">Mover card no Kanban</SelectItem>
             <SelectItem value="close_conversation">Encerrar conversa</SelectItem>
           </SelectContent>
         </Select>
@@ -981,7 +1360,7 @@ function ActionNodeEditor({ content, onChange }: { content: Record<string, any>;
           <div className="p-3 bg-muted rounded-lg space-y-1">
             <p className="text-xs font-medium">Variáveis disponíveis:</p>
             <div className="flex flex-wrap gap-1">
-              {['{nome}', '{telefone}', '{email}', '{mensagem}'].map(v => (
+              {['{nome}', '{telefone}', '{email}', '{mensagem}', '{deal_title}', '{deal_value}', '{company_name}'].map(v => (
                 <Badge key={v} variant="secondary" className="text-xs cursor-pointer hover:bg-primary/20"
                   onClick={() => onChange({ ...content, email_body: (content.email_body || '') + ' ' + v })}
                 >
@@ -990,6 +1369,7 @@ function ActionNodeEditor({ content, onChange }: { content: Record<string, any>;
               ))}
             </div>
           </div>
+          <VariablesBadgePanel onInsert={(v) => onChange({ ...content, email_body: (content.email_body || '') + ' ' + v })} />
           <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg">
             <p className="text-xs text-muted-foreground">
               💡 Configure o SMTP em <strong>Configurações → E-mail</strong> antes de usar esta ação.
@@ -1035,18 +1415,114 @@ function ActionNodeEditor({ content, onChange }: { content: Record<string, any>;
               Use {'{variavel}'} para inserir dados coletados no fluxo
             </p>
           </div>
-          <div className="p-3 bg-muted rounded-lg space-y-1">
-            <p className="text-xs font-medium">Variáveis disponíveis:</p>
-            <div className="flex flex-wrap gap-1">
-              {['{nome}', '{telefone}', '{email}', '{mensagem}'].map(v => (
-                <Badge key={v} variant="secondary" className="text-xs cursor-pointer hover:bg-primary/20"
-                  onClick={() => onChange({ ...content, external_message: (content.external_message || '') + ' ' + v })}
-                >
-                  {v}
-                </Badge>
-              ))}
-            </div>
+          <VariablesBadgePanel onInsert={(v) => onChange({ ...content, external_message: (content.external_message || '') + ' ' + v })} />
+        </div>
+      )}
+
+      {content.action_type === 'move_kanban' && (
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label>Funil CRM</Label>
+            {loadingFunnels ? (
+              <div className="flex items-center gap-2 text-sm text-muted-foreground p-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Carregando funis...
+              </div>
+            ) : funnels.length === 0 ? (
+              <div className="text-sm text-muted-foreground p-3 bg-muted rounded-lg">
+                Nenhum funil encontrado. Crie um funil no CRM primeiro.
+              </div>
+            ) : (
+              <Select
+                value={content.funnel_id || undefined}
+                onValueChange={(v) => {
+                  const selectedFunnel = funnels.find(f => f.id === v);
+                  onChange({ 
+                    ...content, 
+                    funnel_id: v, 
+                    funnel_name: selectedFunnel?.name || '',
+                    stage_id: '',
+                    stage_name: ''
+                  });
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Selecione um funil" />
+                </SelectTrigger>
+                <SelectContent>
+                  {funnels.map((funnel) => (
+                    <SelectItem key={funnel.id} value={funnel.id}>
+                      <div className="flex items-center gap-2">
+                        <div className="w-3 h-3 rounded-full" style={{ backgroundColor: funnel.color }} />
+                        {funnel.name}
+                      </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
           </div>
+
+          {content.funnel_id && (
+            <div className="space-y-2">
+              <Label>Etapa de destino</Label>
+              {loadingStages ? (
+                <div className="flex items-center gap-2 text-sm text-muted-foreground p-2">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Carregando etapas...
+                </div>
+              ) : stages.length === 0 ? (
+                <div className="text-sm text-muted-foreground p-3 bg-muted rounded-lg">
+                  Nenhuma etapa neste funil.
+                </div>
+              ) : (
+                <Select
+                  value={content.stage_id || undefined}
+                  onValueChange={(v) => {
+                    const selectedStage = stages.find(s => s.id === v);
+                    onChange({ 
+                      ...content, 
+                      stage_id: v, 
+                      stage_name: selectedStage?.name || ''
+                    });
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Selecione a etapa" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {stages.map((stage) => (
+                      <SelectItem key={stage.id} value={stage.id}>
+                        <div className="flex items-center gap-2">
+                          <div className="w-3 h-3 rounded-full" style={{ backgroundColor: stage.color }} />
+                          {stage.name}
+                        </div>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <Label>Título da negociação (opcional)</Label>
+            <Input
+              value={content.deal_title || ''}
+              onChange={(e) => onChange({ ...content, deal_title: e.target.value })}
+              placeholder="{nome} - Novo lead via fluxo"
+            />
+            <p className="text-xs text-muted-foreground">
+              Se já existir uma negociação do contato, ela será movida para a etapa selecionada
+            </p>
+          </div>
+
+          <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg space-y-1">
+            <p className="text-xs text-muted-foreground">
+              📋 Move a negociação do contato para a etapa selecionada no funil CRM. Se não existir negociação, cria uma nova automaticamente.
+            </p>
+          </div>
+          <VariablesBadgePanel onInsert={(v) => onChange({ ...content, deal_title: (content.deal_title || '') + ' ' + v })} />
         </div>
       )}
     </div>
@@ -1549,6 +2025,134 @@ function AIAgentNodeEditor({ content, onChange }: { content: Record<string, any>
         <Switch
           checked={content.continue_after_handoff || false}
           onCheckedChange={(v) => onChange({ ...content, continue_after_handoff: v })}
+        />
+      </div>
+    </div>
+  );
+}
+
+// ============ Wait Reply Node Editor ============
+function WaitReplyNodeEditor({ content, onChange }: { content: Record<string, any>; onChange: (c: Record<string, any>) => void }) {
+  return (
+    <div className="space-y-4">
+      <div className="p-3 bg-teal-500/10 border border-teal-500/30 rounded-lg">
+        <p className="text-sm font-medium text-teal-700 dark:text-teal-300 mb-1">⏳ Aguardar Resposta</p>
+        <p className="text-xs text-muted-foreground">
+          O fluxo pausará aqui e aguardará o contato responder. Se responder, segue pelo caminho "Respondeu". 
+          Se o tempo limite expirar sem resposta, segue pelo caminho "Timeout".
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label>Tempo limite de espera</Label>
+        <div className="flex gap-2">
+          <Input
+            type="number"
+            min={1}
+            value={content.timeout_value || 24}
+            onChange={(e) => onChange({ ...content, timeout_value: parseInt(e.target.value) || 1 })}
+            className="w-24"
+          />
+          <Select
+            value={content.timeout_unit || 'hours'}
+            onValueChange={(v) => onChange({ ...content, timeout_unit: v })}
+          >
+            <SelectTrigger className="flex-1">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="minutes">Minutos</SelectItem>
+              <SelectItem value="hours">Horas</SelectItem>
+              <SelectItem value="days">Dias</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <Label>Variável para armazenar resposta (opcional)</Label>
+        <Input
+          value={content.response_variable || ''}
+          onChange={(e) => onChange({ ...content, response_variable: e.target.value })}
+          placeholder="Ex: resposta_cliente"
+        />
+        <p className="text-xs text-muted-foreground">
+          Se preenchido, a mensagem de resposta do contato será salva nesta variável para uso em nós seguintes.
+        </p>
+      </div>
+
+      <div className="p-3 bg-muted rounded-lg space-y-2">
+        <p className="text-xs font-medium">📌 Saídas do nó:</p>
+        <div className="flex gap-4">
+          <div className="flex items-center gap-1.5">
+            <div className="w-2.5 h-2.5 rounded-full bg-green-500" />
+            <span className="text-xs">Respondeu</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className="w-2.5 h-2.5 rounded-full bg-orange-500" />
+            <span className="text-xs">Timeout (sem resposta)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============ External Send Node Editor ============
+function ExternalSendNodeEditor({ content, onChange }: { content: Record<string, any>; onChange: (c: Record<string, any>) => void }) {
+  const defaultTemplate = [
+    '🔔 Nova resposta recebida',
+    '',
+    'Contato: {nome}',
+    'Telefone: {telefone}',
+    'Resposta: {resposta_cliente}',
+    'Data/Hora: {data_hora}',
+  ].join('\n');
+
+  return (
+    <div className="space-y-4">
+      <div className="p-3 bg-indigo-500/10 border border-indigo-500/30 rounded-lg">
+        <p className="text-sm font-medium text-indigo-700 dark:text-indigo-300 mb-1">📤 Enviar para Número Externo</p>
+        <p className="text-xs text-muted-foreground">
+          Envia uma mensagem de WhatsApp para um número fixo (interno) usando a mesma conexão da conversa.
+          Ideal para notificar um responsável com a resposta capturada no fluxo.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label>Número de destino (com DDI, só dígitos)</Label>
+        <Input
+          value={content.phone || ''}
+          onChange={(e) => onChange({ ...content, phone: e.target.value })}
+          placeholder="5511999999999"
+        />
+        <p className="text-xs text-muted-foreground">
+          Ex.: 55 + DDD + número. Pode usar variáveis, ex.: <code>{'{telefone_supervisor}'}</code>.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label>Mensagem</Label>
+        <Textarea
+          value={content.message ?? defaultTemplate}
+          onChange={(e) => onChange({ ...content, message: e.target.value })}
+          rows={8}
+          className="font-mono text-sm"
+        />
+        <VariablesBadgePanel
+          onInsert={(v) => onChange({ ...content, message: ((content.message ?? defaultTemplate) + ' ' + v) })}
+        />
+        <p className="text-xs text-muted-foreground">
+          Variáveis extras injetadas no envio: <code>{'{data}'}</code>, <code>{'{hora}'}</code>, <code>{'{data_hora}'}</code>,
+          além da resposta capturada pelo nó "Aguardar Resposta" (use o mesmo nome configurado lá, ex.: <code>{'{resposta_cliente}'}</code>).
+        </p>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <Label className="text-sm">Continuar fluxo em caso de erro</Label>
+        <Switch
+          checked={content.continue_on_error || false}
+          onCheckedChange={(v) => onChange({ ...content, continue_on_error: v })}
         />
       </div>
     </div>

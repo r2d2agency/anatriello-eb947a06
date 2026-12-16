@@ -19,20 +19,23 @@ import {
   AlertCircle,
   Volume2,
   VolumeX,
-  Pause as PauseIcon
+  Pause as PauseIcon,
+  Search,
+  Download
 } from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { Input } from "@/components/ui/input";
 
 interface CampaignMessage {
   id: string;
   phone: string;
   contact_name?: string;
   message_template_name?: string;
-  status: 'pending' | 'sent' | 'failed';
+  status: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
   sent_at?: string;
   scheduled_at?: string;
   error_message?: string;
@@ -75,6 +78,8 @@ const statusConfig = {
   sent: { icon: CheckCircle2, label: "Enviado", color: "text-green-500", bgColor: "bg-green-500/10" },
   failed: { icon: XCircle, label: "Falhou", color: "text-red-500", bgColor: "bg-red-500/10" },
   pending: { icon: Clock, label: "Aguardando", color: "text-yellow-500", bgColor: "bg-yellow-500/10" },
+  processing: { icon: Loader2, label: "Enviando", color: "text-blue-500", bgColor: "bg-blue-500/10" },
+  cancelled: { icon: AlertCircle, label: "Cancelado", color: "text-muted-foreground", bgColor: "bg-muted" },
 };
 
 // Translate common error messages to Portuguese
@@ -86,22 +91,24 @@ const translateError = (error?: string): string => {
     "number not on whatsapp": "Número não está no WhatsApp",
     "invalid number": "Número inválido",
     "connection closed": "Conexão fechada",
-    "timeout": "Tempo esgotado",
-    "rate limit": "Limite de envio atingido",
+    "timeout": "Tempo esgotado (15s)",
+    "rate limit": "Limite de envio atingido (Spam)",
     "blocked": "Número bloqueado",
     "not found": "Número não encontrado",
-    "unauthorized": "Não autorizado",
-    "instance not connected": "Conexão não ativa",
-    "failed to send": "Falha no envio",
+    "unauthorized": "Token de autenticação inválido",
+    "instance not connected": "Conexão não ativa no backend",
+    "failed to send": "Falha genérica no envio",
     "media not found": "Mídia não encontrada",
     "invalid media": "Mídia inválida",
     "file too large": "Arquivo muito grande",
     "unsupported media type": "Tipo de mídia não suportado",
-    "network error": "Erro de rede",
-    "server error": "Erro do servidor",
+    "network error": "Erro de rede / DNS",
+    "server error": "Erro interno da Meta/Servidor",
+    "190": "Token expirado ou revogado (Reconecte)",
+    "401": "Erro de autenticação na Meta",
   };
 
-  const lowerError = error.toLowerCase();
+  const lowerError = String(error || "").toLowerCase();
   
   for (const [key, translation] of Object.entries(errorTranslations)) {
     if (lowerError.includes(key)) {
@@ -109,9 +116,14 @@ const translateError = (error?: string): string => {
     }
   }
 
-  // If no translation found, return a cleaned version
-  if (error.length > 50) {
-    return error.substring(0, 47) + "...";
+  // Handle Meta specific error codes if present in the string
+  const metaErrorCodeMatch = lowerError.match(/#(\d+):/);
+  if (metaErrorCodeMatch && errorTranslations[metaErrorCodeMatch[1]]) {
+    return errorTranslations[metaErrorCodeMatch[1]];
+  }
+
+  if (error.length > 500) {
+    return error.substring(0, 497) + "...";
   }
   
   return error;
@@ -120,7 +132,9 @@ const translateError = (error?: string): string => {
 export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetailModalProps) {
   const [loading, setLoading] = useState(false);
   const [details, setDetails] = useState<CampaignDetails | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'sent' | 'failed' | 'pending'>('all');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
   const [countdown, setCountdown] = useState(10);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const prevStatusRef = useRef<string | null>(null);
@@ -190,8 +204,55 @@ export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetai
       prevStatusRef.current = null;
       loadDetails();
       setCountdown(10);
+      setSearchTerm('');
+      setStatusFilter('all');
     }
   }, [open, campaignId, loadDetails]);
+
+  const exportFilteredMessages = () => {
+    if (!details?.messages) return;
+
+    const filtered = details.messages.filter(msg => {
+      const matchesStatus = statusFilter === 'all' || msg.status === statusFilter;
+      const search = searchTerm.toLowerCase().trim();
+      
+      // Clean search term and phone for better matching
+      const cleanSearch = search.replace(/\D/g, '');
+      const cleanPhone = msg.phone.replace(/\D/g, '');
+
+      const matchesSearch = !search || 
+        (msg.contact_name?.toLowerCase().includes(search)) || 
+        (msg.phone.includes(search)) ||
+        (cleanSearch !== '' && cleanPhone.includes(cleanSearch));
+      return matchesStatus && matchesSearch;
+    });
+
+    if (filtered.length === 0) {
+      toast.error("Nenhum dado para exportar com os filtros atuais");
+      return;
+    }
+
+    const headers = ["Nome", "Telefone", "Status", "Data de Envio", "Erro"];
+    const rows = filtered.map(msg => [
+      msg.contact_name || "",
+      msg.phone,
+      msg.status === 'sent' ? 'Enviado' : msg.status === 'failed' ? 'Falha' : 'Pendente',
+      msg.sent_at ? format(new Date(msg.sent_at), "dd/MM/yyyy HH:mm:ss") : "",
+      msg.error_message || ""
+    ]);
+
+    const csvContent = [headers, ...rows].map(e => e.join(",")).join("\n");
+    const blob = new Blob(["\ufeff" + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    link.setAttribute("href", url);
+    link.setAttribute("download", `campanha_${details.campaign.name.replace(/\s+/g, '_')}_detalhes.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success("Exportação concluída com sucesso!");
+  };
 
   // Auto-refresh for running and pending campaigns
   useEffect(() => {
@@ -223,10 +284,10 @@ export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetai
 
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+      <DialogContent className="max-w-4xl max-h-[95vh] flex flex-col overflow-hidden">
         <DialogHeader>
-          <div className="flex items-center justify-between">
-            <DialogTitle className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-4">
+            <DialogTitle className="flex items-center gap-2 truncate">
               <MessageSquare className="h-5 w-5 text-primary" />
               {details?.campaign?.name || 'Carregando...'}
             </DialogTitle>
@@ -284,7 +345,7 @@ export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetai
             </div>
           </div>
           <DialogDescription>
-            Acompanhe o progresso e status das mensagens da campanha.
+            Acompanhe o progresso e status das mensagens da campanha. Você pode ver os erros detalhados na lista abaixo.
           </DialogDescription>
         </DialogHeader>
 
@@ -369,14 +430,97 @@ export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetai
 
             {/* Messages List */}
             <div className="flex-1 min-h-0">
-              <h3 className="text-sm font-medium mb-2 flex items-center gap-2">
-                <Users className="h-4 w-4" />
-                Contatos ({details.messages.length})
-              </h3>
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-2">
+                <div className="flex items-center gap-4">
+                  <h3 className="text-sm font-medium flex items-center gap-2 whitespace-nowrap">
+                    <Users className="h-4 w-4" />
+                    Contatos ({details.messages.length})
+                  </h3>
+                  
+                  <div className="relative w-full md:w-64">
+                    <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                    <Input
+                      placeholder="Buscar nome ou telefone..."
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      className="pl-8 h-8 text-xs"
+                    />
+                  </div>
+                </div>
+                
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1 bg-accent/30 p-1 rounded-md">
+                    <Badge 
+                      variant={statusFilter === 'all' ? "default" : "outline"}
+                      className="cursor-pointer text-[10px] px-2 py-0 h-6"
+                      onClick={() => setStatusFilter('all')}
+                    >
+                      Todos
+                    </Badge>
+                    <Badge 
+                      variant={statusFilter === 'sent' ? "default" : "outline"}
+                      className={cn(
+                        "cursor-pointer text-[10px] px-2 py-0 h-6", 
+                        statusFilter !== 'sent' && "text-green-500 hover:bg-green-500/10 border-green-500/30"
+                      )}
+                      onClick={() => setStatusFilter('sent')}
+                    >
+                      Enviados
+                    </Badge>
+                    <Badge 
+                      variant={statusFilter === 'failed' ? "default" : "outline"}
+                      className={cn(
+                        "cursor-pointer text-[10px] px-2 py-0 h-6", 
+                        statusFilter !== 'failed' && "text-red-500 hover:bg-red-500/10 border-red-500/30"
+                      )}
+                      onClick={() => setStatusFilter('failed')}
+                    >
+                      Erros
+                    </Badge>
+                    <Badge 
+                      variant={statusFilter === 'pending' ? "default" : "outline"}
+                      className={cn(
+                        "cursor-pointer text-[10px] px-2 py-0 h-6", 
+                        statusFilter !== 'pending' && "text-yellow-500 hover:bg-yellow-500/10 border-yellow-500/30"
+                      )}
+                      onClick={() => setStatusFilter('pending')}
+                    >
+                      Pendentes
+                    </Badge>
+                  </div>
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 gap-2 text-xs"
+                    onClick={exportFilteredMessages}
+                    title="Exportar filtros atuais para CSV"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Exportar
+                  </Button>
+                </div>
+              </div>
+
               <ScrollArea className="h-[40vh] rounded-lg border">
                 <div className="divide-y divide-border">
-                  {details.messages.map((msg) => {
-                    const config = statusConfig[msg.status];
+                  {details.messages
+                    .filter(msg => {
+                      const matchesStatus = statusFilter === 'all' || msg.status === statusFilter;
+                      const search = searchTerm.toLowerCase().trim();
+                      
+                      // Clean search term and phone for better matching
+                      const cleanSearch = search.replace(/\D/g, '');
+                      const cleanPhone = msg.phone.replace(/\D/g, '');
+
+                      const matchesSearch = !search || 
+                        (msg.contact_name?.toLowerCase().includes(search)) || 
+                        (msg.phone.includes(search)) ||
+                        (cleanSearch !== '' && cleanPhone.includes(cleanSearch));
+                      return matchesStatus && matchesSearch;
+                    })
+                    .map((msg) => {
+                    const config = statusConfig[msg.status] || statusConfig.pending;
                     const StatusIcon = config.icon;
                     
                     return (
@@ -417,7 +561,7 @@ export function CampaignDetailModal({ campaignId, open, onClose }: CampaignDetai
                           {msg.status === 'failed' && (
                             <div className="text-xs text-right">
                               <span className="text-red-500 font-medium">Falhou</span>
-                              <div className="text-red-400 max-w-[180px]" title={msg.error_message}>
+                              <div className="text-red-400 max-w-[500px] break-words text-xs leading-tight" title={msg.error_message}>
                                 {translateError(msg.error_message)}
                               </div>
                             </div>

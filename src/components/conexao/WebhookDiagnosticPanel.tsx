@@ -23,12 +23,13 @@ import {
   Copy,
   Play,
   Radio,
+  Bug,
 } from "lucide-react";
 
 interface Connection {
   id: string;
   name: string;
-  provider?: 'evolution' | 'wapi' | 'meta';
+  provider?: 'evolution' | 'wapi' | 'meta' | 'uazapi';
   instance_name: string;
   instance_id?: string;
   status: string;
@@ -77,34 +78,37 @@ interface DiagnosticResult {
   errors: string[];
 }
 
-interface WapiDiagnosticResult {
-  connection: {
-    id: string;
-    name: string;
-    instanceId: string;
-    status: string;
-    provider: string;
-  };
-  instanceStatus: {
-    connected: boolean;
-    phoneNumber: string | null;
-    error?: string;
-  } | null;
-  webhooksConfigured: {
-    success: boolean;
-    configured: number;
-    total: number;
-    results: Array<{
-      type: string;
-      success: boolean;
-      status?: number;
-      error?: string;
-    }>;
-  } | null;
-  webhookEndpoint: string;
-  healthy: boolean;
-  errors: string[];
-}
+ interface UniversalDiagnosticResult {
+   connection: {
+     id: string;
+     name: string;
+     instanceId: string;
+     status: string;
+     provider: string;
+   };
+   instanceStatus: {
+     connected: boolean;
+     phoneNumber: string | null;
+     error?: string;
+   } | null;
+   webhooksConfigured: {
+     success: boolean;
+     configured: number;
+     total: number;
+     results: Array<{
+       type: string;
+       success: boolean;
+       status?: number;
+       error?: string;
+     }>;
+   } | null;
+   webhookEndpoint: string;
+   healthy: boolean;
+   errors: string[];
+ }
+ 
+ type WapiDiagnosticResult = UniversalDiagnosticResult;
+ type UazapiDiagnosticResult = UniversalDiagnosticResult;
 
 interface WebhookEvent {
   at: string;
@@ -150,32 +154,83 @@ interface Props {
 }
 
 export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
-  // Detect W-API: explicit provider OR has instance_id
-  const isWapi = connection.provider === 'wapi' || 
+  // Detect provider type
+  const isMeta = connection.provider === 'meta';
+   const isUazapi = connection.provider === 'uazapi';
+   const isWapi = !isMeta && !isUazapi && (connection.provider === 'wapi' || 
     (!!connection.instance_id && !connection.instance_name) ||
-    (!!connection.instance_id && connection.instance_id.length > 0);
+    (!!connection.instance_id && connection.instance_id.length > 0));
   
   const [loading, setLoading] = useState(true);
   const [reconfiguring, setReconfiguring] = useState(false);
   const [diagnostic, setDiagnostic] = useState<DiagnosticResult | null>(null);
-  const [wapiDiagnostic, setWapiDiagnostic] = useState<WapiDiagnosticResult | null>(null);
+   const [wapiDiagnostic, setWapiDiagnostic] = useState<WapiDiagnosticResult | null>(null);
+   const [uazapiDiagnostic, setUazapiDiagnostic] = useState<UazapiDiagnosticResult | null>(null);
+  const [metaDiagnostic, setMetaDiagnostic] = useState<{
+    status: string;
+    phoneNumber?: string | null;
+    webhookEndpoint: string;
+    healthy: boolean;
+    errors: string[];
+  } | null>(null);
 
   // Evolution webhook events (persisted on backend)
   const [events, setEvents] = useState<WebhookEvent[]>([]);
   const [eventsLoading, setEventsLoading] = useState(false);
 
   // W-API diagnostics (in-memory on backend)
-  const [wapiEvents, setWapiEvents] = useState<WapiWebhookEvent[]>([]);
+   const [wapiEvents, setWapiEvents] = useState<WapiWebhookEvent[]>([]);
+   const [uazapiEvents, setUazapiEvents] = useState<any[]>([]);
+   const [uazapiEventsLoading, setUazapiEventsLoading] = useState(false);
   const [wapiEventsLoading, setWapiEventsLoading] = useState(false);
   const [wapiSendAttempts, setWapiSendAttempts] = useState<WapiSendAttempt[]>([]);
   const [wapiSendAttemptsLoading, setWapiSendAttemptsLoading] = useState(false);
   const [endpointDiscovery, setEndpointDiscovery] = useState<EndpointDiscoveryEntry[]>([]);
   const [endpointDiscoveryLoading, setEndpointDiscoveryLoading] = useState(false);
 
+  // Meta webhook events log
+  const [metaEvents, setMetaEvents] = useState<Array<{ type: string; data: any; timestamp: string; level?: string; connectionId?: string | null; requestId?: string | null }>>([]);
+  const [metaEventsLoading, setMetaEventsLoading] = useState(false);
+
   const fetchDiagnostic = useCallback(async () => {
     setLoading(true);
     try {
-      if (isWapi) {
+      if (isMeta) {
+        // Meta Cloud API - check status and show webhook info
+        try {
+          const statusResult = await api<{
+            status: string;
+            phoneNumber?: string | null;
+            error?: string | null;
+          }>(`/api/evolution/${connection.id}/status`);
+
+          const webhookEndpoint = `${API_URL}/api/meta/webhook`;
+          const errors: string[] = [];
+
+          if (statusResult.status !== 'connected') {
+            errors.push('Conexão Meta não ativa');
+            if (statusResult.error) errors.push(`Detalhe: ${statusResult.error}`);
+          }
+
+          setMetaDiagnostic({
+            status: statusResult.status,
+            phoneNumber: statusResult.phoneNumber || null,
+            webhookEndpoint,
+            healthy: statusResult.status === 'connected',
+            errors,
+          });
+        } catch (error: any) {
+          setMetaDiagnostic({
+            status: 'connected',
+            phoneNumber: connection.phone_number || null,
+            webhookEndpoint: `${API_URL}/api/meta/webhook`,
+            healthy: true,
+            errors: [],
+          });
+        }
+        setDiagnostic(null);
+        setWapiDiagnostic(null);
+      } else if (isWapi) {
         // For W-API, we check status and webhook configuration
         const statusResult = await api<{
           status: string;
@@ -211,12 +266,53 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
           errors,
         };
         
-        setWapiDiagnostic(wapiDiag);
-        setDiagnostic(null);
-      } else {
+         setWapiDiagnostic(wapiDiag);
+         setUazapiDiagnostic(null);
+         setDiagnostic(null);
+         setMetaDiagnostic(null);
+       } else if (isUazapi) {
+         const statusResult = await api<{
+           status: string;
+           phoneNumber?: string | null;
+           error?: string | null;
+         }>(`/api/evolution/${connection.id}/status`);
+ 
+         const webhookEndpoint = `${API_URL}/api/uazapi/webhook`;
+         const errors: string[] = [];
+ 
+         if (statusResult.status !== 'connected') {
+           errors.push('UAZAPI não conectada');
+           if (statusResult.error) errors.push(`Detalhe: ${statusResult.error}`);
+         }
+ 
+         const uazapiDiag: UazapiDiagnosticResult = {
+           connection: {
+             id: connection.id,
+             name: connection.name,
+             instanceId: connection.instance_id || '',
+             status: statusResult.status,
+             provider: 'uazapi',
+           },
+           instanceStatus: {
+             connected: statusResult.status === 'connected',
+             phoneNumber: statusResult.phoneNumber || null,
+             error: statusResult.error || undefined,
+           },
+           webhooksConfigured: null,
+           webhookEndpoint,
+           healthy: statusResult.status === 'connected',
+           errors,
+         };
+         
+         setUazapiDiagnostic(uazapiDiag);
+         setWapiDiagnostic(null);
+         setDiagnostic(null);
+         setMetaDiagnostic(null);
+       } else {
         const result = await api<DiagnosticResult>(`/api/evolution/${connection.id}/webhook-diagnostic`);
         setDiagnostic(result);
         setWapiDiagnostic(null);
+        setMetaDiagnostic(null);
       }
     } catch (error: any) {
       toast.error(error.message || "Erro ao carregar diagnóstico");
@@ -240,7 +336,7 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [connection.id, connection.name, connection.instance_id, isWapi]);
+  }, [connection.id, connection.name, connection.instance_id, connection.phone_number, isWapi, isMeta]);
 
   const fetchEvents = useCallback(async () => {
     if (isWapi) return; // Evolution only
@@ -256,7 +352,36 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
     }
   }, [connection.id, isWapi]);
 
-  const fetchWapiEvents = useCallback(async () => {
+   const fetchUazapiEvents = useCallback(async () => {
+     if (!isUazapi) return;
+     setUazapiEventsLoading(true);
+     try {
+       const params = new URLSearchParams({ limit: '100' });
+       if (connection.id) params.set('connectionId', connection.id);
+       if (connection.instance_id) params.set('instanceId', connection.instance_id);
+       const result = await api<{ events: any[] }>(`/api/uazapi/events?${params.toString()}`);
+       setUazapiEvents(result.events || []);
+     } catch (error) {
+       console.error('Error fetching UAZAPI events:', error);
+     } finally {
+       setUazapiEventsLoading(false);
+     }
+   }, [connection.instance_id, isUazapi]);
+ 
+   const handleClearUazapiEvents = async () => {
+     try {
+        const params = new URLSearchParams();
+        if (connection.id) params.set('connectionId', connection.id);
+        if (connection.instance_id) params.set('instanceId', connection.instance_id);
+        await api(`/api/uazapi/events?${params.toString()}`, { method: 'DELETE' });
+       setUazapiEvents([]);
+       toast.success('Eventos UAZAPI limpos');
+     } catch (error: any) {
+       toast.error(error.message || 'Erro ao limpar eventos UAZAPI');
+     }
+   };
+ 
+   const fetchWapiEvents = useCallback(async () => {
     if (!isWapi) return;
 
     setWapiEventsLoading(true);
@@ -369,32 +494,80 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
     toast.success("Copiado!");
   };
 
+  const fetchMetaEvents = useCallback(async () => {
+    setMetaEventsLoading(true);
+    try {
+      const result = await api<{ events: Array<{ type: string; data: any; timestamp: string; level?: string; connectionId?: string | null; requestId?: string | null }> }>(`/api/meta/webhook-log?connectionId=${connection.id}&limit=200`);
+      setMetaEvents(result.events || []);
+    } catch {
+      // ignore
+    } finally {
+      setMetaEventsLoading(false);
+    }
+  }, [connection.id]);
+
+  const handleClearMetaEvents = async () => {
+    try {
+      await api(`/api/meta/webhook-log?connectionId=${connection.id}`, { method: "DELETE" });
+      setMetaEvents([]);
+      toast.success("Logs Meta limpos");
+    } catch (error: any) {
+      toast.error(error.message || "Erro ao limpar logs Meta");
+    }
+  };
+
+  const getMetaEventBadgeVariant = (eventType: string, level?: string) => {
+    if (level === "error" || eventType.includes("error") || eventType.includes("rejected") || eventType.includes("not_found")) {
+      return "destructive" as const;
+    }
+
+    if (eventType.includes("unsupported")) {
+      return "destructive" as const;
+    }
+
+    if (eventType.includes("success") || eventType.includes("saved") || eventType.includes("matched") || eventType.includes("acknowledged")) {
+      return "default" as const;
+    }
+
+    return "outline" as const;
+  };
+
   useEffect(() => {
     fetchDiagnostic();
 
-    if (isWapi) {
-      fetchWapiEvents();
-      fetchWapiSendAttempts();
-      fetchEndpointDiscovery();
-    } else {
-      fetchEvents();
-    }
-  }, [fetchDiagnostic, fetchEvents, fetchWapiEvents, fetchWapiSendAttempts, fetchEndpointDiscovery, isWapi]);
+     if (isMeta) {
+       fetchMetaEvents();
+     } else if (isWapi) {
+       fetchWapiEvents();
+       fetchWapiSendAttempts();
+       fetchEndpointDiscovery();
+     } else if (isUazapi) {
+       fetchUazapiEvents();
+     } else {
+       fetchEvents();
+     }
+   }, [fetchDiagnostic, fetchEvents, fetchWapiEvents, fetchWapiSendAttempts, fetchEndpointDiscovery, fetchMetaEvents, fetchUazapiEvents, isWapi, isMeta, isUazapi]);
 
   // Auto-refresh every 3 seconds
   useEffect(() => {
-    const interval = setInterval(() => {
-      if (isWapi) {
-        fetchWapiEvents();
-        fetchWapiSendAttempts();
-        fetchEndpointDiscovery();
-      } else {
-        fetchEvents();
-      }
-    }, 3000);
+    if (isMeta) {
+      const interval = setInterval(fetchMetaEvents, 5000);
+      return () => clearInterval(interval);
+    }
+     const interval = setInterval(() => {
+       if (isWapi) {
+         fetchWapiEvents();
+         fetchWapiSendAttempts();
+         fetchEndpointDiscovery();
+       } else if (isUazapi) {
+         fetchUazapiEvents();
+       } else {
+         fetchEvents();
+       }
+     }, 3000);
 
     return () => clearInterval(interval);
-  }, [fetchEvents, fetchWapiEvents, fetchWapiSendAttempts, fetchEndpointDiscovery, isWapi]);
+  }, [fetchEvents, fetchWapiEvents, fetchWapiSendAttempts, fetchEndpointDiscovery, fetchMetaEvents, isWapi, isMeta]);
 
   if (loading) {
     return (
@@ -411,8 +584,188 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
       <XCircle className="h-4 w-4 text-destructive" />
     );
 
-  // W-API Diagnostic View
-  if (isWapi && wapiDiagnostic) {
+   // UAZAPI Diagnostic View
+   if (isUazapi && uazapiDiagnostic) {
+     return (
+       <div className="space-y-6">
+         {/* Header */}
+         <div className="flex items-center justify-between">
+           <div>
+             <h2 className="text-xl font-semibold flex items-center gap-2">
+               <Activity className="h-5 w-5 text-primary" />
+               Diagnóstico UAZAPI: {connection.name}
+             </h2>
+             <p className="text-sm text-muted-foreground mt-1">
+               Instance ID / Token: <code className="text-xs bg-muted px-1 py-0.5 rounded">{connection.instance_id}</code>
+             </p>
+           </div>
+           <div className="flex items-center gap-2">
+             <Button variant="outline" size="sm" onClick={fetchDiagnostic} disabled={loading}>
+               <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} />
+               Atualizar
+             </Button>
+             {onClose && (
+               <Button variant="ghost" size="sm" onClick={onClose}>
+                 Fechar
+               </Button>
+             )}
+           </div>
+         </div>
+ 
+         {/* Health Status */}
+         <Card>
+           <CardHeader className="pb-3">
+             <CardTitle className="text-base flex items-center gap-2">
+               {uazapiDiagnostic.healthy ? (
+                 <Badge variant="default" className="bg-green-500">
+                   <CheckCircle className="h-3 w-3 mr-1" />
+                   Conectado
+                 </Badge>
+               ) : (
+                 <Badge variant="destructive">
+                   <AlertTriangle className="h-3 w-3 mr-1" />
+                   Problemas Detectados
+                 </Badge>
+               )}
+               <Badge variant="outline" className="ml-2">
+                 UAZAPI
+               </Badge>
+             </CardTitle>
+           </CardHeader>
+           {uazapiDiagnostic.errors && uazapiDiagnostic.errors.length > 0 && (
+             <CardContent className="pt-0">
+               <div className="space-y-2">
+                 {uazapiDiagnostic.errors.map((err, i) => (
+                   <div key={i} className="flex items-start gap-2 text-sm text-destructive">
+                     <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                     <span>{err}</span>
+                   </div>
+                 ))}
+               </div>
+             </CardContent>
+           )}
+         </Card>
+ 
+         {/* Instance Status */}
+         <Card>
+           <CardHeader className="pb-2">
+             <CardTitle className="text-sm flex items-center gap-2">
+               <Server className="h-4 w-4" />
+               Estado da Instância UAZAPI
+             </CardTitle>
+           </CardHeader>
+           <CardContent>
+             <div className="grid grid-cols-2 gap-4 text-sm">
+               <div className="flex items-center gap-2">
+                 <StatusIcon ok={uazapiDiagnostic.instanceStatus?.connected || false} />
+                 <span className="text-muted-foreground">Status:</span>
+                 <Badge
+                   variant={uazapiDiagnostic.instanceStatus?.connected ? "default" : "outline"}
+                   className={uazapiDiagnostic.instanceStatus?.connected ? "bg-green-500" : ""}
+                 >
+                   {uazapiDiagnostic.instanceStatus?.connected ? "Conectado" : "Desconectado"}
+                 </Badge>
+               </div>
+               <div>
+                 <span className="text-muted-foreground">Telefone:</span>
+                 <span className="ml-2">{uazapiDiagnostic.instanceStatus?.phoneNumber || "—"}</span>
+               </div>
+             </div>
+           </CardContent>
+         </Card>
+ 
+         {/* Webhook Configuration */}
+         <Card>
+           <CardHeader className="pb-2">
+             <CardTitle className="text-sm flex items-center gap-2">
+               <Webhook className="h-4 w-4" />
+               Configuração de Webhooks
+             </CardTitle>
+             <CardDescription>
+                Configure este URL base no painel da UAZAPI. Se ela montar a URL final automaticamente, use também os eventos/tipos `messages`.
+             </CardDescription>
+           </CardHeader>
+           <CardContent className="space-y-4">
+             <div className="space-y-2 text-sm">
+               <div className="flex items-center gap-2">
+                 <span className="text-muted-foreground">URL do Webhook:</span>
+                 <div className="flex items-center gap-1 flex-1 min-w-0">
+                   <code className="text-xs bg-muted px-1 py-0.5 rounded truncate flex-1">
+                     {uazapiDiagnostic.webhookEndpoint}
+                   </code>
+                   <Button
+                     variant="ghost"
+                     size="sm"
+                     className="h-6 w-6 p-0"
+                     onClick={() => copyToClipboard(uazapiDiagnostic.webhookEndpoint)}
+                   >
+                     <Copy className="h-3 w-3" />
+                   </Button>
+                 </div>
+               </div>
+             </div>
+           </CardContent>
+         </Card>
+ 
+         {/* Monitor */}
+         <Card>
+           <CardHeader className="pb-2">
+             <CardTitle className="text-sm flex items-center gap-2">
+               <Activity className="h-4 w-4" />
+               Monitor de Eventos (UAZAPI)
+             </CardTitle>
+             <CardDescription>
+               Log em tempo real dos webhooks recebidos da UAZAPI.
+             </CardDescription>
+           </CardHeader>
+           <CardContent>
+             <div className="flex items-center justify-between gap-2 mb-3">
+               <div className="text-xs text-muted-foreground">
+                 {uazapiEvents.length ? `${uazapiEvents.length} eventos registrados` : 'Aguardando eventos...'}
+               </div>
+               <div className="flex items-center gap-2">
+                 <Button variant="outline" size="sm" onClick={fetchUazapiEvents} disabled={uazapiEventsLoading}>
+                   <RefreshCw className={`h-4 w-4 mr-2 ${uazapiEventsLoading ? 'animate-spin' : ''}`} />
+                   Atualizar
+                 </Button>
+                 <Button variant="destructive" size="sm" onClick={handleClearUazapiEvents}>
+                   <Trash2 className="h-4 w-4 mr-2" />
+                   Limpar
+                 </Button>
+               </div>
+             </div>
+ 
+             <ScrollArea className="h-[400px] rounded-md border border-border">
+               <div className="p-3 space-y-3">
+                 {uazapiEvents.length === 0 ? (
+                   <div className="flex flex-col items-center justify-center py-12 text-center text-muted-foreground">
+                     <MessageSquare className="h-10 w-10 mb-2 opacity-20" />
+                     <p className="text-sm">Nenhum evento registrado ainda.</p>
+                      <p className="text-xs">O backend aceita tanto a URL base quanto o formato final com /evento/tipodemensagem.</p>
+                   </div>
+                 ) : (
+                   uazapiEvents.map((ev, i) => (
+                     <div key={i} className="rounded-md border border-border p-3">
+                       <div className="flex items-center justify-between gap-2">
+                         <div className="text-xs text-muted-foreground">{new Date(ev.at).toLocaleString()}</div>
+                         <Badge variant="outline">{ev.eventType || 'webhook'}</Badge>
+                       </div>
+                       <pre className="mt-2 text-[10px] leading-tight whitespace-pre-wrap break-words bg-muted/40 rounded p-2 overflow-hidden max-h-[150px]">
+                         {JSON.stringify(ev.payload || ev, null, 2)}
+                       </pre>
+                     </div>
+                   ))
+                 )}
+               </div>
+             </ScrollArea>
+           </CardContent>
+         </Card>
+       </div>
+     );
+   }
+ 
+   // W-API Diagnostic View
+   if (isWapi && wapiDiagnostic) {
     return (
       <div className="space-y-6">
         {/* Header */}
@@ -783,7 +1136,252 @@ export function WebhookDiagnosticPanel({ connection, onClose }: Props) {
     );
   }
 
-  // Evolution Diagnostic View (original)
+  // Meta Cloud API Diagnostic View
+  if (isMeta && metaDiagnostic) {
+    return (
+      <div className="space-y-6">
+        {/* Header */}
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-xl font-semibold flex items-center gap-2">
+              <Activity className="h-5 w-5 text-primary" />
+              Diagnóstico Meta Cloud API: {connection.name}
+            </h2>
+            <p className="text-sm text-muted-foreground mt-1">
+              Provedor: <Badge variant="outline" className="ml-1">Meta Cloud API</Badge>
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={fetchDiagnostic} disabled={loading}>
+              <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} />
+              Atualizar
+            </Button>
+            {onClose && (
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                Fechar
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {/* Health Status */}
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base flex items-center gap-2">
+              {metaDiagnostic.healthy ? (
+                <Badge variant="default" className="bg-green-500">
+                  <CheckCircle className="h-3 w-3 mr-1" />
+                  Saudável
+                </Badge>
+              ) : (
+                <Badge variant="destructive">
+                  <AlertTriangle className="h-3 w-3 mr-1" />
+                  Problemas Detectados
+                </Badge>
+              )}
+              <Badge variant="outline" className="ml-2">
+                Meta Cloud API
+              </Badge>
+            </CardTitle>
+          </CardHeader>
+          {metaDiagnostic.errors.length > 0 && (
+            <CardContent className="pt-0">
+              <div className="space-y-2">
+                {metaDiagnostic.errors.map((err, i) => (
+                  <div key={i} className="flex items-start gap-2 text-sm text-destructive">
+                    <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                    <span>{err}</span>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          )}
+        </Card>
+
+        {/* Status */}
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Server className="h-4 w-4" />
+              Estado da Conexão
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-2 gap-4 text-sm">
+              <div className="flex items-center gap-2">
+                <StatusIcon ok={metaDiagnostic.status === 'connected'} />
+                <span className="text-muted-foreground">Status:</span>
+                <Badge
+                  variant={metaDiagnostic.status === 'connected' ? "default" : "outline"}
+                  className={metaDiagnostic.status === 'connected' ? "bg-green-500" : ""}
+                >
+                  {metaDiagnostic.status === 'connected' ? "Conectado" : metaDiagnostic.status}
+                </Badge>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Telefone:</span>
+                <span className="ml-2">{metaDiagnostic.phoneNumber || connection.phone_number || "—"}</span>
+              </div>
+              <div className="col-span-2">
+                <span className="text-muted-foreground">Status DB:</span>
+                <span className="ml-2 font-medium">{connection.status}</span>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Webhook Configuration */}
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Webhook className="h-4 w-4" />
+              Configuração do Webhook Meta
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-3 text-sm">
+              <div>
+                <span className="text-muted-foreground">Endpoint do Webhook:</span>
+                <div className="flex items-center gap-2 mt-1">
+                  <code className="text-xs bg-muted px-2 py-1 rounded font-mono flex-1 break-all">
+                    {metaDiagnostic.webhookEndpoint}
+                  </code>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 w-7 p-0 flex-shrink-0"
+                    onClick={() => copyToClipboard(metaDiagnostic.webhookEndpoint)}
+                  >
+                    <Copy className="h-3 w-3" />
+                  </Button>
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="rounded-lg bg-accent/50 p-3 space-y-2">
+                <p className="text-xs font-medium">ℹ️ Configuração no Facebook Developers:</p>
+                <ol className="text-xs text-muted-foreground space-y-1 list-decimal list-inside">
+                  <li>Acesse o <strong>Facebook Developers</strong> → seu App → WhatsApp → Configuração</li>
+                  <li>Em <strong>Webhook</strong>, configure a URL de callback acima</li>
+                  <li>O token de verificação é gerado automaticamente pelo sistema</li>
+                  <li>Inscreva-se nos campos: <code className="bg-muted px-1 rounded">messages</code></li>
+                  <li>Certifique-se que o App está em modo <strong>Ao Vivo</strong></li>
+                </ol>
+              </div>
+
+              <div className="rounded-lg bg-accent/50 p-3">
+                <p className="text-xs text-muted-foreground">
+                  <strong>Nota:</strong> A Meta Cloud API não usa Evolution API nem W-API. 
+                  Os webhooks são configurados diretamente no painel do Facebook Developers 
+                  e as mensagens são processadas via Graph API.
+                </p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Meta Webhook Events Log */}
+        <Card>
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
+              <CardTitle className="text-sm flex items-center gap-2">
+                <Activity className="h-4 w-4" />
+                Eventos do Webhook Meta
+              </CardTitle>
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" onClick={fetchMetaEvents} disabled={metaEventsLoading}>
+                  <RefreshCw className={`h-3 w-3 mr-1 ${metaEventsLoading ? "animate-spin" : ""}`} />
+                  Atualizar
+                </Button>
+                <Button variant="destructive" size="sm" onClick={handleClearMetaEvents}>
+                  <Trash2 className="h-3 w-3 mr-1" />
+                  Limpar
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {metaEvents.length === 0 ? (
+              <div className="text-center py-6 text-muted-foreground text-sm">
+                <AlertTriangle className="h-8 w-8 mx-auto mb-2 opacity-50" />
+                <p>Nenhum evento recebido.</p>
+                <p className="text-xs mt-1">Se você enviou uma mensagem de teste e nada apareceu aqui, o webhook da Meta não está enviando eventos para este servidor.</p>
+                <div className="mt-3 text-xs text-left bg-accent/50 rounded-lg p-3 space-y-1">
+                  <p className="font-medium">Verifique:</p>
+                  <p>1. O App está em modo <strong>Ao Vivo</strong> (Live)</p>
+                  <p>2. O campo <strong>messages</strong> está inscrito no webhook</p>
+                  <p>3. A URL de callback está correta e acessível</p>
+                  <p>4. O Verify Token corresponde ao gerado no sistema</p>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="mb-3 rounded-lg border border-border bg-accent/40 p-3 text-xs text-muted-foreground">
+                  Aqui você valida tudo: tentativa de verificação, challenge, entrega POST, ACK 200, match da conexão, mensagens/status recebidos e erros de parsing/processamento.
+                </div>
+                <div className="space-y-2 max-h-96 overflow-y-auto">
+                  {metaEvents.map((evt, i) => (
+                    <div key={i} className={`text-xs border rounded-lg p-2 space-y-1 ${evt.type === 'unsupported_message_type' ? 'border-destructive bg-destructive/5' : ''}`}>
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Badge variant={getMetaEventBadgeVariant(evt.type, evt.level)} className="text-[10px]">
+                            {evt.type === 'unsupported_message_type' ? `⚠️ UNSUPPORTED: ${evt.data?.type || '?'}` : evt.type}
+                          </Badge>
+                          {evt.requestId ? (
+                            <Badge variant="secondary" className="text-[10px] font-mono">
+                              req {evt.requestId.slice(0, 8)}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <span className="text-muted-foreground text-[10px]">
+                          {new Date(evt.timestamp).toLocaleString('pt-BR')}
+                        </span>
+                      </div>
+                      {evt.type === 'unsupported_message_type' && evt.data?.raw_message ? (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                            <span className="font-semibold text-destructive">Tipo: {evt.data.type}</span>
+                            {evt.data.from && <span className="text-muted-foreground">De: {evt.data.from}</span>}
+                            {evt.data.message_id && <span className="font-mono text-muted-foreground">ID: {evt.data.message_id}</span>}
+                          </div>
+                          <details className="text-[10px]">
+                            <summary className="cursor-pointer text-muted-foreground hover:text-foreground">Ver payload original completo</summary>
+                            <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap break-all bg-muted/50 rounded p-2 mt-1">
+                              {JSON.stringify(evt.data.raw_message, null, 2)}
+                            </pre>
+                          </details>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                            {evt.connectionId ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 font-mono">
+                                conexão {evt.connectionId.slice(0, 8)}
+                              </span>
+                            ) : null}
+                            {evt.level === "error" ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5">
+                                <Bug className="h-3 w-3" /> erro
+                              </span>
+                            ) : null}
+                          </div>
+                          <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap break-all bg-muted/50 rounded p-2">
+                            {JSON.stringify(evt.data, null, 2)}
+                          </pre>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}

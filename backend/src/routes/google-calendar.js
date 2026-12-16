@@ -156,7 +156,8 @@ router.use(authenticate);
 router.get('/status', async (req, res) => {
   try {
     const result = await query(
-      `SELECT google_email, google_name, is_active, last_sync_at, last_error, expires_at
+      `SELECT google_email, google_name, is_active, last_sync_at, last_error, expires_at,
+              selected_calendar_id, enabled_calendars
        FROM google_oauth_tokens WHERE user_id = $1`,
       [req.userId]
     );
@@ -166,16 +167,89 @@ router.get('/status', async (req, res) => {
     }
 
     const token = result.rows[0];
+    let tokenExpired = new Date(token.expires_at) < new Date();
+
+    // Try to refresh proactively if expired but refresh_token exists
+    if (token.is_active && tokenExpired && token.refresh_token) {
+      try {
+        await getValidAccessToken(req.userId);
+        tokenExpired = false;
+      } catch (e) {
+        logError('Auto-refresh failed in status:', e.message);
+        tokenExpired = true;
+      }
+    }
+
+    // Fetch available calendars from Google (best-effort, async)
+    let availableCalendars = [];
+    if (token.is_active && !tokenExpired) {
+      try {
+        const accessToken = await getValidAccessToken(req.userId);
+        const calResp = await fetch(`${GOOGLE_CALENDAR_API}/users/me/calendarList?minAccessRole=writer`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (calResp.ok) {
+          const data = await calResp.json();
+          const enabledList = Array.isArray(token.enabled_calendars) ? token.enabled_calendars : [];
+          availableCalendars = (data.items || []).map(c => ({
+            id: c.id,
+            summary: c.summary,
+            primary: !!c.primary,
+            enabled: enabledList.length === 0 ? true : enabledList.includes(c.id),
+          }));
+        }
+      } catch (e) {
+        logError('Error fetching calendarList for status:', e.message);
+      }
+    }
+
     res.json({
       connected: token.is_active,
       email: token.google_email,
       name: token.google_name,
       lastSync: token.last_sync_at,
       lastError: token.last_error,
-      tokenExpired: new Date(token.expires_at) < new Date(),
+      tokenExpired,
+      availableCalendars,
+      selectedCalendarId: token.selected_calendar_id || null,
     });
   } catch (error) {
     logError('Error fetching Google status:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Update sync settings (selected calendar + enabled calendars)
+router.patch('/settings', async (req, res) => {
+  try {
+    const { selectedCalendarId, enabledCalendars } = req.body || {};
+
+    const updates = [];
+    const values = [];
+    let idx = 1;
+
+    if (typeof selectedCalendarId !== 'undefined') {
+      updates.push(`selected_calendar_id = $${idx++}`);
+      values.push(selectedCalendarId || null);
+    }
+    if (Array.isArray(enabledCalendars)) {
+      updates.push(`enabled_calendars = $${idx++}::jsonb`);
+      values.push(JSON.stringify(enabledCalendars));
+    }
+
+    if (updates.length === 0) {
+      return res.json({ success: true });
+    }
+
+    values.push(req.userId);
+    await query(
+      `UPDATE google_oauth_tokens SET ${updates.join(', ')}, updated_at = NOW() WHERE user_id = $${idx}`,
+      values
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    logError('Error updating Google Calendar settings:', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -303,13 +377,16 @@ router.post('/events', async (req, res) => {
     if (taskId) {
       await query(
         `INSERT INTO google_calendar_events 
-         (user_id, crm_task_id, crm_deal_id, google_event_id, google_calendar_id)
-         VALUES ($1, $2, $3, $4, 'primary')
+         (user_id, crm_task_id, crm_deal_id, google_event_id, google_calendar_id, event_summary, event_start, event_end)
+         VALUES ($1, $2, $3, $4, 'primary', $5, $6, $7)
          ON CONFLICT (user_id, crm_task_id) DO UPDATE SET
            google_event_id = EXCLUDED.google_event_id,
+           event_summary = EXCLUDED.event_summary,
+           event_start = EXCLUDED.event_start,
+           event_end = EXCLUDED.event_end,
            sync_status = 'synced',
            last_synced_at = NOW()`,
-        [req.userId, taskId, dealId || null, eventData.id]
+        [req.userId, taskId, dealId || null, eventData.id, title, startDateTime, endDateTime]
       );
     }
 
@@ -318,6 +395,14 @@ router.post('/events', async (req, res) => {
       `UPDATE google_oauth_tokens SET last_sync_at = NOW() WHERE user_id = $1`,
       [req.userId]
     );
+
+    // Log history for deal
+    if (dealId) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'appointment_scheduled', $3)`,
+        [dealId, req.userId, title]
+      );
+    }
 
     res.json({ success: true, eventId: eventData.id, htmlLink: eventData.htmlLink });
   } catch (error) {
@@ -362,6 +447,17 @@ router.put('/events/:eventId', async (req, res) => {
     if (!response.ok) {
       throw new Error(eventData.error?.message || 'Erro ao atualizar evento');
     }
+
+    // Update local mapping if exists
+    await query(
+      `UPDATE google_calendar_events SET 
+         event_summary = $1, 
+         event_start = $2, 
+         event_end = $3, 
+         last_synced_at = NOW()
+       WHERE user_id = $4 AND google_event_id = $5`,
+      [title, startDateTime, endDateTime, req.userId, eventId]
+    );
 
     res.json({ success: true, eventId: eventData.id });
   } catch (error) {
@@ -685,6 +781,14 @@ router.post('/events-with-meet', async (req, res) => {
     );
 
     logInfo(`Meeting created with Meet=${!!meetLink} for user ${req.userId}${dealId ? ` linked to deal ${dealId}` : ''}`);
+
+    // Log history for deal
+    if (dealId) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'appointment_scheduled', $3)`,
+        [dealId, req.userId, title]
+      );
+    }
 
     res.json({ 
       success: true, 

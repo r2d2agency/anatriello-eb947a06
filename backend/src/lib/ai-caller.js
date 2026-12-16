@@ -40,14 +40,28 @@ export async function callAI(config, messages, options = {}) {
  * @param {number} maxIterations - prevent infinite loops
  * @returns {Object} - { content, tokensUsed, model, toolCallsExecuted }
  */
-export async function callAIWithTools(config, messages, options, toolExecutor, maxIterations = 3) {
+export async function callAIWithTools(config, messages, options, toolExecutor, maxIterations = 8) {
   let totalTokens = 0;
-  let toolCallsExecuted = [];
+   let toolCallsExecuted = [];
+   let lastReasoning = null;
+   let lastModelContent = null;
   let currentMessages = [...messages];
 
   for (let i = 0; i < maxIterations; i++) {
-    const result = await callAI(config, currentMessages, options);
-    totalTokens += result.tokensUsed || 0;
+      const result = await callAI(config, currentMessages, options);
+      totalTokens += result.tokensUsed || 0;
+      lastModelContent = result.content || null;
+
+      // Capture reasoning
+      if (result.content && result.content.toLowerCase().includes('pensamento:')) {
+        const parts = result.content.split(/pensamento:/i);
+        lastReasoning = parts[1].split('\n')[0].trim();
+        logInfo('ai_caller.reasoning', {
+          provider: config.provider,
+          model: config.model,
+          reasoning: lastReasoning
+        });
+      }
 
     // If no tool calls, return the final content
     if (!result.toolCalls || result.toolCalls.length === 0) {
@@ -56,6 +70,7 @@ export async function callAIWithTools(config, messages, options, toolExecutor, m
         tokensUsed: totalTokens,
         model: result.model,
         toolCallsExecuted,
+        lastModelContent,
       };
     }
 
@@ -65,19 +80,24 @@ export async function callAIWithTools(config, messages, options, toolExecutor, m
         provider: config.provider,
         model: config.model,
         toolName: toolCall.name,
+        args: toolCall.arguments,
       });
 
       const toolResult = await toolExecutor(toolCall.name, toolCall.arguments);
-      toolCallsExecuted.push({
-        name: toolCall.name,
-        arguments: toolCall.arguments,
-        result: toolResult,
-      });
+       toolCallsExecuted.push({
+         name: toolCall.name,
+         arguments: toolCall.arguments,
+         result: toolResult,
+         reasoning: lastReasoning,
+       });
+       lastReasoning = null; // reset for next iteration
 
       logInfo('ai_caller.tool_call_executed', {
         provider: config.provider,
         model: config.model,
         toolName: toolCall.name,
+        args: toolCall.arguments,
+        resultPreview: typeof toolResult === 'string' ? toolResult.substring(0, 500) : JSON.stringify(toolResult).substring(0, 500),
       });
 
       // Add tool call and result to messages for next iteration
@@ -115,6 +135,7 @@ export async function callAIWithTools(config, messages, options, toolExecutor, m
     tokensUsed: totalTokens,
     model: finalResult.model,
     toolCallsExecuted,
+    lastModelContent: finalResult.content || lastModelContent,
   };
 }
 
@@ -188,7 +209,7 @@ async function callOpenAI(config, messages, options) {
 // ==================== Gemini ====================
 
 async function callGemini(config, messages, options) {
-  const model = config.model || 'gemini-1.5-flash';
+  const model = config.model || 'gemini-2.5-flash';
   
   // Convert messages to Gemini format
   const contents = [];
@@ -361,8 +382,8 @@ async function callOpenRouter(config, messages, options) {
     headers: {
       'Authorization': `Bearer ${config.apiKey}`,
       'Content-Type': 'application/json',
-      'HTTP-Referer': process.env.APP_URL || 'https://gleego.app',
-      'X-Title': 'Glee-go Whats',
+      'HTTP-Referer': process.env.APP_URL || 'http://localhost',
+      'X-Title': 'Anatriello',
     },
     body: JSON.stringify(body),
   });

@@ -604,10 +604,9 @@ router.get('/stats/overview', async (req, res) => {
 router.get('/ai/models', async (req, res) => {
   const models = {
     gemini: [
-      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash', description: 'Rápido e econômico' },
-      { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro', description: 'Mais capaz e preciso' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Estável e poderoso' },
-      { id: 'gemini-pro', name: 'Gemini Pro', description: 'Versão estável' },
+      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash (Recomendado)', description: 'Rápido e equilibrado' },
+      { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro', description: 'Alta capacidade' },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Nova geração experimental' },
     ],
     openai: [
       { id: 'gpt-4o-mini', name: 'GPT-4o Mini', description: 'Rápido e econômico' },

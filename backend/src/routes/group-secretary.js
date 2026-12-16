@@ -2,19 +2,30 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { generateMeetingMinutes } from '../lib/group-secretary.js';
+import { executeSecretaryDigest } from '../secretary-digest-scheduler.js';
+import { getSecretaryEvents, clearSecretaryEvents } from '../lib/group-secretary-diagnostic.js';
 
 const router = Router();
 router.use(authenticate);
 
-// Helper: Get user's organization
-async function getUserOrg(userId) {
+// Helper: Get user's organization and permissions
+async function getUserOrgWithFlags(userId) {
   const result = await query(
-    `SELECT om.organization_id, om.role 
+    `SELECT om.organization_id, om.role, u.is_superadmin 
      FROM organization_members om 
+     JOIN users u ON u.id = om.user_id
      WHERE om.user_id = $1 LIMIT 1`,
     [userId]
   );
   return result.rows[0] || null;
+}
+
+// Backwards-compatible alias used by various endpoints below
+const getUserOrg = getUserOrgWithFlags;
+
+function canManageSecretary(role, isSuperadmin) {
+  if (isSuperadmin) return true;
+  return ['owner', 'admin', 'supervisor', 'manager'].includes(role);
 }
 
 // ==========================================
@@ -24,7 +35,7 @@ async function getUserOrg(userId) {
 // Get secretary config
 router.get('/config', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
+    const org = await getUserOrgWithFlags(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
 
     const result = await query(
@@ -60,9 +71,9 @@ router.get('/config', async (req, res) => {
 // Save/update secretary config
 router.put('/config', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
+    const org = await getUserOrgWithFlags(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
-    if (!['owner', 'admin'].includes(org.role)) {
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -73,7 +84,8 @@ router.put('/config', async (req, res) => {
       notify_external_enabled, notify_external_phone,
       notify_members_whatsapp, default_connection_id,
       followup_enabled, followup_hours,
-      daily_digest_enabled, daily_digest_hour,
+      daily_digest_enabled, daily_digest_hour, daily_digest_minute,
+      individual_notifications_enabled,
       auto_reply_enabled, auto_reply_message,
       excluded_senders,
     } = req.body;
@@ -90,8 +102,8 @@ router.put('/config', async (req, res) => {
 
     const result = await query(
       `INSERT INTO group_secretary_config 
-       (organization_id, is_active, connection_ids, group_jids, create_crm_task, show_popup_alert, min_confidence, ai_provider, ai_model, ai_api_key, notify_external_enabled, notify_external_phone, notify_members_whatsapp, default_connection_id, followup_enabled, followup_hours, daily_digest_enabled, daily_digest_hour, auto_reply_enabled, auto_reply_message, excluded_senders)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+       (organization_id, is_active, connection_ids, group_jids, create_crm_task, show_popup_alert, min_confidence, ai_provider, ai_model, ai_api_key, notify_external_enabled, notify_external_phone, notify_members_whatsapp, default_connection_id, followup_enabled, followup_hours, daily_digest_enabled, daily_digest_hour, daily_digest_minute, individual_notifications_enabled, auto_reply_enabled, auto_reply_message, excluded_senders)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
        ON CONFLICT (organization_id) DO UPDATE SET
          is_active = EXCLUDED.is_active,
          connection_ids = EXCLUDED.connection_ids,
@@ -110,6 +122,8 @@ router.put('/config', async (req, res) => {
          followup_hours = EXCLUDED.followup_hours,
          daily_digest_enabled = EXCLUDED.daily_digest_enabled,
          daily_digest_hour = EXCLUDED.daily_digest_hour,
+         daily_digest_minute = EXCLUDED.daily_digest_minute,
+         individual_notifications_enabled = EXCLUDED.individual_notifications_enabled,
          auto_reply_enabled = EXCLUDED.auto_reply_enabled,
          auto_reply_message = EXCLUDED.auto_reply_message,
          excluded_senders = EXCLUDED.excluded_senders,
@@ -124,7 +138,8 @@ router.put('/config', async (req, res) => {
         notify_external_enabled ?? false, notify_external_phone || null,
         notify_members_whatsapp ?? false, default_connection_id || null,
         followup_enabled ?? false, followup_hours ?? 4,
-        daily_digest_enabled ?? false, daily_digest_hour ?? 8,
+        daily_digest_enabled ?? false, daily_digest_hour ?? 8, daily_digest_minute ?? 0,
+        individual_notifications_enabled ?? true,
         auto_reply_enabled ?? false, auto_reply_message || null,
         excluded_senders || '{}',
       ]
@@ -166,9 +181,9 @@ router.get('/members', async (req, res) => {
 // Add/update member
 router.post('/members', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
+    const org = await getUserOrgWithFlags(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
-    if (!['owner', 'admin'].includes(org.role)) {
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -198,9 +213,9 @@ router.post('/members', async (req, res) => {
 // Remove member
 router.delete('/members/:memberId', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
+    const org = await getUserOrgWithFlags(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
-    if (!['owner', 'admin'].includes(org.role)) {
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -270,18 +285,37 @@ router.get('/available-users', async (req, res) => {
 // Get monitored groups (conversations that are groups)
 router.get('/groups', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
-    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    // Aggregate across ALL organizations the user belongs to.
+    // Some users manage multiple orgs; a LIMIT 1 lookup would silently hide
+    // groups belonging to the "other" org even when the secretary is
+    // configured there.
+    const orgsRes = await query(
+      `SELECT organization_id FROM organization_members WHERE user_id = $1`,
+      [req.userId]
+    );
+    const orgIds = orgsRes.rows.map((r) => r.organization_id);
+    if (orgIds.length === 0) return res.status(403).json({ error: 'Sem organização' });
 
+    // Aceita tanto is_group=true quanto remote_jid terminando com @g.us
+    // (em alguns providers o flag não é populado corretamente).
     const result = await query(
-      `SELECT conv.id, conv.remote_jid, conv.group_name, conv.connection_id, conn.name as connection_name
-       FROM conversations conv
-       JOIN connections conn ON conn.id = conv.connection_id
-       WHERE conn.organization_id = $1 AND conv.is_group = true
-       ORDER BY conv.group_name`,
-      [org.organization_id]
+      `SELECT conv.id,
+              conv.remote_jid,
+              COALESCE(NULLIF(conv.group_name, ''), conv.contact_name, conv.remote_jid) AS group_name,
+              conv.connection_id,
+              conn.name AS connection_name
+         FROM conversations conv
+         JOIN connections conn ON conn.id = conv.connection_id
+        WHERE conn.organization_id = ANY($1::uuid[])
+          AND (
+               COALESCE(conv.is_group, false) = true
+               OR conv.remote_jid LIKE '%@g.us'
+              )
+        ORDER BY connection_name, group_name`,
+      [orgIds]
     );
 
+    console.log(`[GroupSecretary] /groups orgs=${orgIds.join(',')} retornou ${result.rows.length} grupo(s)`);
     res.json(result.rows);
   } catch (error) {
     console.error('Get groups error:', error);
@@ -292,9 +326,9 @@ router.get('/groups', async (req, res) => {
 // Update a user's WhatsApp phone (for notification purposes)
 router.put('/members/:userId/phone', async (req, res) => {
   try {
-    const org = await getUserOrg(req.userId);
+    const org = await getUserOrgWithFlags(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
-    if (!['owner', 'admin'].includes(org.role)) {
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -424,14 +458,12 @@ router.post('/meeting-minutes/generate', async (req, res) => {
       generatedBy: req.userId,
     });
 
-    if (!result) {
-      return res.status(400).json({ error: 'Não foi possível gerar a ata. Verifique se há mensagens no período e se a IA está configurada.' });
-    }
-
     res.json(result);
   } catch (error) {
     console.error('Generate meeting minutes error:', error);
-    res.status(500).json({ error: 'Erro ao gerar ata de reunião' });
+    res.status(error.status || 500).json({ 
+      error: error.message || 'Erro ao gerar ata de reunião' 
+    });
   }
 });
 
@@ -475,6 +507,159 @@ router.delete('/meeting-minutes/:id', async (req, res) => {
   } catch (error) {
     console.error('Delete meeting minutes error:', error);
     res.status(500).json({ error: 'Erro ao excluir ata' });
+  }
+});
+
+// Manually trigger the daily digest report for current org
+router.post('/digest/send-now', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
+      return res.status(403).json({ error: 'Sem permissão' });
+    }
+    const result = await executeSecretaryDigest({
+      organizationId: org.organization_id,
+      force: true,
+    });
+    if (!result || result.sent === 0) {
+      const reasons = {
+        no_config: 'Nenhuma configuração de relatório encontrada para sua organização.',
+        no_external_phone: 'Configure um número externo para envio do relatório.',
+        no_recipients: 'Configure um número externo ou cadastre responsáveis com WhatsApp para receber o relatório.',
+        no_connected_connection: 'Nenhuma conexão WhatsApp ativa encontrada para enviar o relatório.',
+      };
+      const msg = reasons[result?.reason] || reasons[result?.error] || result?.error || 'Não foi possível enviar o relatório.';
+      return res.status(400).json({ error: msg });
+    }
+    res.json({ success: true, sent: result.sent });
+  } catch (error) {
+    console.error('Manual digest error:', error);
+    res.status(500).json({ error: error.message || 'Erro ao gerar relatório manual' });
+  }
+});
+
+// Diagnostic events buffer (in-memory)
+router.get('/diagnostic', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    const { provider, stage, limit } = req.query;
+    const events = getSecretaryEvents({
+      organizationId: org.organization_id,
+      provider: provider || undefined,
+      stage: stage || undefined,
+      limit: limit ? parseInt(limit) : 200,
+    });
+    res.json({ events });
+  } catch (error) {
+    console.error('Get secretary diagnostic error:', error);
+    res.status(500).json({ error: 'Erro ao buscar diagnóstico' });
+  }
+});
+
+router.delete('/diagnostic', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
+      return res.status(403).json({ error: 'Sem permissão' });
+    }
+    clearSecretaryEvents({ organizationId: org.organization_id });
+    res.json({ cleared: true });
+  } catch (error) {
+    console.error('Clear secretary diagnostic error:', error);
+    res.status(500).json({ error: 'Erro ao limpar diagnóstico' });
+  }
+});
+
+// ==========================================
+// FOLLOW-UPS (tarefas criadas pela Secretária IA)
+// ==========================================
+
+async function ensureFollowupColumns() {
+  try {
+    await query(`ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_sent_at TIMESTAMP WITH TIME ZONE`);
+    await query(`ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_count INTEGER DEFAULT 0`);
+    await query(`ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_disabled BOOLEAN DEFAULT false`);
+  } catch (e) {
+    console.error('ensureFollowupColumns error:', e.message);
+  }
+}
+
+// List active follow-ups
+router.get('/followups', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await ensureFollowupColumns();
+
+    const isManager = canManageSecretary(org.role, org.is_superadmin);
+    const params = [org.organization_id];
+    let sql = `SELECT t.id, t.title, t.description, t.status, t.priority, t.due_date, t.created_at,
+                 t.assigned_to, t.followup_sent_at, COALESCE(t.followup_count, 0) AS followup_count,
+                 COALESCE(t.followup_disabled, false) AS followup_disabled,
+                 u.name AS assigned_to_name
+               FROM crm_tasks t
+               LEFT JOIN users u ON u.id = t.assigned_to
+               WHERE t.organization_id = $1
+                 AND t.source = 'group_secretary'
+                 AND t.status = 'pending'`;
+    if (!isManager) {
+      sql += ` AND t.assigned_to = $2`;
+      params.push(req.userId);
+    }
+    sql += ` ORDER BY t.created_at DESC LIMIT 200`;
+
+    const result = await query(sql, params);
+    res.json(result.rows);
+  } catch (error) {
+    console.error('List secretary followups error:', error);
+    res.status(500).json({ error: 'Erro ao listar follow-ups' });
+  }
+});
+
+// Disable / re-enable follow-up for one task
+router.post('/followups/:id/toggle', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await ensureFollowupColumns();
+    const disabled = req.body?.disabled !== false;
+
+    const result = await query(
+      `UPDATE crm_tasks SET followup_disabled = $1, updated_at = NOW()
+       WHERE id = $2 AND organization_id = $3 AND source = 'group_secretary'
+       RETURNING id, COALESCE(followup_disabled, false) AS followup_disabled`,
+      [disabled, req.params.id, org.organization_id]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Tarefa não encontrada' });
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Toggle secretary followup error:', error);
+    res.status(500).json({ error: 'Erro ao atualizar follow-up' });
+  }
+});
+
+// Stop all pending follow-ups
+router.post('/followups/stop-all', async (req, res) => {
+  try {
+    const org = await getUserOrgWithFlags(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManageSecretary(org.role, org.is_superadmin)) {
+      return res.status(403).json({ error: 'Sem permissão' });
+    }
+    await ensureFollowupColumns();
+    const result = await query(
+      `UPDATE crm_tasks SET followup_disabled = true, updated_at = NOW()
+       WHERE organization_id = $1 AND source = 'group_secretary' AND status = 'pending'
+         AND COALESCE(followup_disabled, false) = false`,
+      [org.organization_id]
+    );
+    res.json({ stopped: result.rowCount || 0 });
+  } catch (error) {
+    console.error('Stop all secretary followups error:', error);
+    res.status(500).json({ error: 'Erro ao parar follow-ups' });
   }
 });
 

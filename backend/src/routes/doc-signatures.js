@@ -12,6 +12,27 @@ import { logInfo, logError } from '../logger.js';
 
 const router = Router();
 
+// Save a base64 data URL image to /uploads/identity and return the public relative path
+function saveIdentityImage(dataUrl, signerId, kind) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  try {
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (!match) return null;
+    const mime = match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    const extMap = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
+    const ext = extMap[mime] || '.jpg';
+    const dir = path.join(process.cwd(), 'uploads', 'identity');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const filename = `${signerId}-${kind}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+    fs.writeFileSync(path.join(dir, filename), buffer);
+    return `/uploads/identity/${filename}`;
+  } catch (err) {
+    console.error('[doc-signatures] saveIdentityImage failed:', err?.message);
+    return null;
+  }
+}
+
 // Helper: get org id for user
 async function getUserOrgId(userId) {
   const r = await query(
@@ -256,6 +277,14 @@ async function ensureTables() {
     // Add doc_signatures_limit to plans (0 = unlimited)
     await query(`ALTER TABLE plans ADD COLUMN IF NOT EXISTS doc_signatures_limit INTEGER DEFAULT 0`);
 
+    // Add identity validation (selfie + document front + back)
+    await query(`ALTER TABLE doc_signature_documents ADD COLUMN IF NOT EXISTS require_identity_validation BOOLEAN DEFAULT false`);
+    await query(`ALTER TABLE doc_signature_signers ADD COLUMN IF NOT EXISTS identity_validated BOOLEAN DEFAULT false`);
+    await query(`ALTER TABLE doc_signature_signers ADD COLUMN IF NOT EXISTS selfie_image_url TEXT`);
+    await query(`ALTER TABLE doc_signature_signers ADD COLUMN IF NOT EXISTS doc_front_image_url TEXT`);
+    await query(`ALTER TABLE doc_signature_signers ADD COLUMN IF NOT EXISTS doc_back_image_url TEXT`);
+    await query(`ALTER TABLE doc_signature_signers ADD COLUMN IF NOT EXISTS identity_validation_details JSONB`);
+
   } catch (e) {
     console.error('[doc-signatures] Table init error:', e.message);
   }
@@ -486,7 +515,8 @@ async function generateSignedPdf(documentId, baseUrl) {
   // 2. Get all signed signers with their positions
   const signersResult = await query(
     `SELECT s.id, s.name, s.email, s.cpf, s.role, s.signature_url, s.signed_at,
-            s.ip_address, s.geolocation
+            s.ip_address, s.geolocation, s.user_agent,
+            s.selfie_image_url, s.doc_front_image_url, s.doc_back_image_url
      FROM doc_signature_signers s
      WHERE s.document_id = $1 AND s.status = 'signed' AND s.signature_url IS NOT NULL`,
     [documentId]
@@ -697,6 +727,202 @@ async function generateSignedPdf(documentId, baseUrl) {
     return null;
   }
 
+  // 6.5 Append an audit page per signer with identity photos and metadata
+  async function embedIdentityImage(source) {
+    if (!source) return null;
+    try {
+      let bytes = null;
+      let looksPng = false;
+      if (typeof source === 'string' && source.startsWith('data:')) {
+        const m = source.match(/^data:(image\/[a-z0-9+.-]+);base64,(.+)$/i);
+        if (!m) return null;
+        looksPng = m[1].toLowerCase().includes('png');
+        bytes = Buffer.from(m[2], 'base64');
+      } else if (typeof source === 'string') {
+        const local = resolveLocalUploadsPath(source);
+        if (local) {
+          bytes = fs.readFileSync(local);
+          looksPng = local.toLowerCase().endsWith('.png');
+        } else if (HTTP_URL_REGEX.test(source)) {
+          bytes = await readRemoteBinary(source);
+          looksPng = source.toLowerCase().split('?')[0].endsWith('.png');
+        }
+      }
+      if (!bytes) return null;
+      if (looksPng) {
+        try { return await pdfDoc.embedPng(bytes); } catch { return await pdfDoc.embedJpg(bytes); }
+      }
+      try { return await pdfDoc.embedJpg(bytes); } catch { return await pdfDoc.embedPng(bytes); }
+    } catch (err) {
+      console.error('[doc-signatures] embedIdentityImage failed:', err?.message);
+      return null;
+    }
+  }
+
+  const auditBoldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const pageWidthA4 = 595.28;
+  const pageHeightA4 = 841.89;
+
+  const wrapText = (text, maxChars) => {
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    const lines = [];
+    let current = '';
+    for (const w of words) {
+      const candidate = current ? `${current} ${w}` : w;
+      if (candidate.length > maxChars) {
+        if (current) lines.push(current);
+        current = w.length > maxChars ? `${w.slice(0, maxChars - 1)}…` : w;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.length ? lines : ['N/A'];
+  };
+
+  for (const signer of signersResult.rows) {
+    const hasAnyPhoto = signer.selfie_image_url || signer.doc_front_image_url || signer.doc_back_image_url;
+    // Always add an audit page per signer with the metadata; include photos when available
+    const auditPage = pdfDoc.addPage([pageWidthA4, pageHeightA4]);
+    const margin = 40;
+    let cursorY = pageHeightA4 - margin;
+
+    // Title
+    auditPage.drawText('Registro de Auditoria de Identidade', {
+      x: margin,
+      y: cursorY - 14,
+      size: 14,
+      font: auditBoldFont,
+      color: rgb(0.1, 0.1, 0.1),
+    });
+    cursorY -= 24;
+    auditPage.drawRectangle({
+      x: margin,
+      y: cursorY,
+      width: pageWidthA4 - margin * 2,
+      height: 1.2,
+      color: rgb(0.13, 0.55, 0.13),
+    });
+    cursorY -= 14;
+
+    // Signer info block
+    const infoPairs = [
+      ['Nome', signer.name || 'N/A'],
+      ['CPF', signer.cpf || 'N/A'],
+      ['E-mail', signer.email || 'N/A'],
+      ['Data/Hora da assinatura', formatSignedAt(signer.signed_at)],
+      ['Endereço IP', signer.ip_address || 'N/A'],
+      ['Geolocalização', signer.geolocation || 'N/A'],
+      ['Navegador (User-Agent)', signer.user_agent || 'N/A'],
+      ['ID do signatário', signer.id],
+    ];
+
+    const labelSize = 9;
+    const valueSize = 10;
+    const rowGap = 6;
+    for (const [label, value] of infoPairs) {
+      auditPage.drawText(`${label}:`, {
+        x: margin,
+        y: cursorY - labelSize,
+        size: labelSize,
+        font: auditBoldFont,
+        color: rgb(0.35, 0.35, 0.35),
+      });
+      const valueLines = wrapText(String(value), 80);
+      valueLines.forEach((line, idx) => {
+        auditPage.drawText(line, {
+          x: margin + 130,
+          y: cursorY - valueSize - (idx * (valueSize + 2)),
+          size: valueSize,
+          font: infoFont,
+          color: rgb(0.1, 0.1, 0.1),
+        });
+      });
+      cursorY -= (valueSize + 2) * valueLines.length + rowGap;
+    }
+
+    cursorY -= 8;
+    auditPage.drawText(hasAnyPhoto ? 'Fotos de validação de identidade' : 'Fotos de validação de identidade: não coletadas', {
+      x: margin,
+      y: cursorY - 11,
+      size: 11,
+      font: auditBoldFont,
+      color: rgb(0.1, 0.1, 0.1),
+    });
+    cursorY -= 20;
+
+    if (hasAnyPhoto) {
+      const photos = [
+        { label: 'Selfie', url: signer.selfie_image_url },
+        { label: 'Documento (frente)', url: signer.doc_front_image_url },
+        { label: 'Documento (verso)', url: signer.doc_back_image_url },
+      ].filter((p) => !!p.url);
+
+      const available = pageWidthA4 - margin * 2;
+      const gap = 12;
+      const boxW = (available - gap * (photos.length - 1)) / Math.max(1, photos.length);
+      const boxH = Math.min(cursorY - margin - 80, 300);
+      const boxTopY = cursorY;
+      const boxBottomY = boxTopY - boxH;
+
+      for (let i = 0; i < photos.length; i += 1) {
+        const photo = photos[i];
+        const bx = margin + i * (boxW + gap);
+        auditPage.drawRectangle({
+          x: bx,
+          y: boxBottomY,
+          width: boxW,
+          height: boxH,
+          borderColor: rgb(0.75, 0.78, 0.82),
+          borderWidth: 0.7,
+          color: rgb(0.98, 0.98, 0.98),
+        });
+        auditPage.drawText(photo.label, {
+          x: bx + 6,
+          y: boxTopY - 12,
+          size: 9,
+          font: auditBoldFont,
+          color: rgb(0.25, 0.25, 0.25),
+        });
+
+        const img = await embedIdentityImage(photo.url);
+        if (img) {
+          const innerPad = 8;
+          const captionH = 16;
+          const innerW = boxW - innerPad * 2;
+          const innerH = boxH - innerPad * 2 - captionH;
+          const scale = Math.min(innerW / img.width, innerH / img.height);
+          const drawW = img.width * scale;
+          const drawH = img.height * scale;
+          const drawX = bx + innerPad + (innerW - drawW) / 2;
+          const drawY = boxBottomY + innerPad + (innerH - drawH) / 2;
+          auditPage.drawImage(img, { x: drawX, y: drawY, width: drawW, height: drawH });
+        } else {
+          auditPage.drawText('Imagem indisponível', {
+            x: bx + boxW / 2 - 40,
+            y: boxBottomY + boxH / 2 - 4,
+            size: 9,
+            font: infoFont,
+            color: rgb(0.55, 0.55, 0.55),
+          });
+        }
+      }
+
+      cursorY = boxBottomY - 8;
+    }
+
+    auditPage.drawText(
+      'Este registro compõe a trilha de auditoria do documento assinado eletronicamente.',
+      {
+        x: margin,
+        y: margin + 60,
+        size: 8,
+        font: infoFont,
+        color: rgb(0.4, 0.4, 0.4),
+      }
+    );
+  }
+
   // 7. Add legal validity footer with QR code to every page
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const footerFontSize = 6.5;
@@ -723,8 +949,9 @@ async function generateSignedPdf(documentId, baseUrl) {
   const footerBoxHeight = footerPadding * 2 + (footerLines.length * footerLineHeight) + 2;
   const effectiveFooterBoxHeight = Math.max(footerBoxHeight, qrImage ? qrSize + footerPadding * 2 : footerBoxHeight);
 
-  for (let pi = 0; pi < pages.length; pi++) {
-    const pg = pages[pi];
+  const allPages = pdfDoc.getPages();
+  for (let pi = 0; pi < allPages.length; pi++) {
+    const pg = allPages[pi];
     const { width: pgW } = pg.getSize();
     const footerY = 6;
     const footerX = 24;
@@ -1004,7 +1231,7 @@ router.get('/sign/:token', async (req, res) => {
     const { token } = req.params;
     const result = await query(
       `SELECT s.*, d.title, d.description, d.file_url, d.status as doc_status, d.organization_id,
-              d.require_cnh_validation,
+              d.require_cnh_validation, d.require_identity_validation,
               o.name as org_name, o.logo_url as org_logo_url
        FROM doc_signature_signers s
        JOIN doc_signature_documents d ON d.id = s.document_id
@@ -1047,6 +1274,8 @@ router.get('/sign/:token', async (req, res) => {
       org_logo_url: signer.org_logo_url || null,
       require_cnh_validation: signer.require_cnh_validation || false,
       cnh_validated: signer.cnh_validated || false,
+      require_identity_validation: signer.require_identity_validation || false,
+      identity_validated: signer.identity_validated || false,
       signer: {
         id: signer.id,
         name: signer.name,
@@ -1178,6 +1407,184 @@ router.post('/sign/:token/validate-cnh', async (req, res) => {
 });
 
 
+// Validate identity (selfie + doc front + back) via AI (public)
+router.post('/sign/:token/validate-identity', async (req, res) => {
+  try {
+    const { token } = req.params;
+    const { selfie, doc_front, doc_back } = req.body;
+
+    if (!selfie || !doc_front) {
+      return res.status(400).json({ error: 'Selfie e foto do documento (frente) são obrigatórias' });
+    }
+
+    const signerResult = await query(
+      `SELECT s.*, d.require_identity_validation, d.organization_id, d.id as doc_id
+       FROM doc_signature_signers s
+       JOIN doc_signature_documents d ON d.id = s.document_id
+       WHERE s.sign_token = $1`,
+      [token]
+    );
+    if (signerResult.rows.length === 0) return res.status(404).json({ error: 'Link inválido' });
+
+    const signer = signerResult.rows[0];
+    if (!signer.require_identity_validation) {
+      return res.status(400).json({ error: 'Validação de identidade não é necessária para este documento' });
+    }
+
+    // Get org AI config
+    const aiConfigResult = await query(
+      `SELECT ai_provider, ai_model, ai_api_key FROM organizations WHERE id = $1`,
+      [signer.organization_id]
+    );
+    const aiConfig = aiConfigResult.rows[0];
+    if (!aiConfig?.ai_api_key || aiConfig.ai_provider === 'none') {
+      return res.status(400).json({ error: 'Configuração de IA não encontrada na organização. Configure um provedor de IA nas configurações.' });
+    }
+
+    const { callAI } = await import('../lib/ai-caller.js');
+
+    const config = {
+      provider: aiConfig.ai_provider,
+      model: aiConfig.ai_model,
+      apiKey: aiConfig.ai_api_key,
+    };
+
+    const signerCleanCpf = signer.cpf.replace(/\D/g, '');
+    const signerName = signer.name.trim().toLowerCase();
+
+    const userContent = [
+      {
+        type: 'text',
+        text: `Analise as imagens enviadas para registro de identidade do signatário.\n\nDADOS CADASTRADOS:\n- Nome: "${signer.name}"\n- CPF: "${signerCleanCpf}"\n\nIMAGENS (nesta ordem):\n1) Selfie do signatário (deve conter um ROSTO HUMANO visível)\n2) Frente do documento oficial brasileiro com foto (RG, CNH, CIN, CTPS, Passaporte, Carteira funcional, OAB, CRM, etc.)\n${doc_back ? '3) Verso do documento oficial' : ''}\n\nSEJA RIGOROSO na verificação de autenticidade:\n- "selfie_tem_rosto" deve ser true APENAS se a imagem 1 mostrar claramente um rosto humano real. Se for objeto, animal, tela, foto de foto, ambiente vazio ou imagem irreconhecível → false.\n- "eh_documento_oficial" deve ser true APENAS se a imagem 2 for INEQUIVOCAMENTE um documento de identidade oficial brasileiro (com foto, nome impresso, número de identificação, layout característico de RG/CNH/CIN/etc.). Se for objeto qualquer (mouse, teclado, celular, papel em branco, foto genérica, cartão de crédito, cartão fidelidade, cartão de visita, screenshot, print, meme) → false.\n- Extraia nome e CPF apenas se visíveis no documento.\n\nResponda SOMENTE em JSON: {"selfie_tem_rosto":true/false,"eh_documento_oficial":true/false,"nome_documento":"NOME OU vazio","cpf_documento":"00000000000 OU vazio","tipo_documento":"RG|CNH|CIN|CTPS|Passaporte|OUTRO|NAO_E_DOCUMENTO","rosto_confere":true/false,"nome_confere":true/false,"cpf_confere":true/false,"documento_legivel":true/false,"motivo":"explique brevemente, especialmente se recusar"}.`
+      },
+      { type: 'image_url', image_url: { url: selfie } },
+      { type: 'image_url', image_url: { url: doc_front } },
+    ];
+    if (doc_back) userContent.push({ type: 'image_url', image_url: { url: doc_back } });
+
+    const messages = [
+      {
+        role: 'system',
+        content: 'Você é um validador de identidade. Analise as fotos (selfie + documento frente/verso), extraia os dados do documento e verifique se conferem com o cadastro. Responda somente em JSON.'
+      },
+      { role: 'user', content: userContent }
+    ];
+
+    const aiResult = await callAI(config, messages, {
+      temperature: 0.1,
+      maxTokens: 700,
+      responseFormat: { type: 'json_object' },
+    });
+
+    let parsed;
+    try {
+      parsed = JSON.parse(aiResult.content);
+    } catch {
+      return res.status(400).json({ error: 'Não foi possível analisar as imagens. Tente novamente com fotos mais nítidas.', ai_raw: aiResult.content });
+    }
+
+    // Só rejeita quando a IA tem CERTEZA que não é documento (evita falsos negativos
+    // em RG/CNH reais mas com foto de qualidade ruim). Mouse/teclado/cartão continuam
+    // sendo bloqueados porque a IA marca explicitamente como NAO_E_DOCUMENTO.
+    const tipoDoc = String(parsed.tipo_documento || '').toUpperCase();
+    const isClearlyNotDoc =
+      tipoDoc === 'NAO_E_DOCUMENTO' || parsed.eh_documento_oficial === false;
+    const selfieClearlyNoFace = parsed.selfie_tem_rosto === false;
+
+    if (isClearlyNotDoc) {
+      return res.status(400).json({
+        error: 'A foto enviada não parece ser um documento de identidade. Envie uma foto nítida de RG, CNH, CIN, Passaporte ou outro documento oficial com foto.',
+        motivo: parsed.motivo || null,
+        tipo_documento: parsed.tipo_documento || null,
+      });
+    }
+    if (selfieClearlyNoFace) {
+      return res.status(400).json({
+        error: 'Não foi possível detectar um rosto na selfie. Tire uma nova foto mostrando claramente o seu rosto.',
+        motivo: parsed.motivo || null,
+      });
+    }
+
+    const docName = (parsed.nome_documento || '').trim().toLowerCase();
+    const docCpf = (parsed.cpf_documento || '').replace(/\D/g, '');
+
+    // Name similarity check
+    const nameWords = signerName.split(/\s+/).filter(Boolean);
+    const docWords = docName.split(/\s+/).filter(Boolean);
+    const matchingWords = nameWords.filter(w => docWords.some(dw => dw === w || dw.includes(w) || w.includes(dw)));
+    const nameMatch = matchingWords.length >= Math.min(2, nameWords.length);
+    const cpfMatch = docCpf === signerCleanCpf;
+    const faceMatch = parsed.rosto_confere !== false;
+    const legible = parsed.documento_legivel !== false;
+
+    // Registro de identidade: fotos capturadas são suficientes para prosseguir.
+    // Os matches abaixo são apenas informativos/auditoria — não bloqueiam a assinatura
+    // (o signatário pode usar RG, CNH ou qualquer documento oficial com foto).
+    const validated = true;
+
+    const details = {
+      nome_documento: parsed.nome_documento || null,
+      cpf_documento: parsed.cpf_documento || null,
+      tipo_documento: parsed.tipo_documento || null,
+      name_match: nameMatch,
+      cpf_match: cpfMatch,
+      face_match: faceMatch,
+      legible,
+      motivo: parsed.motivo || null,
+      validated_at: new Date().toISOString(),
+    };
+
+    {
+      // Persist the actual images to disk for legal audit (kept alongside the signed PDF)
+      const selfieUrl = saveIdentityImage(selfie, signer.id, 'selfie');
+      const docFrontUrl = saveIdentityImage(doc_front, signer.id, 'doc-front');
+      const docBackUrl = doc_back ? saveIdentityImage(doc_back, signer.id, 'doc-back') : null;
+
+      details.selfie_url = selfieUrl;
+      details.doc_front_url = docFrontUrl;
+      details.doc_back_url = docBackUrl;
+
+      await query(
+        `UPDATE doc_signature_signers
+         SET identity_validated = true,
+             selfie_image_url = $1,
+             doc_front_image_url = $2,
+             doc_back_image_url = $3,
+             identity_validation_details = $4
+         WHERE id = $5`,
+        [
+          selfieUrl,
+          docFrontUrl,
+          docBackUrl,
+          JSON.stringify(details),
+          signer.id,
+        ]
+      );
+
+      await auditLog(signer.doc_id, 'identity_recorded', {
+        name: signer.name, email: signer.email,
+        ip: getClientIp(req), userAgent: req.headers['user-agent'],
+        details,
+      });
+    }
+
+    res.json({
+      validated,
+      nome_documento: parsed.nome_documento,
+      tipo_documento: parsed.tipo_documento,
+      face_match: faceMatch,
+      name_match: nameMatch,
+      cpf_match: cpfMatch,
+      legible,
+      motivo: parsed.motivo || 'Identidade registrada com sucesso',
+    });
+  } catch (error) {
+    console.error('[doc-signatures] Identity validation error:', error);
+    res.status(500).json({ error: 'Erro ao validar identidade' });
+  }
+});
+
+
 router.post('/sign/:token', async (req, res) => {
   try {
     const { token } = req.params;
@@ -1190,7 +1597,7 @@ router.post('/sign/:token', async (req, res) => {
 
     // Validate signer
     const signerResult = await query(
-      `SELECT s.*, d.id as doc_id, d.status as doc_status, d.require_cnh_validation
+      `SELECT s.*, d.id as doc_id, d.status as doc_status, d.require_cnh_validation, d.require_identity_validation
        FROM doc_signature_signers s
        JOIN doc_signature_documents d ON d.id = s.document_id
        WHERE s.sign_token = $1`,
@@ -1205,6 +1612,11 @@ router.post('/sign/:token', async (req, res) => {
     // Check CNH validation if required
     if (signer.require_cnh_validation && !signer.cnh_validated) {
       return res.status(400).json({ error: 'Validação de CNH é obrigatória antes de assinar. Envie a foto da sua CNH.' });
+    }
+
+    // Check identity validation (selfie + document) if required
+    if (signer.require_identity_validation && !signer.identity_validated) {
+      return res.status(400).json({ error: 'Validação de identidade é obrigatória antes de assinar. Envie a selfie e as fotos do documento.' });
     }
 
     // Validate CPF matches
@@ -1533,7 +1945,7 @@ router.post('/', async (req, res) => {
       }
     }
 
-    const { title, description, file_url, deal_id, require_cnh_validation } = req.body;
+    const { title, description, file_url, deal_id, require_cnh_validation, require_identity_validation } = req.body;
     if (!title || !file_url) return res.status(400).json({ error: 'Título e arquivo são obrigatórios' });
 
     const normalizedFileUrl = normalizeDocumentFileUrl(file_url);
@@ -1563,9 +1975,9 @@ router.post('/', async (req, res) => {
     let result;
     try {
       result = await query(
-        `INSERT INTO doc_signature_documents (organization_id, title, description, file_url, created_by, deal_id, require_cnh_validation, hash_sha256, agency_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-        [orgId, title, description || null, normalizedFileUrl, req.userId, deal_id || null, require_cnh_validation || false, hashSha256, agency_id || null]
+        `INSERT INTO doc_signature_documents (organization_id, title, description, file_url, created_by, deal_id, require_cnh_validation, require_identity_validation, hash_sha256, agency_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+        [orgId, title, description || null, normalizedFileUrl, req.userId, deal_id || null, require_cnh_validation || false, require_identity_validation || false, hashSha256, agency_id || null]
       );
     } catch (insertErr) {
       console.log('[doc-signatures] Full insert failed, trying minimal:', insertErr.message);
@@ -1814,9 +2226,10 @@ router.post('/:id/send-whatsapp', async (req, res) => {
       return res.status(400).json({ error: 'Nenhum signatário com telefone e pendente encontrado' });
     }
 
-    // Get first active WhatsApp connection
+    // Get first active WhatsApp connection (select all columns so provider-specific
+    // fields like uazapi_url/uazapi_token/instance_id/token are available to sendMessage)
     const connResult = await query(
-      `SELECT c.id, c.api_url, c.api_key, c.instance_name, c.provider 
+      `SELECT c.* 
        FROM connections c 
        WHERE c.organization_id = $1 AND c.status IN ('connected', 'open', 'online')
        ORDER BY c.created_at ASC LIMIT 1`,
@@ -1832,31 +2245,66 @@ router.post('/:id/send-whatsapp', async (req, res) => {
 
     const frontendUrl = getFrontendBaseUrl({ headers: req.headers, protocol: req.protocol });
     let sent = 0;
+    const seenPhones = new Set();
+
+    // Detect duplicate phones so we can warn the caller — two signers with the
+    // same phone will each receive their own link, but visually the last message
+    // "wins" in WhatsApp and gives the impression of mixed data.
+    const duplicatePhones = [];
 
     for (const signer of signersResult.rows) {
-      const signingLink = `${frontendUrl}/assinar/${signer.sign_token}`;
-      const message = `📝 *Solicitação de Assinatura*\n\nOlá ${signer.name},\n\nVocê tem um documento aguardando sua assinatura:\n\n📄 *${docTitle}*\n\n🔗 Acesse o link abaixo para assinar:\n${signingLink}\n\n_Assinatura eletrônica com validade jurídica conforme MP 2.200-2/2001._`;
+      // Bind per-signer values into locals so the closure can't accidentally
+      // reuse another iteration's data.
+      const currentSigner = {
+        id: signer.id,
+        name: signer.name,
+        phone: String(signer.phone || '').trim(),
+        token: signer.sign_token,
+      };
+
+      if (!currentSigner.phone || !currentSigner.token) {
+        console.warn(`[doc-signatures] Skipping signer ${currentSigner.id}: missing phone or token`);
+        continue;
+      }
+
+      const normalizedPhone = currentSigner.phone.replace(/\D/g, '');
+      if (seenPhones.has(normalizedPhone)) {
+        duplicatePhones.push(normalizedPhone);
+      }
+      seenPhones.add(normalizedPhone);
+
+      const signingLink = `${frontendUrl}/assinar/${currentSigner.token}`;
+      const message = `📝 *Solicitação de Assinatura*\n\nOlá ${currentSigner.name},\n\nVocê tem um documento aguardando sua assinatura:\n\n📄 *${docTitle}*\n\n🔗 Acesse o link abaixo para assinar:\n${signingLink}\n\n_Assinatura eletrônica com validade jurídica conforme MP 2.200-2/2001._`;
+
+      console.log(`[doc-signatures] Sending signature link → signer=${currentSigner.name} (${currentSigner.id}) phone=${normalizedPhone} token=${currentSigner.token.substring(0, 8)}…`);
 
       try {
-        await sendMessage(connection, signer.phone, message, 'text');
+        const sendResult = await sendMessage(connection, currentSigner.phone, message, 'text');
+        if (sendResult && sendResult.success === false) {
+          console.error(`[doc-signatures] WhatsApp send failed for ${currentSigner.name}:`, sendResult.error);
+          continue;
+        }
         sent++;
 
         // Save message in conversation if exists
-        const phone = signer.phone.replace(/\D/g, '');
-        const jid = phone.includes('@') ? phone : `${phone}@s.whatsapp.net`;
+        const jid = normalizedPhone.includes('@') ? normalizedPhone : `${normalizedPhone}@s.whatsapp.net`;
         const convResult = await query(
           `SELECT id FROM conversations WHERE connection_id = $1 AND contact_jid = $2 LIMIT 1`,
           [connection.id, jid]
         );
         if (convResult.rows.length > 0) {
           await query(
-            `INSERT INTO messages (conversation_id, content, message_type, from_me, status) VALUES ($1, $2, 'text', true, 'sent')`,
+            `INSERT INTO chat_messages (conversation_id, content, message_type, from_me, status) VALUES ($1, $2, 'text', true, 'sent')`,
             [convResult.rows[0].id, message]
           );
           await query(`UPDATE conversations SET last_message_at = NOW() WHERE id = $1`, [convResult.rows[0].id]);
         }
+
+        // Small delay between sends to the same provider so W-API/UAZAPI don't
+        // rate-limit and drop messages when multiple signers share a provider.
+        await new Promise((resolve) => setTimeout(resolve, 800));
       } catch (sendErr) {
-        console.error(`[doc-signatures] WhatsApp send error for ${signer.name}:`, sendErr.message);
+        console.error(`[doc-signatures] WhatsApp send error for ${currentSigner.name}:`, sendErr.message);
       }
     }
 
@@ -1868,7 +2316,12 @@ router.post('/:id/send-whatsapp', async (req, res) => {
       details: { sent_count: sent, total_signers: signersResult.rows.length }
     });
 
-    res.json({ success: true, sent });
+    res.json({
+      success: true,
+      sent,
+      total: signersResult.rows.length,
+      duplicate_phones: duplicatePhones.length > 0 ? [...new Set(duplicatePhones)] : undefined,
+    });
   } catch (error) {
     console.error('[doc-signatures] Send WhatsApp error:', error);
     res.status(500).json({ error: 'Erro ao enviar links via WhatsApp' });

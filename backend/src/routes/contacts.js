@@ -78,14 +78,19 @@ router.get('/lists', async (req, res) => {
     const org = await getUserOrganization(req.userId);
     const filterConnectionId = typeof req.query.connection_id === 'string' ? req.query.connection_id : null;
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+    
     let whereClause = 'cl.user_id = $1';
     let params = [req.userId];
 
     if (org) {
-      // Get lists owned by user OR linked to organization's connections
-      whereClause = `(cl.user_id = $1 OR cl.connection_id IN (
-        SELECT id FROM connections WHERE organization_id = $2
-      ))`;
+      // All members of the organization see all lists from the organization
+      whereClause = `(
+        cl.user_id = $1
+        OR cl.organization_id = $2
+        OR cl.user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $2)
+        OR cl.connection_id IN (SELECT id FROM connections WHERE organization_id = $2)
+      )`;
       params = [req.userId, org.organization_id];
     }
 
@@ -147,9 +152,12 @@ router.post('/lists', async (req, res) => {
       }
     }
 
+    const org = await getUserOrganization(req.userId);
+    const { is_public } = req.body;
+
     const result = await query(
-      'INSERT INTO contact_lists (user_id, name, connection_id) VALUES ($1, $2, $3) RETURNING *',
-      [req.userId, name, connection_id || null]
+      'INSERT INTO contact_lists (user_id, name, connection_id, organization_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [req.userId, name, connection_id || null, (is_public && org) ? org.organization_id : null]
     );
 
     res.status(201).json(result.rows[0]);
@@ -162,14 +170,13 @@ router.post('/lists', async (req, res) => {
 // Helper to check list access
 async function checkListAccess(listId, userId) {
   const org = await getUserOrganization(userId);
+  const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
 
   let whereClause = 'id = $1 AND user_id = $2';
   let params = [listId, userId];
 
   if (org) {
-    whereClause = `id = $1 AND (user_id = $2 OR connection_id IN (
-      SELECT id FROM connections WHERE organization_id = $3
-    ))`;
+    whereClause = `id = $1 AND (user_id = $2 OR organization_id = $3 OR user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $3) OR connection_id IN (SELECT id FROM connections WHERE organization_id = $3))`;
     params = [listId, userId, org.organization_id];
   }
 
@@ -213,20 +220,50 @@ router.delete('/lists/:id', async (req, res) => {
   }
 });
 
+router.patch('/lists/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, is_public } = req.body;
+    const org = await getUserOrganization(req.userId);
+    const list = await query('SELECT * FROM contact_lists WHERE id = $1', [id]);
+    if (list.rows.length === 0) return res.status(404).json({ error: 'Lista não encontrada' });
+    const isOwner = list.rows[0].user_id === req.userId;
+    const isOrgAdmin = org && ['owner', 'admin', 'manager'].includes(org.role);
+    if (!isOwner && !isOrgAdmin) return res.status(403).json({ error: 'Sem permissão' });
+    const sets = [];
+    const params = [id];
+    let idx = 2;
+    if (name) { sets.push(`name = $${idx++}`); params.push(name); }
+    if (typeof is_public === 'boolean') {
+      sets.push(`organization_id = $${idx++}`);
+      params.push(is_public && org ? org.organization_id : null);
+    }
+    if (sets.length === 0) return res.status(400).json({ error: 'Nada para atualizar' });
+    const result = await query(
+      `UPDATE contact_lists SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      params
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Update list error:', error);
+    res.status(500).json({ error: 'Erro ao atualizar lista' });
+  }
+});
+
 // List contacts from a list
 router.get('/lists/:listId/contacts', async (req, res) => {
   try {
     const { listId } = req.params;
     const org = await getUserOrganization(req.userId);
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+
     // Verify list access
     let whereClause = 'id = $1 AND user_id = $2';
     let params = [listId, req.userId];
 
     if (org) {
-      whereClause = `id = $1 AND (user_id = $2 OR connection_id IN (
-        SELECT id FROM connections WHERE organization_id = $3
-      ))`;
+      whereClause = `id = $1 AND (user_id = $2 OR organization_id = $3 OR user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $3) OR connection_id IN (SELECT id FROM connections WHERE organization_id = $3))`;
       params = [listId, req.userId, org.organization_id];
     }
 
@@ -263,14 +300,14 @@ router.post('/lists/:listId/contacts', async (req, res) => {
 
     const org = await getUserOrganization(req.userId);
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+
     // Verify list access
     let whereClause = 'id = $1 AND user_id = $2';
     let params = [listId, req.userId];
 
     if (org) {
-      whereClause = `id = $1 AND (user_id = $2 OR connection_id IN (
-        SELECT id FROM connections WHERE organization_id = $3
-      ))`;
+      whereClause = `id = $1 AND (user_id = $2 OR organization_id = $3 OR user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $3) OR connection_id IN (SELECT id FROM connections WHERE organization_id = $3))`;
       params = [listId, req.userId, org.organization_id];
     }
 
@@ -307,14 +344,14 @@ router.post('/lists/:listId/import', async (req, res) => {
 
     const org = await getUserOrganization(req.userId);
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+
     // Verify list access and get connection_id
     let whereClause = 'id = $1 AND user_id = $2';
     let params = [listId, req.userId];
 
     if (org) {
-      whereClause = `id = $1 AND (user_id = $2 OR connection_id IN (
-        SELECT id FROM connections WHERE organization_id = $3
-      ))`;
+      whereClause = `id = $1 AND (user_id = $2 OR organization_id = $3 OR user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $3) OR connection_id IN (SELECT id FROM connections WHERE organization_id = $3))`;
       params = [listId, req.userId, org.organization_id];
     }
 
@@ -527,6 +564,104 @@ router.patch('/:id', async (req, res) => {
 });
 
 // Delete contact
+// Validate list contacts via UAZAPI/Evolution
+router.post('/lists/:listId/validate-all', async (req, res) => {
+  try {
+    const { listId } = req.params;
+    const { connection_id } = req.body;
+
+    if (!connection_id) {
+      return res.status(400).json({ error: 'connection_id é obrigatório' });
+    }
+
+    const org = await getUserOrganization(req.userId);
+    
+    // Verify connection access
+    let connCheck;
+    if (org) {
+      connCheck = await query(
+        'SELECT id, uazapi_url, uazapi_token, api_url, api_key, instance_name FROM connections WHERE id = $1 AND (user_id = $2 OR organization_id = $3)',
+        [connection_id, req.userId, org.organization_id]
+      );
+    } else {
+      connCheck = await query(
+        'SELECT id, uazapi_url, uazapi_token, api_url, api_key, instance_name FROM connections WHERE id = $1 AND user_id = $2',
+        [connection_id, req.userId]
+      );
+    }
+
+    if (!connCheck || connCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'Conexão não encontrada ou sem permissão' });
+    }
+
+    const connection = connCheck.rows[0];
+
+    // Get non-validated contacts
+    const contactsResult = await query(
+      'SELECT id, phone FROM contacts WHERE list_id = $1 AND (is_whatsapp IS NULL)',
+      [listId]
+    );
+
+    const contacts = contactsResult?.rows || [];
+    if (contacts.length === 0) {
+      return res.json({ success: true, validated: 0, message: 'Nenhum contato pendente de validação' });
+    }
+
+    // Prepare phones (Evolution/UAZAPI usually want normalized phones)
+    const phones = contacts.map(c => {
+      let phone = String(c.phone).replace(/\D/g, '');
+      if (!phone.startsWith('55') && phone.length <= 11) {
+        phone = '55' + phone;
+      }
+      return phone;
+    });
+
+    let validMap = {};
+
+    // Use UAZAPI if available
+    if (connection.uazapi_url && connection.uazapi_token) {
+      const { checkNumbers } = await import('../lib/uazapi-provider.js');
+      try {
+        const results = await checkNumbers(connection.uazapi_url, connection.uazapi_token, phones);
+        if (Array.isArray(results)) {
+          results.forEach(item => {
+            validMap[item.phone] = item.exists;
+          });
+        }
+      } catch (err) {
+        console.error('UAZAPI checkNumbers error:', err);
+        return res.status(500).json({ error: 'Erro ao validar na UAZAPI: ' + err.message });
+      }
+    } else if (connection.api_url && connection.api_key && connection.instance_name) {
+      // Use Evolution API
+      const result = await validateWhatsAppNumbers(connection_id, phones);
+      if (result) validMap = result;
+    } else {
+      return res.status(400).json({ error: 'Conexão não configurada para validação' });
+    }
+
+    // Update contacts in database
+    let validatedCount = 0;
+    for (const contact of contacts) {
+      const phone = String(contact.phone).replace(/\D/g, '');
+      const normalizedPhone = (!phone.startsWith('55') && phone.length <= 11) ? '55' + phone : phone;
+      
+      if (validMap[normalizedPhone] !== undefined) {
+        await query(
+          'UPDATE contacts SET is_whatsapp = $1 WHERE id = $2',
+          [validMap[normalizedPhone], contact.id]
+        );
+        validatedCount++;
+      }
+    }
+
+    res.json({ success: true, validated: validatedCount });
+  } catch (error) {
+    console.error('Validate list contacts error:', error);
+    res.status(500).json({ error: 'Erro ao validar contatos da lista: ' + error.message });
+  }
+});
+
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -537,7 +672,7 @@ router.delete('/:id', async (req, res) => {
 
     if (org) {
       params.push(org.organization_id);
-      subquery = `SELECT id FROM contact_lists WHERE user_id = $2 OR connection_id IN (
+      subquery = `SELECT id FROM contact_lists WHERE user_id = $2 OR organization_id = $3 OR connection_id IN (
         SELECT id FROM connections WHERE organization_id = $3
       )`;
     }
@@ -567,57 +702,68 @@ router.delete('/:id', async (req, res) => {
 // Create a contact list from conversations that have a specific tag
 router.post('/lists/from-tag', async (req, res) => {
   try {
-    const { tag_id, name, connection_id } = req.body;
+    const { tag_id, tag_ids, name, connection_id } = req.body;
 
-    if (!tag_id) {
+    // Accept either tag_ids (array) or tag_id (single, legacy)
+    const tagIds = Array.isArray(tag_ids) && tag_ids.length > 0
+      ? tag_ids.filter(Boolean)
+      : (tag_id ? [tag_id] : []);
+
+    if (tagIds.length === 0) {
       return res.status(400).json({ error: 'Tag é obrigatória' });
     }
 
     const org = await getUserOrganization(req.userId);
     if (!org) {
-      return res.status(400).json({ error: 'Usuário não pertence a uma organização' });
+      console.warn('[Contacts] User', req.userId, 'is not in an organization');
+      return res.status(403).json({ error: 'Você não tem permissão para realizar esta ação (organização não encontrada).' });
     }
 
-    // Verify tag belongs to user's organization
+
+    // Verify tags belong to user's organization
     const tagCheck = await query(
-      'SELECT id, name FROM conversation_tags WHERE id = $1 AND organization_id = $2',
-      [tag_id, org.organization_id]
+      'SELECT id, name, organization_id FROM conversation_tags WHERE id = ANY($1::uuid[]) AND organization_id = $2',
+      [tagIds, org.organization_id]
     );
 
     if (tagCheck.rows.length === 0) {
-      return res.status(404).json({ error: 'Tag não encontrada' });
+      console.warn('[Contacts] No tags found for IDs:', tagIds, 'in org:', org.organization_id);
+      return res.status(404).json({ error: 'Nenhuma tag encontrada ou sem permissão na organização.' });
     }
 
-    const tagName = tagCheck.rows[0].name;
-    const listName = name || `Tag: ${tagName}`;
+
+    const tagNames = tagCheck.rows.map(r => r.name);
+    const validTagIds = tagCheck.rows.map(r => r.id);
+    const listName = name || `Tags: ${tagNames.join(', ')}`;
 
     // Get all conversations with this tag that have phone numbers
     // Only get active (non-archived) individual conversations with messages
     const conversationsResult = await query(
-      `SELECT DISTINCT 
+      `SELECT DISTINCT ON (conv.contact_phone)
         conv.contact_name,
         conv.contact_phone
        FROM conversations conv
        JOIN conversation_tag_links ctl ON ctl.conversation_id = conv.id
        JOIN connections conn ON conn.id = conv.connection_id
-       WHERE ctl.tag_id = $1
+       WHERE ctl.tag_id = ANY($1::uuid[])
          AND conn.organization_id = $2
          AND conv.contact_phone IS NOT NULL
          AND conv.contact_phone != ''
          AND COALESCE(conv.is_group, false) = false
          AND conv.is_archived = false
          AND EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.conversation_id = conv.id)`,
-      [tag_id, org.organization_id]
+      [validTagIds, org.organization_id]
     );
 
     if (conversationsResult.rows.length === 0) {
-      return res.status(400).json({ error: 'Nenhuma conversa ativa encontrada com esta tag' });
+      console.warn('[Contacts] No conversations found for tags:', validTagIds);
+      return res.status(400).json({ error: 'Nenhuma conversa com telefone e mensagens encontradas para as tags selecionadas.' });
     }
 
     // Create the list
     const listResult = await query(
-      'INSERT INTO contact_lists (user_id, name, connection_id) VALUES ($1, $2, $3) RETURNING *',
-      [req.userId, listName, connection_id || null]
+      'INSERT INTO contact_lists (user_id, name, connection_id, organization_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [req.userId, listName, connection_id || null, org.organization_id]
     );
 
     const listId = listResult.rows[0].id;
@@ -651,11 +797,82 @@ router.post('/lists/from-tag', async (req, res) => {
 
     res.status(201).json({
       ...finalList.rows[0],
-      message: `Lista criada com ${insertedCount} contatos da tag "${tagName}"`
+      message: `Lista criada com ${insertedCount} contatos das tags: ${tagNames.join(', ')}`
     });
   } catch (error) {
     console.error('Create list from tag error:', error);
     res.status(500).json({ error: 'Erro ao criar lista a partir da tag' });
+  }
+});
+
+// Preview count of unique contacts for one or more tags (no list created)
+router.post('/lists/from-tag/preview', async (req, res) => {
+  try {
+    const { tag_ids, tag_id } = req.body || {};
+    const tagIds = Array.isArray(tag_ids) && tag_ids.length > 0
+      ? tag_ids.filter(Boolean)
+      : (tag_id ? [tag_id] : []);
+
+    if (tagIds.length === 0) {
+      return res.json({ count: 0, tag_names: [] });
+    }
+
+    const org = await getUserOrganization(req.userId);
+    if (!org) {
+      return res.status(400).json({ error: 'Usuário não pertence a uma organização' });
+    }
+
+    const tagCheck = await query(
+      'SELECT id, name FROM conversation_tags WHERE id = ANY($1::uuid[]) AND organization_id = $2',
+      [tagIds, org.organization_id]
+    );
+
+    if (tagCheck.rows.length === 0) {
+      return res.json({ count: 0, tag_names: [] });
+    }
+
+    const validTagIds = tagCheck.rows.map(r => r.id);
+    const tagNames = tagCheck.rows.map(r => r.name);
+
+    const result = await query(
+      `SELECT COUNT(DISTINCT conv.contact_phone)::int AS count
+         FROM conversations conv
+         JOIN conversation_tag_links ctl ON ctl.conversation_id = conv.id
+         JOIN connections conn ON conn.id = conv.connection_id
+        WHERE ctl.tag_id = ANY($1::uuid[])
+          AND conn.organization_id = $2
+          AND conv.contact_phone IS NOT NULL
+          AND conv.contact_phone != ''
+          AND COALESCE(conv.is_group, false) = false
+          AND conv.is_archived = false
+          AND EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.conversation_id = conv.id)`,
+      [validTagIds, org.organization_id]
+    );
+
+    res.json({ count: result.rows[0]?.count || 0, tag_names: tagNames });
+  } catch (error) {
+    console.error('Preview list from tag error:', error);
+    res.status(500).json({ error: 'Erro ao prever contatos' });
+  }
+});
+
+router.post('/lists/:listId/validate-bulk', async (req, res) => {
+  const { listId } = req.params;
+  const { results } = req.body; // Array de { phone, exists }
+
+  if (!Array.isArray(results)) return res.status(400).json({ error: 'Resultados inválidos' });
+
+  try {
+    // Processar em lotes para atualizar o banco
+    for (const item of results) {
+      await query(
+        'UPDATE contacts SET is_whatsapp = $1 WHERE list_id = $2 AND phone = $3',
+        [item.exists, listId, item.phone]
+      );
+    }
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
 });
 

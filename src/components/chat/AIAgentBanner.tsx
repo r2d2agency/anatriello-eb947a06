@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Bot, X, Pause, Play, User, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -45,6 +45,11 @@ export function AIAgentBanner({ conversationId, isGroup, className, onSessionCha
   const [loading, setLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [showAgentSelect, setShowAgentSelect] = useState(false);
+  const onSessionChangeRef = useRef(onSessionChange);
+
+  useEffect(() => {
+    onSessionChangeRef.current = onSessionChange;
+  }, [onSessionChange]);
 
   const fetchSession = useCallback(async () => {
     try {
@@ -52,16 +57,16 @@ export function AIAgentBanner({ conversationId, isGroup, className, onSessionCha
         `/api/chat/conversations/${conversationId}/agent-session`
       );
       setSession(data);
-      onSessionChange?.(data);
+      onSessionChangeRef.current?.(data);
     } catch {
       // silently fail
     }
-  }, [conversationId, onSessionChange]);
+  }, [conversationId]);
 
   const fetchAgents = useCallback(async () => {
     try {
       const data = await api<SimpleAgent[]>('/api/ai-agents', { auth: true });
-      setAgents((data || []).filter(a => a.is_active));
+      setAgents((data || []).filter((a: any) => a.is_active && ((a as any).agent_mode || 'standard') === 'standard'));
     } catch {
       // silently fail
     }
@@ -70,7 +75,15 @@ export function AIAgentBanner({ conversationId, isGroup, className, onSessionCha
   useEffect(() => {
     fetchSession();
     const interval = setInterval(fetchSession, 10000); // poll every 10s
-    return () => clearInterval(interval);
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail || detail.conversationId === conversationId) fetchSession();
+    };
+    window.addEventListener('ai-agent-session-changed', handler);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('ai-agent-session-changed', handler);
+    };
   }, [fetchSession]);
 
   const handleStartAgent = async (agentId: string) => {
@@ -81,7 +94,7 @@ export function AIAgentBanner({ conversationId, isGroup, className, onSessionCha
         { method: 'POST', body: { agent_id: agentId } }
       );
       setSession(data);
-      onSessionChange?.(data);
+      onSessionChangeRef.current?.(data);
       setShowAgentSelect(false);
       toast.success('Agente IA ativado para esta conversa');
     } catch (err: any) {
@@ -98,7 +111,7 @@ export function AIAgentBanner({ conversationId, isGroup, className, onSessionCha
         method: 'DELETE',
       });
       setSession(null);
-      onSessionChange?.(null);
+      onSessionChangeRef.current?.(null);
       toast.success('Agente IA desativado');
     } catch (err: any) {
       toast.error(err.message || 'Erro ao desativar agente');

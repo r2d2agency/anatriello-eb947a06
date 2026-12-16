@@ -4,8 +4,11 @@ import { authenticate } from '../middleware/auth.js';
 import { getSendAttempts, clearSendAttempts, getEndpointDiscoveryAttempts, clearEndpointDiscoveryAttempts, downloadMedia as wapiDownloadMedia, getChats as wapiGetChats, getGroupInfo as wapiGetGroupInfo, getGroups as wapiGetGroups, fetchContacts as wapiFetchContacts, getChatMessages as wapiGetChatMessages, getProfilePicture as wapiGetProfilePicture, checkNumbersBulk as wapiCheckNumbersBulk } from '../lib/wapi-provider.js';
 import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
 import { pauseNurturingOnReply } from './nurturing.js';
+import { emitLeadEvent } from '../lib/event-bus.js';
 import { processIncomingWithAgent } from '../lib/ai-agent-processor.js';
 import { analyzeGroupMessage } from '../lib/group-secretary.js';
+import { handleAutoReplies } from '../lib/auto-reply-service.js';
+import { sendPushToOrgUsers } from './push.js';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -81,6 +84,45 @@ function normalizeUploadsUrl(u) {
   return `${API_BASE_URL}/${s}`;
 }
 
+function digitsOnly(value) {
+  const digits = String(value || '').replace(/@.*$/, '').replace(/\D/g, '');
+  return digits || null;
+}
+
+async function findExistingConversationForWapi(connectionId, remoteJid, cleanPhone, isGroup) {
+  let conversationResult = await query(
+    `SELECT id, remote_jid, contact_phone FROM conversations WHERE connection_id = $1 AND remote_jid = $2 LIMIT 1`,
+    [connectionId, remoteJid]
+  );
+
+  if (conversationResult.rows.length === 0 && !isGroup && cleanPhone) {
+    // Provider JIDs can flip between @s.whatsapp.net, @lid and plain phone.
+    // Match individual contacts by the project rule: last 9 digits.
+    conversationResult = await query(
+      `SELECT id, remote_jid, contact_phone FROM conversations
+       WHERE connection_id = $1
+         AND COALESCE(is_group, false) = false
+         AND RIGHT(REGEXP_REPLACE(COALESCE(contact_phone, remote_jid, ''), '\\D', '', 'g'), 9) = RIGHT($2, 9)
+       ORDER BY last_message_at DESC NULLS LAST, updated_at DESC NULLS LAST
+       LIMIT 1`,
+      [connectionId, cleanPhone]
+    );
+
+    if (conversationResult.rows.length > 0) {
+      await query(
+        `UPDATE conversations
+         SET remote_jid = $1,
+             contact_phone = COALESCE(NULLIF(contact_phone, ''), $2),
+             updated_at = NOW()
+         WHERE id = $3`,
+        [remoteJid, cleanPhone, conversationResult.rows[0].id]
+      );
+    }
+  }
+
+  return conversationResult;
+}
+
 function extFromMime(mime) {
   if (!mime) return null;
   const m = String(mime).split(';')[0].trim().toLowerCase();
@@ -153,6 +195,10 @@ async function writeDataUrlToUploads(dataUrl, messageType, hintedMime) {
 
   return { publicUrl: buildUploadsPublicUrl(filename), mime };
 }
+
+// Timeouts for media download (large WhatsApp files like PPTX/videos can take >30s)
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 180000; // 3 minutes per request
+const MEDIA_MAX_BYTES = 250 * 1024 * 1024; // 250 MB hard cap
 
 function downloadToUploads(url, messageType, hintedMime, redirectCount = 0) {
   return new Promise((resolve, reject) => {
@@ -314,7 +360,7 @@ function downloadToUploads(url, messageType, hintedMime, redirectCount = 0) {
       console.error('[W-API Media] Download error:', err.message);
       reject(err);
     });
-    req.setTimeout(15000, () => {
+    req.setTimeout(MEDIA_DOWNLOAD_TIMEOUT_MS, () => {
       req.destroy(new Error('Timeout downloading media'));
     });
   });
@@ -411,16 +457,36 @@ function downloadToBuffer(url, redirectCount = 0) {
         }
 
         const contentType = String(res.headers['content-type'] || '').split(';')[0].trim() || null;
+        const contentLength = parseInt(res.headers['content-length'] || '0', 10);
+        if (contentLength && contentLength > MEDIA_MAX_BYTES) {
+          res.resume();
+          return reject(new Error(`Media too large: ${contentLength} bytes (max ${MEDIA_MAX_BYTES})`));
+        }
         const chunks = [];
+        let total = 0;
+        let lastLogged = 0;
 
-        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('data', (c) => {
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          total += buf.length;
+          if (total > MEDIA_MAX_BYTES) {
+            res.destroy(new Error(`Media exceeded max size ${MEDIA_MAX_BYTES}`));
+            return;
+          }
+          chunks.push(buf);
+          // Log progress every 5MB for large downloads
+          if (total - lastLogged > 5 * 1024 * 1024) {
+            lastLogged = total;
+            console.log(`[W-API Media] Downloading... ${(total / 1024 / 1024).toFixed(1)} MB`);
+          }
+        });
         res.on('end', () => resolve({ buffer: Buffer.concat(chunks), contentType }));
         res.on('error', (err) => reject(err));
       }
     );
 
     req.on('error', (err) => reject(err));
-    req.setTimeout(15000, () => req.destroy(new Error('Timeout downloading media')));
+    req.setTimeout(MEDIA_DOWNLOAD_TIMEOUT_MS, () => req.destroy(new Error('Timeout downloading media')));
   });
 }
 
@@ -677,6 +743,11 @@ router.post('/webhook', async (req, res) => {
       case 'message_received':
         console.log('[W-API Webhook] Calling handleIncomingMessage...');
         await handleIncomingMessage(connection, payload);
+        if (!payload.fromMe) {
+          handleAutoReplies(connection, payload.chat?.id || payload.phone, payload.message?.text || payload.content || '').catch(err => {
+            console.error('[W-API] Auto-reply error:', err.message);
+          });
+        }
         console.log('[W-API Webhook] handleIncomingMessage completed');
         break;
       case 'message_sent':
@@ -853,10 +924,22 @@ router.post('/:connectionId/sync-conversations/batch', authenticate, async (req,
         const isGroup = remoteJid.includes('@g.us');
 
         const convResult = await query(
-          `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, last_message_at, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())
+          `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, last_message_at, created_at, updated_at, attendance_status)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW(), 'waiting')
            ON CONFLICT (connection_id, remote_jid) DO UPDATE SET
-             contact_name = COALESCE(EXCLUDED.contact_name, conversations.contact_name), updated_at = NOW()
+             contact_name = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM chat_contacts cc
+                 WHERE cc.connection_id = conversations.connection_id
+                   AND cc.is_deleted = false
+                   AND (
+                     regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE(conversations.contact_phone, ''), '\\D', '', 'g')
+                     OR regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(split_part(COALESCE(conversations.remote_jid, ''), '@', 1), '\\D', '', 'g')
+                   )
+               ) THEN conversations.contact_name
+               ELSE COALESCE(EXCLUDED.contact_name, conversations.contact_name)
+             END,
+             updated_at = NOW()
            RETURNING id, (xmax = 0) as is_new`,
           [connectionId, remoteJid, chat.name || chat.phone, chat.phone, isGroup]
         );
@@ -945,9 +1028,22 @@ router.post('/:connectionId/sync-conversations', authenticate, async (req, res) 
         const remoteJid = chat.jid || `${chat.phone}@s.whatsapp.net`;
         const isGroup = remoteJid.includes('@g.us');
         const convResult = await query(
-          `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, last_message_at, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())
-           ON CONFLICT (connection_id, remote_jid) DO UPDATE SET contact_name = COALESCE(EXCLUDED.contact_name, conversations.contact_name), updated_at = NOW()
+          `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, last_message_at, created_at, updated_at, attendance_status)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW(), 'waiting')
+           ON CONFLICT (connection_id, remote_jid) DO UPDATE SET
+             contact_name = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM chat_contacts cc
+                 WHERE cc.connection_id = conversations.connection_id
+                   AND cc.is_deleted = false
+                   AND (
+                     regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE(conversations.contact_phone, ''), '\\D', '', 'g')
+                     OR regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(split_part(COALESCE(conversations.remote_jid, ''), '@', 1), '\\D', '', 'g')
+                   )
+               ) THEN conversations.contact_name
+               ELSE COALESCE(EXCLUDED.contact_name, conversations.contact_name)
+             END,
+             updated_at = NOW()
            RETURNING id, (xmax = 0) as is_new`,
           [connectionId, remoteJid, chat.name || chat.phone, chat.phone, isGroup]
         );
@@ -1561,7 +1657,7 @@ async function continueActiveFlow(connection, conversationId, userInput) {
 async function handleIncomingMessage(connection, payload) {
   try {
     // W-API format: chat.id is the chat identifier (can be phone or group JID)
-    const chatId = payload.chat?.id || payload.phone || payload.from || payload.remoteJid;
+    let chatId = payload.chat?.id || payload.phone || payload.from || payload.remoteJid;
     const messageId = payload.messageId || payload.id || payload.key?.id || crypto.randomUUID();
 
     if (!chatId) {
@@ -1571,6 +1667,23 @@ async function handleIncomingMessage(connection, payload) {
 
     // Check if this is a group message
       const isGroup = String(chatId).includes('@g.us') || (String(chatId).includes('-') && !String(chatId).match(/^\d+$/));
+
+    // If the provider addressed the message via @lid (linked-device id) instead
+    // of the real phone JID, try to resolve the real phone from auxiliary fields
+    // to avoid creating a duplicate conversation for the same contact.
+    if (!isGroup && String(chatId).includes('@lid')) {
+      const realPhone = digitsOnly(
+        payload.senderPn || payload.sender_pn || payload.lidPn ||
+        payload.participant_pn || payload.participantPn || payload.pn ||
+        payload.phoneNumber ||
+        payload.sender?.pn || payload.sender?.phoneNumber ||
+        payload.chat?.pn || payload.chat?.phoneNumber ||
+        ''
+      );
+      if (realPhone) {
+        chatId = `${realPhone}@s.whatsapp.net`;
+      }
+    }
     
     // Check if connection allows group messages
     if (isGroup && !connection.show_groups) {
@@ -1590,7 +1703,7 @@ async function handleIncomingMessage(connection, payload) {
       remoteJid = String(chatId).includes('@') ? chatId : `${chatId}@g.us`;
     } else {
       // Individual chat - normalize phone
-      cleanPhone = String(chatId).replace(/\D/g, '').replace(/@.*$/, '');
+      cleanPhone = digitsOnly(chatId);
       remoteJid = cleanPhone ? `${cleanPhone}@s.whatsapp.net` : null;
     }
     
@@ -1655,7 +1768,7 @@ async function handleIncomingMessage(connection, payload) {
 
     // IMPORTANT: Extract message content BEFORE creating conversation
     // This prevents creating empty conversations when message is invalid/empty
-    const { messageType, content, mediaUrl: rawMediaUrl, mediaMimetype, waMediaKey } = extractMessageContent(payload);
+    const { messageType, content, mediaUrl: rawMediaUrl, mediaMimetype, waMediaKey, linkPreview } = extractMessageContent(payload);
 
     console.log('[W-API] Pre-check extracted content:', {
       messageType,
@@ -1676,58 +1789,9 @@ async function handleIncomingMessage(connection, payload) {
     // This handles cases where remote_jid format changes (@lid vs @s.whatsapp.net)
     console.log('[W-API] Looking for conversation with remote_jid:', remoteJid, 'connection_id:', connection.id);
     
-    let conversationResult = await query(
-      `SELECT id, remote_jid, contact_phone FROM conversations WHERE connection_id = $1 AND remote_jid = $2`,
-      [connection.id, remoteJid]
-    );
+    let conversationResult = await findExistingConversationForWapi(connection.id, remoteJid, cleanPhone, isGroup);
 
     console.log('[W-API] JID search result:', conversationResult.rows.length > 0 ? conversationResult.rows[0] : 'NOT FOUND');
-
-    // For individual chats, also try matching by phone number if no exact JID match
-    if (conversationResult.rows.length === 0 && !isGroup && cleanPhone) {
-      console.log('[W-API] No exact JID match, trying by phone:', cleanPhone);
-      conversationResult = await query(
-        `SELECT id, remote_jid, contact_phone FROM conversations 
-         WHERE connection_id = $1 
-           AND contact_phone = $2 
-           AND COALESCE(is_group, false) = false
-         ORDER BY last_message_at DESC
-         LIMIT 1`,
-        [connection.id, cleanPhone]
-      );
-      
-      console.log('[W-API] Phone search result:', conversationResult.rows.length > 0 ? conversationResult.rows[0] : 'NOT FOUND');
-      
-      if (conversationResult.rows.length > 0) {
-        // Update the remote_jid to the new format
-        console.log('[W-API] Found conversation by phone, updating remote_jid from:', conversationResult.rows[0].remote_jid, 'to:', remoteJid);
-        await query(
-          `UPDATE conversations SET remote_jid = $1 WHERE id = $2`,
-          [remoteJid, conversationResult.rows[0].id]
-        );
-      } else {
-        // Also check if there's a conversation with a @lid version of this number
-        console.log('[W-API] Checking for @lid variant of phone...');
-        const lidResult = await query(
-          `SELECT id, remote_jid, contact_phone FROM conversations 
-           WHERE connection_id = $1 
-             AND (remote_jid LIKE $2 OR remote_jid LIKE $3)
-             AND COALESCE(is_group, false) = false
-           ORDER BY last_message_at DESC
-           LIMIT 1`,
-          [connection.id, `%${cleanPhone}@%`, `${cleanPhone}@%`]
-        );
-        
-        if (lidResult.rows.length > 0) {
-          console.log('[W-API] Found conversation with alternate JID format:', lidResult.rows[0].remote_jid);
-          conversationResult = lidResult;
-          await query(
-            `UPDATE conversations SET remote_jid = $1, contact_phone = COALESCE(contact_phone, $2) WHERE id = $3`,
-            [remoteJid, cleanPhone, conversationResult.rows[0].id]
-          );
-        }
-      }
-    }
 
     let conversationId;
     if (conversationResult.rows.length === 0) {
@@ -1763,9 +1827,9 @@ async function handleIncomingMessage(connection, payload) {
       try {
         const newConv = await query(
           `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, group_name, last_message_at, unread_count, attendance_status)
-           VALUES ($1, $2, $3, $4, $5, $6, NOW(), 1, 'waiting')
+           VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8)
            RETURNING id`,
-          [connection.id, remoteJid, contactName, isGroup ? null : cleanPhone, isGroup, isGroup ? groupName : null]
+          [connection.id, remoteJid, contactName, isGroup ? null : cleanPhone, isGroup, isGroup ? groupName : null, payload.fromMe ? 0 : 1, payload.fromMe ? 'attending' : 'waiting']
         );
         conversationId = newConv.rows[0].id;
         console.log('[W-API] Created new', isGroup ? 'group' : 'conversation:', conversationId, isGroup ? `name: ${groupName}` : '', 'phone:', cleanPhone);
@@ -1809,23 +1873,48 @@ async function handleIncomingMessage(connection, payload) {
         await query(
           `UPDATE conversations 
            SET last_message_at = NOW(), 
-               unread_count = unread_count + 1,
+               unread_count = CASE WHEN $4::boolean THEN unread_count ELSE unread_count + 1 END,
                group_name = COALESCE($2, group_name),
                is_group = true,
-               attendance_status = CASE WHEN attendance_status = 'finished' THEN 'waiting' ELSE attendance_status END
-           WHERE id = $1`,
-          [conversationId, groupName]
+                 attendance_status = CASE
+                   WHEN $4::boolean AND attendance_status = 'waiting' THEN 'attending'
+                   WHEN NOT $4::boolean AND attendance_status = 'finished' THEN 'waiting'
+                   ELSE attendance_status
+                 END,
+                 accepted_at = CASE WHEN $4::boolean AND attendance_status = 'waiting' THEN COALESCE(accepted_at, NOW()) ELSE accepted_at END,
+                 connection_id = COALESCE($3, connection_id)
+            WHERE id = $1`,
+            [conversationId, groupName, connection.id, payload.fromMe === true]
         );
       } else {
-        // For individual chats, update contact_name with sender's pushName
+        // For individual chats, update contact_name with sender's pushName —
+        // but never override a name the user set manually in the agenda (chat_contacts),
+        // otherwise every new inbound message resets it back to the raw WhatsApp pushName.
         await query(
-          `UPDATE conversations 
-           SET last_message_at = NOW(), 
-               unread_count = unread_count + 1,
-               contact_name = COALESCE($2, contact_name),
-               attendance_status = CASE WHEN attendance_status = 'finished' THEN 'waiting' ELSE attendance_status END
-           WHERE id = $1`,
-          [conversationId, payload.sender?.pushName || payload.pushName || payload.name]
+          `UPDATE conversations
+           SET last_message_at = NOW(),
+                unread_count = CASE WHEN $4::boolean THEN unread_count ELSE unread_count + 1 END,
+               contact_name = CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM chat_contacts cc
+                   WHERE cc.connection_id = conversations.connection_id
+                     AND cc.is_deleted = false
+                     AND (
+                       regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE(conversations.contact_phone, ''), '\\D', '', 'g')
+                       OR regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(split_part(COALESCE(conversations.remote_jid, ''), '@', 1), '\\D', '', 'g')
+                     )
+                 ) THEN contact_name
+                 ELSE COALESCE($2, contact_name)
+               END,
+                 attendance_status = CASE
+                   WHEN $4::boolean AND attendance_status = 'waiting' THEN 'attending'
+                   WHEN NOT $4::boolean AND attendance_status = 'finished' THEN 'waiting'
+                   ELSE attendance_status
+                 END,
+                 accepted_at = CASE WHEN $4::boolean AND attendance_status = 'waiting' THEN COALESCE(accepted_at, NOW()) ELSE accepted_at END,
+                 connection_id = COALESCE($3, connection_id)
+            WHERE id = $1`,
+            [conversationId, payload.sender?.pushName || payload.pushName || payload.name, connection.id, payload.fromMe === true]
         );
       }
     }
@@ -1840,7 +1929,10 @@ async function handleIncomingMessage(connection, payload) {
 
     if (messageType !== 'text') {
       // 1) If we have an external/encrypted URL, cache eagerly
+      // For documents/videos, give more time (large files like PPTX can take 30-60s)
       if (effectiveMediaUrl && shouldCacheExternally(effectiveMediaUrl)) {
+        const isLargeKind = messageType === 'document' || messageType === 'video';
+        const eagerTimeout = isLargeKind ? 60000 : 12000;
         const eager = await withTimeout(
           cacheMedia({
             messageId,
@@ -1850,7 +1942,7 @@ async function handleIncomingMessage(connection, payload) {
             connection,
             waMediaKey,
           }),
-          8000,
+          eagerTimeout,
           'eager_incoming_media_cache_timeout'
         ).catch((err) => {
           console.error('[W-API] Eager media cache failed:', err?.message || err);
@@ -1905,6 +1997,63 @@ async function handleIncomingMessage(connection, payload) {
       return;
     }
 
+    // Reconcile with a pending optimistic message sent via the web chat, OR a
+    // message just saved by the flow executor with a synthetic placeholder id
+    // (saveSentMessage() in flow-executor.js falls back to `flow_<ts>_<rand>`
+    // when the send API response has no messageId yet). W-API's webhook
+    // messageId can differ from what the initial send response returned, so
+    // the exact message_id match above can miss it — without this, messages
+    // (especially media, or ones sent by a flow) get inserted a second time
+    // below. sender_id IS NOT NULL is only ever set by the web chat send
+    // endpoint; message_id LIKE 'flow_%' is only ever set by the flow
+    // executor's fallback id, and 'camp_%' only by the campaign scheduler's
+    // fallback id — together they safely exclude real distinct
+    // messages echoed from the phone.
+    if (payload.fromMe === true) {
+      // Widen the reconciliation window: link previews and media can make the
+      // provider's webhook echo arrive well over a minute after the send.
+      // Also fetch content so we can compare it below — with a 10 minute
+      // window, matching on message_type alone could reconcile the wrong
+      // pending message.
+      const pendingCandidates = await query(
+        `SELECT id, content, message_type FROM chat_messages
+         WHERE conversation_id = $1
+           AND from_me = true
+           AND (sender_id IS NOT NULL OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
+           AND status IN ('pending', 'sent')
+           AND (message_type = $2 OR message_type = 'text')
+           AND timestamp > NOW() - INTERVAL '10 minutes'
+         ORDER BY timestamp DESC
+         LIMIT 20`,
+        [conversationId, messageType]
+      );
+      const normalize = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const webhookContent = normalize(content);
+      const pendingMsg = {
+        rows: pendingCandidates.rows.filter((row) => {
+          if (!webhookContent) return true;
+          const dbContent = normalize(row.content);
+          // Exact normalized match, or one contains the other (providers
+          // sometimes trim or append signatures/preview text to the echo).
+          return dbContent === webhookContent || dbContent.includes(webhookContent) || webhookContent.includes(dbContent);
+        }).slice(0, 1),
+      };
+
+      if (pendingMsg.rows.length > 0) {
+        await query(
+          `UPDATE chat_messages
+           SET message_id = $1,
+               status = 'sent',
+               media_url = COALESCE(media_url, $3),
+               media_mimetype = COALESCE(media_mimetype, $4)
+           WHERE id = $2`,
+          [messageId, pendingMsg.rows[0].id, effectiveMediaUrl || null, effectiveMediaMimetype || null]
+        );
+        console.log('[W-API] Reconciled webhook echo with pending optimistic message:', messageId);
+        return;
+      }
+    }
+
     // Get sender info for group messages
     const senderName = isGroup 
       ? (payload.sender?.pushName || payload.pushName || payload.senderName || null)
@@ -1919,9 +2068,9 @@ async function handleIncomingMessage(connection, payload) {
     // Insert message into chat_messages table
     try {
       await query(
-        `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, media_url, media_mimetype, wa_media_key, from_me, sender_name, sender_phone, status, timestamp)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9, 'received', NOW())`,
-        [conversationId, messageId, content, messageType, effectiveMediaUrl, effectiveMediaMimetype, waMediaKey, senderName, senderPhone]
+        `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, media_url, media_mimetype, wa_media_key, from_me, sender_name, sender_phone, status, timestamp, link_preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), $12)`,
+        [conversationId, messageId, content, messageType, effectiveMediaUrl, effectiveMediaMimetype, waMediaKey, payload.fromMe === true, senderName, senderPhone, payload.fromMe === true ? 'sent' : 'received', linkPreview ? JSON.stringify(linkPreview) : null]
       );
 
       console.log('[W-API] Message saved. Type:', messageType, 'ConvID:', conversationId, 'MsgID:', messageId, 'MediaURL:', effectiveMediaUrl?.slice?.(0, 100));
@@ -1933,10 +2082,74 @@ async function handleIncomingMessage(connection, payload) {
       throw insertError;
     }
 
+    // ====== PUSH NOTIFICATION on incoming message ======
+    // Fire-and-forget; respects per-conversation mute flag.
+    if (connection.organization_id) {
+      (async () => {
+        try {
+          const convInfo = await query(
+            `SELECT is_muted, (COALESCE(is_group, false) OR remote_jid LIKE '%@g.us') AS is_group, group_name, contact_name, contact_phone FROM conversations WHERE id = $1`,
+            [conversationId]
+          );
+          const conv = convInfo.rows[0];
+          if (!conv || conv.is_muted) return;
+
+          const titleName = conv.is_group
+            ? (conv.group_name || 'Grupo')
+            : (conv.contact_name || conv.contact_phone || 'Nova mensagem');
+          const senderPrefix = conv.is_group && senderName ? `${senderName}: ` : '';
+          let preview = '';
+          if (messageType === 'text') preview = (content || '').slice(0, 120);
+          else if (messageType === 'image') preview = '📷 Foto';
+          else if (messageType === 'audio') preview = '🎤 Áudio';
+          else if (messageType === 'video') preview = '🎥 Vídeo';
+          else if (messageType === 'document') preview = '📎 Documento';
+          else if (messageType === 'sticker') preview = 'Figurinha';
+          else preview = 'Nova mensagem';
+
+          await sendPushToOrgUsers(connection.organization_id, {
+            title: titleName,
+            body: `${senderPrefix}${preview}`,
+            url: '/chat',
+            tag: `conv-${conversationId}`,
+            connectionId: connection.id,
+            data: { conversation_id: conversationId, type: 'new_message', is_group: !!conv.is_group },
+          });
+        } catch (e) {
+          console.error('[W-API] push notify error:', e.message);
+        }
+      })();
+    }
+
     // Pause nurturing sequences on incoming message (fromMe is always false here)
     if (cleanPhone && connection.organization_id) {
       pauseNurturingOnReply(cleanPhone, connection.organization_id, conversationId)
         .catch(err => console.error('[W-API] Error pausing nurturing:', err.message));
+
+      // Emit lead_replied so CRM automations stop / advance via the event bus.
+      // Async fire-and-forget — webhook latency must stay low.
+      (async () => {
+        try {
+          const dealRow = await query(
+            `SELECT cd.deal_id FROM crm_deal_contacts cd
+             JOIN contacts c ON c.id = cd.contact_id
+             WHERE RIGHT(REGEXP_REPLACE(c.phone, '\\D', '', 'g'), 9) = RIGHT($1, 9)
+             ORDER BY cd.is_primary DESC NULLS LAST
+             LIMIT 1`,
+            [cleanPhone]
+          );
+          await emitLeadEvent({
+            organizationId: connection.organization_id,
+            dealId: dealRow.rows[0]?.deal_id || null,
+            contactPhone: cleanPhone,
+            eventType: 'lead_replied',
+            payload: { conversation_id: conversationId, message_id: messageId },
+            source: 'chat',
+          });
+        } catch (e) {
+          console.error('[W-API] emit lead_replied failed:', e.message);
+        }
+      })();
     }
 
     // ======= GROUP SECRETARY: AI analysis for group messages =======
@@ -2070,7 +2283,7 @@ async function handleOutgoingMessage(connection, payload) {
       remoteJid = String(chatId).includes('@') ? chatId : `${chatId}@g.us`;
     } else {
       // Individual chat - normalize phone
-      cleanPhone = String(chatId).replace(/\D/g, '').replace(/@.*$/, '');
+      cleanPhone = digitsOnly(chatId);
       remoteJid = cleanPhone ? `${cleanPhone}@s.whatsapp.net` : null;
     }
 
@@ -2080,10 +2293,7 @@ async function handleOutgoingMessage(connection, payload) {
     }
 
     // Find conversation
-    const convResult = await query(
-      `SELECT id FROM conversations WHERE connection_id = $1 AND remote_jid = $2`,
-      [connection.id, remoteJid]
-    );
+    const convResult = await findExistingConversationForWapi(connection.id, remoteJid, cleanPhone, isGroup);
 
     if (convResult.rows.length === 0) {
       // For outgoing messages from phone, we might need to create the conversation
@@ -2094,8 +2304,8 @@ async function handleOutgoingMessage(connection, payload) {
         : (payload.chat?.pushName || cleanPhone);
       
       const newConv = await query(
-        `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, group_name, last_message_at, unread_count)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW(), 0)
+        `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, group_name, last_message_at, unread_count, attendance_status)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), 0, 'attending')
          RETURNING id`,
         [connection.id, remoteJid, contactName, isGroup ? null : cleanPhone, isGroup, isGroup ? contactName : null]
       );
@@ -2104,6 +2314,16 @@ async function handleOutgoingMessage(connection, payload) {
       console.log('[W-API] Created new conversation for outgoing:', conversationId);
     } else {
       var conversationId = convResult.rows[0].id;
+      // Modo híbrido: se atendente respondeu pelo WhatsApp diretamente,
+      // muda a conversa de 'waiting' para 'attending' automaticamente.
+      await query(
+        `UPDATE conversations
+         SET attendance_status = 'attending',
+             accepted_at = COALESCE(accepted_at, NOW()),
+             updated_at = NOW()
+         WHERE id = $1 AND attendance_status = 'waiting'`,
+        [conversationId]
+      );
     }
 
     // Handle protocolMessage (edits/deletes) for outgoing
@@ -2192,14 +2412,36 @@ async function handleOutgoingMessage(connection, payload) {
       }
     }
 
-    // Check for duplicate or pending message (optimistic UI pattern)
+    // Check for duplicate or pending message (optimistic UI pattern).
+    // W-API can return one id from the send endpoint and another id in the webhook echo,
+    // so also reconcile a recent message sent from the web chat with same content/type.
     const existingMsg = await query(
-      `SELECT id, message_id FROM chat_messages WHERE message_id = $1 OR 
-       (message_id LIKE 'temp_%' AND conversation_id = $2 AND from_me = true AND status = 'pending' 
-         AND timestamp > NOW() - INTERVAL '120 seconds')
-       ORDER BY CASE WHEN message_id = $1 THEN 0 ELSE 1 END
+      `SELECT id, message_id FROM chat_messages
+       WHERE message_id = $1
+          OR (
+            conversation_id = $2
+            AND from_me = true
+            AND COALESCE(is_deleted, false) = false
+            AND timestamp > NOW() - INTERVAL '180 seconds'
+            AND message_type = $3
+            AND (
+              -- ONLY optimistic rows created by the web chat may be reconciled.
+              -- Rows with a real (or NULL) provider id are distinct messages,
+              -- e.g. several files sent directly from the phone.
+              message_id LIKE 'temp_%'
+              AND sender_id IS NOT NULL
+              AND status IN ('pending','sent')
+              AND (
+                ($3 = 'text' AND COALESCE(content,'') = COALESCE($4,''))
+                OR ($3 <> 'text' AND timestamp > NOW() - INTERVAL '180 seconds')
+              )
+            )
+          )
+       ORDER BY
+         CASE WHEN message_id = $1 THEN 0 ELSE 1 END,
+         timestamp ASC
        LIMIT 1`,
-      [messageId, conversationId]
+      [messageId, conversationId, messageType, content || '']
     );
 
     if (existingMsg.rows.length > 0) {
@@ -2208,11 +2450,20 @@ async function handleOutgoingMessage(connection, payload) {
         console.log('[W-API] Outgoing message already exists:', messageId);
         return;
       }
-      // Update the pending message with real message ID
-      await query(
-        `UPDATE chat_messages SET message_id = $1, status = 'sent' WHERE id = $2`,
-        [messageId, existing.id]
-      );
+      // Update only temp/pending rows with the real webhook ID; if it already has a real ID,
+      // keep it and skip inserting the webhook echo.
+      if (!existing.message_id || String(existing.message_id).startsWith('temp_')) {
+        await query(
+          `UPDATE chat_messages
+           SET message_id = $1,
+               status = 'sent',
+               content = COALESCE($3, content),
+               media_url = COALESCE($4, media_url),
+               media_mimetype = COALESCE($5, media_mimetype)
+           WHERE id = $2`,
+          [messageId, existing.id, content || null, effectiveMediaUrl || null, effectiveMediaMimetype || null]
+        );
+      }
       console.log('[W-API] Updated pending message with real ID:', messageId);
       return;
     }
@@ -2490,11 +2741,73 @@ function extractMessageContent(payload) {
     return { messageType, content, mediaUrl, mediaMimetype, waMediaKey };
   }
 
-  // Extended text message
+  // Interactive message responses
+  if (msgContent.buttonsResponseMessage) {
+    const btnResp = msgContent.buttonsResponseMessage;
+    content = btnResp.selectedDisplayText || btnResp.selectedId || '';
+    return { messageType: 'text', content, mediaUrl, mediaMimetype, waMediaKey };
+  }
+  if (msgContent.templateButtonReplyMessage) {
+    const btnResp = msgContent.templateButtonReplyMessage;
+    content = btnResp.selectedDisplayText || btnResp.selectedId || '';
+    return { messageType: 'text', content, mediaUrl, mediaMimetype, waMediaKey };
+  }
+  if (msgContent.listResponseMessage) {
+    const listResp = msgContent.listResponseMessage;
+    content = listResp.title || listResp.singleSelectReply?.selectedRowId || '';
+    return { messageType: 'text', content, mediaUrl, mediaMimetype, waMediaKey };
+  }
+  if (msgContent.interactiveResponseMessage) {
+    const interactiveResp = msgContent.interactiveResponseMessage;
+    const bodyText = interactiveResp.body?.text || '';
+    const nativeFlow = interactiveResp.nativeFlowResponseMessage;
+    if (nativeFlow) {
+      try {
+        const params = JSON.parse(nativeFlow.paramsJson || '{}');
+        content = params.title || params.id || bodyText || '[Resposta]';
+      } catch {
+        content = bodyText || '[Resposta]';
+      }
+    } else {
+      content = bodyText || '[Resposta]';
+    }
+    return { messageType: 'text', content, mediaUrl, mediaMimetype, waMediaKey };
+  }
+  if (msgContent.interactiveMessage || msgContent.interactive) {
+    const interactive = msgContent.interactiveMessage || msgContent.interactive;
+    const reply = interactive.button_reply || interactive.list_reply || interactive.native_flow_response;
+    if (reply) {
+      content = reply.title || reply.name || reply.id;
+    } else if (interactive.header || interactive.body || interactive.footer) {
+      const body = interactive.body?.text || '';
+      const footer = interactive.footer?.text ? `\n_${interactive.footer.text}_` : '';
+      content = `${body}${footer}`.trim() || '[Mensagem interativa]';
+    } else {
+      content = '[Mensagem interativa]';
+    }
+    return { messageType: 'text', content, mediaUrl, mediaMimetype, waMediaKey };
+  }
+
+  // Extended text message (with link preview data)
   if (msgContent.extendedTextMessage) {
-    content = msgContent.extendedTextMessage.text || '';
+    const ext = msgContent.extendedTextMessage;
+    content = ext.text || '';
     messageType = 'text';
-    return { messageType, content, mediaUrl, mediaMimetype, waMediaKey };
+    // Extract WhatsApp-provided link preview metadata
+    let linkPreview = null;
+    if (ext.matchedText || ext.canonicalUrl || ext.title || ext.description) {
+      linkPreview = {};
+      if (ext.matchedText) linkPreview.url = ext.matchedText;
+      if (ext.canonicalUrl) linkPreview.canonicalUrl = ext.canonicalUrl;
+      if (ext.title) linkPreview.title = ext.title;
+      if (ext.description) linkPreview.description = ext.description;
+      if (ext.jpegThumbnail) {
+        const thumb = typeof ext.jpegThumbnail === 'string' ? ext.jpegThumbnail : null;
+        if (thumb) linkPreview.thumbnail = thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`;
+      }
+      if (ext.previewType !== undefined) linkPreview.previewType = ext.previewType;
+    }
+    return { messageType, content, mediaUrl, mediaMimetype, waMediaKey, linkPreview };
   }
 
   // Image message

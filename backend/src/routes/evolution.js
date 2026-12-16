@@ -8,14 +8,27 @@ import * as whatsappProvider from '../lib/whatsapp-provider.js';
 import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
 import { logError, logInfo } from '../logger.js';
 import { pauseNurturingOnReply } from './nurturing.js';
+import { emitLeadEvent } from '../lib/event-bus.js';
 import { analyzeGroupMessage } from '../lib/group-secretary.js';
 import { processIncomingWithAgent } from '../lib/ai-agent-processor.js';
+import { detectSalesSeoLead, updateSalesSeoEvolution } from '../lib/sales-seo-service.js';
+import { handleAutoReplies } from '../lib/auto-reply-service.js';
+import { sendPushToOrgUsers } from './push.js';
 
 
 const router = Router();
 
 // In-memory cache for typing status (cleared after 10 seconds)
 const typingStatus = new Map(); // Map<conversationId, { isTyping: boolean, timestamp: number }>
+
+/**
+ * Public helper so other modules (e.g. AI agent processor) can flag a conversation
+ * as "typing" in the chat UI without going through Evolution webhooks.
+ */
+export function setLocalTypingStatus(conversationId, isTyping) {
+  if (!conversationId) return;
+  typingStatus.set(String(conversationId), { isTyping: !!isTyping, timestamp: Date.now() });
+}
 
 // Lightweight in-memory diagnostics: last webhook received per instance
 const lastWebhookByInstance = new Map(); // Map<instanceName, { at: string, event: string|null, dataKeys: string[] }>
@@ -698,7 +711,7 @@ router.post('/:connectionId/logout', authenticate, async (req, res) => {
   }
 });
 
-// Restart instance (reconnect) - supports both Evolution API and W-API
+// Restart instance (reconnect) - supports Evolution API, W-API and UAZAPI
 router.post('/:connectionId/restart', authenticate, async (req, res) => {
   try {
     const { connectionId } = req.params;
@@ -716,15 +729,14 @@ router.post('/:connectionId/restart', authenticate, async (req, res) => {
       ['disconnected', connectionId]
     );
 
-    if (provider === 'wapi') {
-      // W-API: disconnect first, then get new QR code
+    if (provider === 'wapi' || provider === 'uazapi') {
+      // Non-Evolution providers: disconnect first, then fetch a fresh QR code via unified provider
       try {
         await whatsappProvider.disconnect(connection);
       } catch (e) {
         // Ignore disconnect errors - instance may already be disconnected
       }
 
-      // Get new QR code via unified provider
       const qrCode = await whatsappProvider.getQRCode(connection);
 
       return res.json({
@@ -817,22 +829,17 @@ router.post('/:connectionId/test', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Número de telefone é obrigatório' });
     }
 
-    // Get connection
-    const connResult = await query(
-      'SELECT * FROM connections WHERE id = $1 AND user_id = $2',
-      [connectionId, req.userId]
-    );
+    const connection = await getAccessibleConnection(connectionId, req.userId);
 
-    if (connResult.rows.length === 0) {
+    if (!connection) {
       return res.status(404).json({ error: 'Conexão não encontrada' });
     }
-
-    const connection = connResult.rows[0];
 
     // Check if connection is active (prefer live status over stale DB value)
     const provider = whatsappProvider.detectProvider(connection);
     let isConnected = connection.status === 'connected' ||
-      (provider === 'wapi' && connection.instance_id);
+      (provider === 'wapi' && connection.instance_id) ||
+      (provider === 'uazapi' && connection.instance_id);
 
     if (!isConnected) {
       try {
@@ -852,7 +859,8 @@ router.post('/:connectionId/test', authenticate, async (req, res) => {
         }
 
         isConnected = resolvedStatus === 'connected' ||
-          (provider === 'wapi' && connection.instance_id);
+          (provider === 'wapi' && connection.instance_id) ||
+          (provider === 'uazapi' && connection.instance_id);
       } catch (statusError) {
         console.warn('[Test Message] Live status check failed:', statusError?.message || statusError);
       }
@@ -1694,6 +1702,8 @@ async function handleMessageUpsert(connection, data) {
         [connection.id, remoteJid, displayName, isGroup ? null : contactPhone, isGroup, groupSubject, fromMe ? 0 : 1]
       );
       conversationId = newConv.rows[0].id;
+
+      // SALES SEO detection will happen after message insert to cover both new and existing conversations
       console.log('Webhook: Created new', isGroup ? 'group' : 'conversation:', conversationId);
     } else {
       conversationId = convResult.rows[0].id;
@@ -1746,18 +1756,30 @@ async function handleMessageUpsert(connection, data) {
         // For individual chats
         if (!fromMe) {
           await query(
-            `UPDATE conversations 
-             SET last_message_at = NOW(), 
+            `UPDATE conversations
+             SET last_message_at = NOW(),
                  unread_count = unread_count + 1,
-                 contact_name = COALESCE(NULLIF($2, ''), contact_name),
+                 contact_name = CASE
+                   WHEN EXISTS (
+                     SELECT 1 FROM chat_contacts cc
+                     WHERE cc.connection_id = conversations.connection_id
+                       AND cc.is_deleted = false
+                       AND (
+                         regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE(conversations.contact_phone, ''), '\\D', '', 'g')
+                         OR regexp_replace(COALESCE(cc.phone, ''), '\\D', '', 'g') = regexp_replace(split_part(COALESCE(conversations.remote_jid, ''), '@', 1), '\\D', '', 'g')
+                       )
+                   ) THEN contact_name
+                   ELSE COALESCE(NULLIF($2, ''), contact_name)
+                 END,
+                 connection_id = COALESCE($3, connection_id),
                  updated_at = NOW()
              WHERE id = $1`,
-            [conversationId, pushName]
+            [conversationId, pushName, connection.id]
           );
         } else {
           await query(
-            `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
-            [conversationId]
+            `UPDATE conversations SET connection_id = $2, last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
+            [conversationId, connection.id]
           );
         }
       }
@@ -1778,13 +1800,26 @@ async function handleMessageUpsert(connection, data) {
     if (!existingRow && fromMe) {
       // For outgoing messages from our system: look for a pending optimistic message
       // that was saved before Evolution confirmed. Match by conversation + content/type + recent time.
+      // NOTE: don't require status = 'pending' AND message_id LIKE 'temp_%' here.
+      // For media messages the send endpoint swaps temp_ for the provider's real
+      // id and marks the row 'sent' synchronously, before this webhook fires. If
+      // Evolution's webhook reports a DIFFERENT id than what got stored, a query
+      // requiring 'pending'/'temp_%' would never find the row, inserting a
+      // duplicate below. sender_id IS NOT NULL is the reliable signal that this
+      // row was created by the web chat (webhook-inserted rows never set it).
+      // message_id LIKE 'flow_%' is the same signal for rows saved by the flow
+      // executor's saveSentMessage() fallback (flow-executor.js), which also
+      // never sets sender_id -- without this, flow-sent messages get inserted
+      // a second time when Evolution's webhook echo arrives. message_id LIKE
+      // 'camp_%' covers rows saved by the campaign scheduler when the provider
+      // send response had no messageId yet (campaign-scheduler.js).
       const pendingMsg = await query(
         `SELECT id, media_url, message_type, media_mimetype, status, message_id, content
-         FROM chat_messages 
-         WHERE conversation_id = $1 
-           AND from_me = true 
-           AND status = 'pending'
-           AND message_id LIKE 'temp_%'
+         FROM chat_messages
+         WHERE conversation_id = $1
+           AND from_me = true
+           AND (sender_id IS NOT NULL OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
+           AND status IN ('pending', 'sent')
            AND timestamp > NOW() - INTERVAL '60 seconds'
          ORDER BY timestamp DESC
          LIMIT 1`,
@@ -1822,23 +1857,73 @@ async function handleMessageUpsert(connection, data) {
       console.log('Webhook: Message exists but media is not local; will attempt to download:', messageId);
     }
 
+
+
     // Extract message content and type
     let content = '';
     let messageType = 'text';
     let mediaUrl = null;
     let mediaMimetype = null;
     let quotedMessageId = null;
+    let linkPreview = null;
 
     // msgContent already declared above (line 870)
 
     if (msgContent.conversation) {
       content = msgContent.conversation;
       messageType = 'text';
-    } else if (msgContent.extendedTextMessage) {
-      content = msgContent.extendedTextMessage.text;
+    } else if (msgContent.buttonsResponseMessage) {
+      content = msgContent.buttonsResponseMessage.selectedDisplayText || msgContent.buttonsResponseMessage.selectedId || '';
       messageType = 'text';
-      if (msgContent.extendedTextMessage.contextInfo?.quotedMessage) {
-        quotedMessageId = msgContent.extendedTextMessage.contextInfo.stanzaId;
+    } else if (msgContent.templateButtonReplyMessage) {
+      content = msgContent.templateButtonReplyMessage.selectedDisplayText || msgContent.templateButtonReplyMessage.selectedId || '';
+      messageType = 'text';
+    } else if (msgContent.listResponseMessage) {
+      content = msgContent.listResponseMessage.title || msgContent.listResponseMessage.singleSelectReply?.selectedRowId || '';
+      messageType = 'text';
+    } else if (msgContent.interactiveResponseMessage) {
+      const interactiveResp = msgContent.interactiveResponseMessage;
+      const bodyText = interactiveResp.body?.text || '';
+      const nativeFlow = interactiveResp.nativeFlowResponseMessage;
+      if (nativeFlow) {
+        try {
+          const params = JSON.parse(nativeFlow.paramsJson || '{}');
+          content = params.title || params.id || bodyText || '[Resposta]';
+        } catch {
+          content = bodyText || '[Resposta]';
+        }
+      } else {
+        content = bodyText || '[Resposta]';
+      }
+      messageType = 'text';
+    } else if (msgContent.interactiveMessage || msgContent.interactive) {
+      const interactive = msgContent.interactiveMessage || msgContent.interactive;
+      if (interactive.button_reply) {
+        content = interactive.button_reply.title || interactive.button_reply.id;
+      } else if (interactive.list_reply) {
+        content = interactive.list_reply.title || interactive.list_reply.id;
+      } else {
+        content = interactive.body?.text || '[Mensagem interativa]';
+      }
+      messageType = 'text';
+    } else if (msgContent.extendedTextMessage) {
+      const ext = msgContent.extendedTextMessage;
+      content = ext.text;
+      messageType = 'text';
+      if (ext.contextInfo?.quotedMessage) {
+        quotedMessageId = ext.contextInfo.stanzaId;
+      }
+      // Extract link preview metadata
+      if (ext.matchedText || ext.canonicalUrl || ext.title || ext.description) {
+        linkPreview = {};
+        if (ext.matchedText) linkPreview.url = ext.matchedText;
+        if (ext.canonicalUrl) linkPreview.canonicalUrl = ext.canonicalUrl;
+        if (ext.title) linkPreview.title = ext.title;
+        if (ext.description) linkPreview.description = ext.description;
+        if (ext.jpegThumbnail) {
+          const thumb = typeof ext.jpegThumbnail === 'string' ? ext.jpegThumbnail : null;
+          if (thumb) linkPreview.thumbnail = thumb.startsWith('data:') ? thumb : `data:image/jpeg;base64,${thumb}`;
+        }
       }
     } else if (msgContent.imageMessage) {
       messageType = 'image';
@@ -1992,12 +2077,13 @@ async function handleMessageUpsert(connection, data) {
     try {
       const insertResult = await query(
         `INSERT INTO chat_messages 
-          (conversation_id, message_id, from_me, content, message_type, media_url, media_mimetype, quoted_message_id, sender_name, sender_phone, status, timestamp)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          (conversation_id, message_id, from_me, content, message_type, media_url, media_mimetype, quoted_message_id, sender_name, sender_phone, status, timestamp, link_preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%'
          DO UPDATE SET 
            media_url = COALESCE(EXCLUDED.media_url, chat_messages.media_url),
            media_mimetype = COALESCE(EXCLUDED.media_mimetype, chat_messages.media_mimetype),
+           link_preview = COALESCE(EXCLUDED.link_preview, chat_messages.link_preview),
            status = CASE WHEN chat_messages.status = 'pending' THEN 'sent' ELSE chat_messages.status END
          RETURNING id`,
         [
@@ -2012,17 +2098,94 @@ async function handleMessageUpsert(connection, data) {
           senderName,
           senderPhone,
           fromMe ? 'sent' : 'received',
-          timestamp
+          timestamp,
+          linkPreview ? JSON.stringify(linkPreview) : null
         ]
       );
 
       if (insertResult.rows.length > 0) {
         console.log('Webhook: Message saved/updated:', messageId, 'Type:', messageType, 'FromMe:', fromMe, 'Content:', content?.substring(0, 50));
-        
+
+        // Push notification on incoming message (skip own messages); honors per-conversation mute
+        if (!fromMe && connection.organization_id) {
+          (async () => {
+            try {
+              const convInfo = await query(
+                `SELECT is_muted, (COALESCE(is_group, false) OR remote_jid LIKE '%@g.us') AS is_group, group_name, contact_name, contact_phone FROM conversations WHERE id = $1`,
+                [conversationId]
+              );
+              const conv = convInfo.rows[0];
+              if (!conv || conv.is_muted) return;
+              const titleName = conv.is_group
+                ? (conv.group_name || 'Grupo')
+                : (conv.contact_name || conv.contact_phone || 'Nova mensagem');
+              const senderPrefix = conv.is_group && senderName ? `${senderName}: ` : '';
+              let preview = '';
+              if (messageType === 'text') preview = (content || '').slice(0, 120);
+              else if (messageType === 'image') preview = '📷 Foto';
+              else if (messageType === 'audio') preview = '🎤 Áudio';
+              else if (messageType === 'video') preview = '🎥 Vídeo';
+              else if (messageType === 'document') preview = '📎 Documento';
+              else preview = 'Nova mensagem';
+              await sendPushToOrgUsers(connection.organization_id, {
+                title: titleName,
+                body: `${senderPrefix}${preview}`,
+                url: '/chat',
+                tag: `conv-${conversationId}`,
+                connectionId: connection.id,
+                data: { conversation_id: conversationId, type: 'new_message', is_group: !!conv.is_group },
+              });
+            } catch (e) {
+              console.error('[Evolution] push notify error:', e.message);
+            }
+          })();
+        }
+
+        // ==========================================
+        // SALES & SEO TRACKER DETECTION
+        // ==========================================
+        try {
+          const messageDataForSEO = {
+            content,
+            fromMe,
+            phone: contactPhone || rawRemoteJid?.replace(/\D/g, '') || null
+          };
+          
+          await detectSalesSeoLead(connection.id, conversationId, messageDataForSEO);
+          await updateSalesSeoEvolution(conversationId, messageDataForSEO);
+        } catch (seoErr) {
+          console.error('[Sales SEO] Error in webhook processing:', seoErr.message);
+        }
+        // ==========================================
+
         // Pause nurturing sequences on incoming message
         if (!fromMe && contactPhone && connection.organization_id) {
           pauseNurturingOnReply(contactPhone, connection.organization_id, conversationId)
             .catch(err => console.error('[Evolution] Error pausing nurturing:', err.message));
+
+          // Emit lead_replied for the CRM event bus
+          (async () => {
+            try {
+              const dealRow = await query(
+                `SELECT cd.deal_id FROM crm_deal_contacts cd
+                 JOIN contacts c ON c.id = cd.contact_id
+                 WHERE RIGHT(REGEXP_REPLACE(c.phone, '\\D', '', 'g'), 9) = RIGHT($1, 9)
+                 ORDER BY cd.is_primary DESC NULLS LAST
+                 LIMIT 1`,
+                [contactPhone]
+              );
+              await emitLeadEvent({
+                organizationId: connection.organization_id,
+                dealId: dealRow.rows[0]?.deal_id || null,
+                contactPhone,
+                eventType: 'lead_replied',
+                payload: { conversation_id: conversationId, message_id: messageId },
+                source: 'chat',
+              });
+            } catch (e) {
+              console.error('[Evolution] emit lead_replied failed:', e.message);
+            }
+          })();
         }
 
         // ======= GROUP SECRETARY: AI analysis for group messages =======
@@ -2084,6 +2247,13 @@ async function handleMessageUpsert(connection, data) {
             const flowTriggered = await checkAndTriggerFlow(connection, conversationId, content);
             if (flowTriggered) flowHandled = true;
           }
+        }
+
+        // Auto-replies (Away / Out of Office)
+        if (!fromMe) {
+          handleAutoReplies(connection, remoteJid, content || '').catch(err => {
+            console.error('[Evolution] Auto-reply error:', err.message);
+          });
         }
 
         // AI agent processing - supports text, audio, image, document, video, sticker
@@ -2263,17 +2433,21 @@ router.get('/typing/:conversationId', authenticate, async (req, res) => {
   try {
     const { conversationId } = req.params;
     
-    // Verify user has access to this conversation
-    const connectionIds = await getUserConnectionIds(req.userId);
-    
-    const convResult = await query(
-      `SELECT id FROM conversations 
-       WHERE id = $1 AND connection_id = ANY($2)`,
-      [conversationId, connectionIds]
-    );
-    
-    if (convResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Conversa não encontrada' });
+    // Check if UUID
+    const isUuid = /^[0-9a-fA-F-]{36}$/.test(conversationId);
+    let connectionIds = [];
+
+    if (isUuid) {
+      connectionIds = await getUserConnectionIds(req.userId);
+      const convResult = await query(
+        `SELECT id FROM conversations 
+         WHERE id = $1 AND connection_id = ANY($2)`,
+        [conversationId, connectionIds]
+      );
+      
+      if (convResult.rows.length === 0) {
+        return res.status(404).json({ error: 'Conversa não encontrada' });
+      }
     }
     
     const status = typingStatus.get(conversationId);
@@ -2294,9 +2468,13 @@ router.get('/typing/:conversationId', authenticate, async (req, res) => {
 // Helper to get user's connection IDs
 async function getUserConnectionIds(userId) {
   const result = await query(
-    `SELECT c.id FROM connections c
-     LEFT JOIN connection_members cm ON cm.connection_id = c.id
-     WHERE c.user_id = $1 OR cm.user_id = $1`,
+    `SELECT id FROM connections 
+     WHERE user_id = $1 
+     OR id IN (SELECT connection_id FROM connection_members WHERE user_id = $1)
+     OR organization_id IN (
+       SELECT organization_id FROM organization_members 
+       WHERE user_id = $1 AND role IN ('owner', 'admin', 'manager')
+     )`,
     [userId]
   );
   return result.rows.map(r => r.id);
@@ -2455,7 +2633,7 @@ router.post('/:connectionId/sync-chat', authenticate, async (req, res) => {
     }
 
     const connResult = await query(
-      'SELECT * FROM connections WHERE id = $1 AND user_id = $2',
+      'SELECT * FROM connections WHERE id = $1 AND (user_id = $2 OR organization_id IN (SELECT organization_id FROM organization_members WHERE user_id = $2))',
       [connectionId, req.userId]
     );
 
@@ -2472,14 +2650,27 @@ router.post('/:connectionId/sync-chat', authenticate, async (req, res) => {
     // Fetch messages from Evolution API with better error handling
     let messages = [];
     try {
-      messages = await evolutionRequest(`/chat/findMessages/${connection.instance_name}`, 'POST', {
-        where: {
-          key: {
-            remoteJid: remoteJid
-          }
-        },
-        limit: 500 // Limit to prevent overload
-      });
+      // Evolution v1 devolve um array; a v2 devolve { messages: { total, pages, currentPage, records } }
+      // e pagina com `page`/`offset`. Sem tratar a v2 o sync dizia "nenhuma mensagem" mesmo havendo histórico.
+      const MAX_PAGES = 10;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const resp = await evolutionRequest(`/chat/findMessages/${connection.instance_name}`, 'POST', {
+          where: { key: { remoteJid } },
+          limit: 500,  // v1
+          offset: 500, // v2: itens por página
+          page,
+        });
+        if (Array.isArray(resp)) { messages = resp; break; }
+        const container = resp?.messages ?? resp;
+        const records = Array.isArray(container?.records) ? container.records
+          : (Array.isArray(container) ? container : []);
+        messages.push(...records);
+        const totalPages = Number(container?.pages) || 1;
+        if (records.length === 0 || page >= totalPages) break;
+        // As páginas vêm da mais recente para a mais antiga: para quando passar do período
+        const oldest = Math.min(...records.map(r => Number(r.messageTimestamp) || Infinity));
+        if (oldest < Math.floor(Date.now() / 1000) - days * 86400) break;
+      }
     } catch (evolutionError) {
       console.error('Evolution API findMessages error:', evolutionError.message);
       // Return a more helpful error message
@@ -2499,7 +2690,7 @@ router.post('/:connectionId/sync-chat', authenticate, async (req, res) => {
     const daysAgoTimestamp = Math.floor(daysAgo.getTime() / 1000);
 
     const filteredMessages = messages.filter(msg => {
-      const msgTimestamp = msg.messageTimestamp || msg.message?.messageTimestamp;
+      const msgTimestamp = Number(msg.messageTimestamp || msg.message?.messageTimestamp);
       return msgTimestamp >= daysAgoTimestamp;
     });
 
@@ -2666,7 +2857,7 @@ router.post('/:connectionId/sync-all', authenticate, async (req, res) => {
     const { days = 7 } = req.body;
 
     const connResult = await query(
-      'SELECT * FROM connections WHERE id = $1 AND user_id = $2',
+      'SELECT * FROM connections WHERE id = $1 AND (user_id = $2 OR organization_id IN (SELECT organization_id FROM organization_members WHERE user_id = $2))',
       [connectionId, req.userId]
     );
 

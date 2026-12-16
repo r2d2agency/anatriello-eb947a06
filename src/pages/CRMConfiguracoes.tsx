@@ -1196,14 +1196,14 @@ export default function CRMConfiguracoes() {
 
       {/* Group Members Dialog */}
       <Dialog open={membersDialogOpen} onOpenChange={setMembersDialogOpen}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Membros do Grupo: {editingGroup?.name}</DialogTitle>
+            <DialogTitle className="pr-6 break-words">Membros do Grupo: {editingGroup?.name}</DialogTitle>
             <DialogDescription>
               Adicione ou remova membros deste grupo
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          <div className="space-y-4 min-w-0">
             {/* Current Members */}
             <div>
               <Label className="mb-2 block">Membros atuais</Label>
@@ -1212,24 +1212,24 @@ export default function CRMConfiguracoes() {
               ) : (
                 <div className="space-y-2 max-h-48 overflow-y-auto">
                   {groupMembers?.map((member) => (
-                    <div key={member.user_id} className="flex items-center justify-between p-2 rounded-lg bg-muted/50">
-                      <div className="flex items-center gap-2">
-                        <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-primary font-medium text-sm">
+                    <div key={member.user_id} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-muted/50">
+                      <div className="flex flex-1 min-w-0 items-center gap-2">
+                        <div className="w-8 h-8 shrink-0 rounded-full bg-primary/20 flex items-center justify-center text-primary font-medium text-sm">
                           {member.name?.[0]?.toUpperCase() || '?'}
                         </div>
-                        <div>
-                          <p className="text-sm font-medium">{member.name}</p>
-                          <p className="text-xs text-muted-foreground">{member.email}</p>
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium truncate">{member.name}</p>
+                          <p className="text-xs text-muted-foreground truncate" title={member.email}>{member.email}</p>
                         </div>
                         {member.is_supervisor && (
-                          <Badge variant="outline" className="ml-2">Supervisor</Badge>
+                          <Badge variant="outline" className="shrink-0">Supervisor</Badge>
                         )}
                       </div>
                       <Button
                         variant="ghost"
                         size="icon"
                         onClick={() => handleRemoveMember(member.user_id)}
-                        className="text-destructive hover:text-destructive h-8 w-8"
+                        className="text-destructive hover:text-destructive h-8 w-8 shrink-0"
                       >
                         <Trash2 className="h-4 w-4" />
                       </Button>
@@ -1247,22 +1247,21 @@ export default function CRMConfiguracoes() {
                   <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                 </div>
               ) : (
-                <ScrollArea className="max-h-48">
-                  <div className="space-y-2">
+                <div className="space-y-2 max-h-48 overflow-y-auto">
                     {orgMembers
                       .filter(m => !groupMembers?.some(gm => gm.user_id === m.user_id))
                       .map((member) => (
-                        <div key={member.user_id} className="flex items-center justify-between p-2 rounded-lg border">
-                          <div className="flex items-center gap-2">
-                            <div className="w-8 h-8 rounded-full bg-muted flex items-center justify-center text-muted-foreground font-medium text-sm">
+                        <div key={member.user_id} className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2 rounded-lg border">
+                          <div className="flex w-full sm:w-auto sm:flex-1 min-w-0 items-center gap-2">
+                            <div className="w-8 h-8 shrink-0 rounded-full bg-muted flex items-center justify-center text-muted-foreground font-medium text-sm">
                               {member.name?.[0]?.toUpperCase() || '?'}
                             </div>
-                            <div>
-                              <p className="text-sm font-medium">{member.name}</p>
-                              <p className="text-xs text-muted-foreground">{member.email}</p>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium truncate">{member.name}</p>
+                              <p className="text-xs text-muted-foreground truncate" title={member.email}>{member.email}</p>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex shrink-0 items-center gap-2 ml-auto">
                             <Button
                               variant="outline"
                               size="sm"
@@ -1286,7 +1285,6 @@ export default function CRMConfiguracoes() {
                       </p>
                     )}
                   </div>
-                </ScrollArea>
               )}
             </div>
           </div>

@@ -34,9 +34,10 @@ interface CreateProspectData {
   address?: string;
   zip_code?: string;
   is_company?: boolean;
+  carteira_id?: string;
 }
 
-async function createProspect(data: CreateProspectData): Promise<Prospect> {
+async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[] }> {
   const res = await fetch(`${API_URL}/api/crm/prospects`, {
     method: "POST",
     headers: {
@@ -55,9 +56,10 @@ async function createProspect(data: CreateProspectData): Promise<Prospect> {
 interface BulkCreateData {
   prospects: Array<Record<string, string>>;
   createFields?: Array<{ field_key: string; field_label: string; field_type?: string }>;
+  carteira_id?: string;
 }
 
-async function bulkCreateProspects(data: BulkCreateData): Promise<{ created: number; duplicates: number }> {
+async function bulkCreateProspects(data: BulkCreateData): Promise<{ created: number; duplicates: number; in_other_carteiras?: number }> {
   const res = await fetch(`${API_URL}/api/crm/prospects/bulk`, {
     method: "POST",
     headers: {
@@ -114,6 +116,7 @@ async function convertToDeal(data: {
   title?: string;
   create_company?: boolean;
   company_name?: string;
+  owner_id?: string;
 }): Promise<{ deal_id: string; company_id?: string }> {
   const res = await fetch(`${API_URL}/api/crm/prospects/${data.prospect_id}/convert`, {
     method: "POST",
@@ -126,6 +129,7 @@ async function convertToDeal(data: {
       title: data.title,
       create_company: data.create_company,
       company_name: data.company_name,
+      owner_id: data.owner_id,
     }),
   });
   if (!res.ok) {
@@ -170,9 +174,14 @@ export function useProspects() {
 
   const createMutation = useMutation({
     mutationFn: createProspect,
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
-      toast.success("Prospect criado com sucesso");
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
+      if (data.other_carteiras?.length) {
+        toast.info(`Contato criado. Ele também está na carteira ${data.other_carteiras.join(", ")}`);
+      } else {
+        toast.success("Contato criado");
+      }
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -183,8 +192,12 @@ export function useProspects() {
     mutationFn: bulkCreateProspects,
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
       queryClient.invalidateQueries({ queryKey: ["crm-prospect-fields"] });
-      toast.success(`${data.created} prospects importados. ${data.duplicates} duplicados ignorados.`);
+      toast.success(
+        `${data.created} contatos importados. ${data.duplicates} já estavam nesta carteira e foram ignorados.`
+        + (data.in_other_carteiras ? ` ${data.in_other_carteiras} também estão em outra carteira.` : "")
+      );
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -195,6 +208,7 @@ export function useProspects() {
     mutationFn: deleteProspect,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
       toast.success("Prospect excluído");
     },
     onError: (err: Error) => {
@@ -206,6 +220,7 @@ export function useProspects() {
     mutationFn: bulkDelete,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
       toast.success("Prospects excluídos");
     },
     onError: (err: Error) => {
@@ -217,8 +232,8 @@ export function useProspects() {
     mutationFn: convertToDeal,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
       queryClient.invalidateQueries({ queryKey: ["crm-deals"] });
-      toast.success("Prospect convertido para negociação!");
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -229,6 +244,7 @@ export function useProspects() {
     mutationFn: bulkConvert,
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
+      queryClient.invalidateQueries({ queryKey: ["carteira"] });
       queryClient.invalidateQueries({ queryKey: ["crm-deals"] });
       toast.success(`${data.converted} prospects convertidos. ${data.skipped} ignorados.`);
     },

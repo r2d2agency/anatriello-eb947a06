@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { MainLayout } from "@/components/layout/MainLayout";
+import { HelpInfo } from "@/components/HelpInfo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -140,7 +141,20 @@ export default function SequenciasNurturing() {
         <div className="w-80 border-r flex flex-col">
           <div className="p-4 border-b space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold">Sequências</h2>
+              <h2 className="font-semibold flex items-center gap-1.5">
+                Sequências
+                <HelpInfo
+                  title="Sequências (cadências)"
+                  steps={[
+                    "Clique em \"Nova\" e dê um nome, por exemplo \"Prospecção fria 5 toques\".",
+                    "Adicione as mensagens na ordem e o tempo de espera de cada uma (ex.: na hora, 1 dia depois, 3 dias depois).",
+                    "Ative a sequência no botão ao lado do nome. Só sequências ativas aparecem para usar.",
+                    "Na Carteira, selecione os contatos e clique em \"Colocar em cadência\".",
+                    "A sequência para sozinha quando o contato responde.",
+                  ]}
+                  tip="Escreva {nome} na mensagem para chamar o contato pelo nome. Mensagens curtas e diferentes entre si têm mais resposta."
+                />
+              </h2>
               <Button size="sm" onClick={() => setShowCreateDialog(true)}>
                 <Plus className="h-4 w-4 mr-1" />
                 Nova

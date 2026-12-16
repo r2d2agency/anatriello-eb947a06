@@ -33,6 +33,29 @@ interface UnreadConversation {
   connection_id?: string;
   attendance_status?: string | null;
   created_at?: string | null;
+  is_group?: boolean;
+}
+
+function dedupeUnreadConversations(conversations: UnreadConversation[]): UnreadConversation[] {
+  const byKey = new Map<string, UnreadConversation>();
+
+  for (const conv of conversations) {
+    const digits = (conv.contact_phone || '').replace(/\D/g, '');
+    const last9 = digits.slice(-9);
+    const key = last9 ? `${conv.connection_id || ''}:phone:${last9}` : conv.id;
+    const existing = byKey.get(key);
+    const existingTime = existing?.last_message_at ? new Date(existing.last_message_at).getTime() : 0;
+    const currentTime = conv.last_message_at ? new Date(conv.last_message_at).getTime() : 0;
+
+    if (!existing || currentTime >= existingTime) {
+      byKey.set(key, {
+        ...conv,
+        unread_count: Math.max(conv.unread_count || 0, existing?.unread_count || 0),
+      });
+    }
+  }
+
+  return Array.from(byKey.values());
 }
 
 export function MessageNotifications() {
@@ -46,8 +69,10 @@ export function MessageNotifications() {
   const [activeTab, setActiveTab] = useState("messages");
   const previousUnreadRef = useRef<number>(0);
   const previousConversationIdsRef = useRef<Set<string>>(new Set());
+  const previousUnreadByConversationRef = useRef<Map<string, number>>(new Map());
+  const isFetchingRef = useRef(false);
   
-  const { playSound, playNewConversationSound, settings, isConnectionMuted, isConversationMuted } = useNotificationSound();
+  const { playSound, playNewConversationSound, showPushNotification, settings, pushPermission, isConnectionMuted, isConversationMuted, isGroupMuted } = useNotificationSound();
 
   // Project note notifications
   const { data: projectNotifications = [] } = useProjectNoteNotifications();
@@ -62,12 +87,19 @@ export function MessageNotifications() {
 
   // Fetch unread conversations
   const fetchUnreadConversations = useCallback(async (emitEvent = false) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
-      const data = await api<UnreadConversation[]>("/api/chat/conversations/unread");
+      const data = dedupeUnreadConversations(await api<UnreadConversation[]>("/api/chat/conversations/unread", {
+        timeoutMs: 8000,
+        retryCount: 0,
+        allowBaseFallback: false,
+      }));
       setUnreadConversations(data);
       
       const newTotal = data.reduce((sum, c) => sum + c.unread_count, 0);
       const currentIds = new Set(data.map(c => c.id));
+      const previousUnreadByConversation = previousUnreadByConversationRef.current;
       
       // Check for brand new conversations (IDs that weren't in previous list)
       const newConversationIds = [...currentIds].filter(id => !previousConversationIdsRef.current.has(id));
@@ -76,25 +108,62 @@ export function MessageNotifications() {
       // Check if new conversations are from non-muted connections
       const hasUnmutedNewConversations = hasNewConversations && newConversationIds.some(id => {
         const conv = data.find(c => c.id === id);
-        return conv && !isConnectionMuted(conv.connection_id) && !isConversationMuted(conv.id);
+        return conv
+          && !isConnectionMuted(conv.connection_id)
+          && !isConversationMuted(conv.id)
+          && !isGroupMuted(conv.is_group, conv.id);
       });
       
-      // Check for new messages in existing conversations
-      const hasNewMessagesInExisting = newTotal > previousUnreadRef.current && !hasNewConversations;
+      // Check for new unread count only in the conversations that actually increased.
+      // Previously this used the global unread total and then checked if ANY unmuted
+      // conversation had unread messages; that allowed a muted group increase to play
+      // sound when another unmuted chat was already unread.
+      const conversationsWithUnreadIncrease = data.filter(conv => {
+        if (newConversationIds.includes(conv.id)) return false;
+        const previousUnread = previousUnreadByConversation.get(conv.id) || 0;
+        return (conv.unread_count || 0) > previousUnread;
+      });
+      const hasNewMessagesInExisting = conversationsWithUnreadIncrease.length > 0;
       
       // Check if new messages are from non-muted connections
-      const hasUnmutedNewMessages = hasNewMessagesInExisting && data.some(conv => {
-        return conv.unread_count > 0 && !isConnectionMuted(conv.connection_id) && !isConversationMuted(conv.id);
+      const hasUnmutedNewMessages = hasNewMessagesInExisting && conversationsWithUnreadIncrease.some(conv => {
+        return conv.unread_count > 0
+          && !isConnectionMuted(conv.connection_id)
+          && !isConversationMuted(conv.id)
+          && !isGroupMuted(conv.is_group, conv.id);
       });
       
-      // Play appropriate sound
+      // Play appropriate sound and show a browser notification for new unmuted messages.
+      const unmutedNewConversation = newConversationIds
+        .map((id) => data.find((c) => c.id === id))
+        .find((conv) => conv
+          && !isConnectionMuted(conv.connection_id)
+          && !isConversationMuted(conv.id)
+          && !isGroupMuted(conv.is_group, conv.id));
+      const unmutedUpdatedConversation = conversationsWithUnreadIncrease.find((conv) => {
+        return conv.unread_count > 0
+          && !isConnectionMuted(conv.connection_id)
+          && !isConversationMuted(conv.id)
+          && !isGroupMuted(conv.is_group, conv.id);
+      });
+      const notifiableConversation = unmutedNewConversation || unmutedUpdatedConversation;
+
       if (soundEnabled && settings.soundEnabled && previousUnreadRef.current >= 0) {
         if (hasUnmutedNewConversations) {
-          console.log('[Notifications] New conversation detected:', newConversationIds);
           playNewConversationSound();
         } else if (hasUnmutedNewMessages && previousUnreadRef.current > 0) {
           playSound();
         }
+      }
+
+      if (emitEvent && notifiableConversation && settings.pushEnabled && pushPermission === 'granted') {
+        const contactLabel = notifiableConversation.contact_name || notifiableConversation.contact_phone || 'Nova mensagem';
+        const preview = formatMessagePreview(notifiableConversation);
+        showPushNotification(`💬 ${contactLabel}`, {
+          body: preview,
+          tag: `conv-${notifiableConversation.id}`,
+          data: { url: `/chat?conversation=${notifiableConversation.id}` },
+        });
       }
       
       // Broadcast to other components to refresh immediately
@@ -103,18 +172,21 @@ export function MessageNotifications() {
       }
       
       previousConversationIdsRef.current = currentIds;
+      previousUnreadByConversationRef.current = new Map(data.map(c => [c.id, c.unread_count || 0]));
       previousUnreadRef.current = newTotal;
       setTotalUnread(newTotal);
     } catch (error) {
-      console.error("Error fetching unread conversations:", error);
+      // Quiet fail - backend may be temporarily busy
+    } finally {
+      isFetchingRef.current = false;
     }
-  }, [soundEnabled, settings.soundEnabled, playSound, playNewConversationSound, isConnectionMuted, isConversationMuted]);
+  }, [soundEnabled, settings.soundEnabled, settings.pushEnabled, pushPermission, playSound, playNewConversationSound, showPushNotification, isConnectionMuted, isConversationMuted, isGroupMuted]);
 
-  // Poll for unread messages - faster polling (every 3 seconds)
+  // Avoid request storms when the backend is under load.
   useEffect(() => {
     fetchUnreadConversations(false); // Initial fetch without event
     
-    const interval = setInterval(() => fetchUnreadConversations(true), 3000);
+    const interval = setInterval(() => fetchUnreadConversations(true), 10000);
     
     return () => clearInterval(interval);
   }, [fetchUnreadConversations]);

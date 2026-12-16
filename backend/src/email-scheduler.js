@@ -2,6 +2,7 @@ import nodemailer from 'nodemailer';
 import crypto from 'crypto';
 import { query } from './db.js';
 import { logInfo, logError } from './logger.js';
+import { logAutomation } from './lib/crm-card-actions.js';
 
 // Encryption key
 const ENCRYPTION_KEY = process.env.EMAIL_ENCRYPTION_KEY || 'whatsale-email-key-32chars!!';
@@ -19,7 +20,7 @@ function decryptPassword(encryptedPassword) {
 }
 
 // Get SMTP config for user/org
-async function getSmtpConfig(userId, organizationId) {
+export async function getSmtpConfig(userId, organizationId) {
   // First check user-specific config
   if (userId) {
     const userConfig = await query(
@@ -53,6 +54,17 @@ function createTransporter(config) {
       user: config.username,
       pass: decryptPassword(config.password_encrypted),
     },
+  });
+}
+
+// E-mails das automações do CRM: mostra o resultado em "Últimas execuções" da etapa
+async function logCrmEmailResult(email, error = null) {
+  if (email.context_type !== 'crm_automation' || !email.context_id) return;
+  await logAutomation(email.context_id, error ? 'notification_failed' : 'notification_email_sent', {
+    ...(email.variables || {}),
+    channel: 'email',
+    target: email.to_email,
+    ...(error ? { error } : {}),
   });
 }
 
@@ -99,6 +111,7 @@ export async function processEmailQueue() {
              WHERE id = $1`,
             [email.id]
           );
+          await logCrmEmailResult(email, 'Nenhuma configuração SMTP disponível');
           continue;
         }
 
@@ -138,6 +151,7 @@ export async function processEmailQueue() {
         );
 
         stats.sent++;
+        await logCrmEmailResult(email);
         logInfo(`📧 Email sent to ${email.to_email}`);
 
       } catch (sendError) {
@@ -175,6 +189,7 @@ export async function processEmailQueue() {
             [email.organization_id, email.id, email.sender_user_id, email.to_email, 
              email.subject, email.context_type, email.context_id, sendError.message]
           );
+          await logCrmEmailResult(email, sendError.message);
         }
       }
 

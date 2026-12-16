@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -17,8 +16,10 @@ import { useContacts, Contact, ContactList } from "@/hooks/use-contacts";
 import { Tag, User, Plus, Trash2, Phone, Search, Check, UserPlus, Users, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useQuery } from "@tanstack/react-query";
-import { API_URL, api, getAuthToken } from "@/lib/api";
+import { api } from "@/lib/api";
 import { toast } from "sonner";
+import { CompanyExtraFields, ExtraField, customFromExtras, extrasFromCustom } from "./CompanyExtraFields";
+import { CompanyHistory } from "./CompanyHistory";
 
 interface CompanyContact {
   id?: string;
@@ -37,6 +38,9 @@ interface CompanyDialogProps {
 }
 
 export function CompanyDialog({ company, open, onOpenChange, onCreated }: CompanyDialogProps) {
+  // Empresa já cadastrada: abas Dados e Histórico
+  const [view, setView] = useState<"dados" | "historico">("dados");
+  useEffect(() => { if (open) setView("dados"); }, [open, company?.id]);
   const [formData, setFormData] = useState({
     name: "",
     razao_social: "",
@@ -61,6 +65,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
   });
 
   const [contacts, setContacts] = useState<CompanyContact[]>([]);
+  const [extras, setExtras] = useState<ExtraField[]>([]);
   const [newContact, setNewContact] = useState({ name: "", phone: "", email: "", role: "" });
   const [contactMode, setContactMode] = useState<"new" | "existing">("new");
   const [contactLists, setContactLists] = useState<ContactList[]>([]);
@@ -76,12 +81,33 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
   const { data: orgMembers } = useQuery({
     queryKey: ["org-members-for-company"],
     queryFn: async () => {
-      const res = await fetch(`${API_URL}/api/crm/map-users`, {
-        headers: { Authorization: `Bearer ${getAuthToken()}` },
-      });
-      if (!res.ok) return [];
-      return res.json() as Promise<{ id: string; name: string }[]>;
+      try {
+        const viaMap = await api<any[]>('/api/crm/map-users');
+        if (Array.isArray(viaMap) && viaMap.length) {
+          return viaMap
+            .map((m: any) => ({ id: m.id || m.user_id, name: m.name || m.email || m.full_name }))
+            .filter((m: any) => m.id);
+        }
+      } catch (e) {
+        console.error('[CompanyDialog] map-users failed:', e);
+      }
+      try {
+        const orgs = await api<any[]>('/api/organizations');
+        const orgId = orgs?.[0]?.id || sessionStorage.getItem('user_org_id') || localStorage.getItem('user_org_id');
+        if (orgId) {
+          const members = await api<any[]>(`/api/organizations/${orgId}/members`);
+          if (Array.isArray(members) && members.length) {
+            return members
+              .map((m: any) => ({ id: m.user_id || m.id, name: m.name || m.email || m.full_name }))
+              .filter((m: any) => m.id);
+          }
+        }
+      } catch (e) {
+        console.error('[CompanyDialog] org-members failed:', e);
+      }
+      return [];
     },
+    staleTime: 0,
   });
   const contactsApi = useContacts();
 
@@ -120,9 +146,11 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
         owner_id: company.owner_id || "",
         group_id: company.group_id || "",
       });
+      setExtras(extrasFromCustom(company.custom_fields));
       // TODO: Load existing contacts from API
       setContacts([]);
     } else {
+      setExtras([]);
       setFormData({
         name: "",
         razao_social: "",
@@ -291,6 +319,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
       owner_id: formData.owner_id || undefined,
       group_id: formData.group_id || undefined,
       contacts: contacts.length > 0 ? contacts : undefined,
+      custom_fields: customFromExtras(extras, company?.custom_fields),
     };
     if (company) {
       updateCompany.mutate({ id: company.id, ...data } as any);
@@ -311,11 +340,24 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" aria-describedby={undefined}>
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>{company ? "Editar Empresa" : "Nova Empresa"}</DialogTitle>
+          <DialogTitle>{company ? company.name || "Editar Empresa" : "Nova Empresa"}</DialogTitle>
+          {company?.id && (
+            <Tabs value={view} onValueChange={(v) => setView(v as "dados" | "historico")} className="pt-1">
+              <TabsList>
+                <TabsTrigger value="dados">Dados</TabsTrigger>
+                <TabsTrigger value="historico">Histórico</TabsTrigger>
+              </TabsList>
+            </Tabs>
+          )}
         </DialogHeader>
 
-        <ScrollArea className="flex-1 min-h-0 max-h-[calc(90vh-140px)]">
-          <div className="space-y-4 p-1 pr-4">
+        {company?.id && view === "historico" ? (
+          <div className="flex-1 min-h-0 overflow-y-auto -mr-4 pr-4">
+            <CompanyHistory companyId={company.id} />
+          </div>
+        ) : (
+        <div className="flex-1 min-h-0 overflow-y-auto -mr-4 pr-4">
+          <div className="space-y-4 p-1">
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>CNPJ</Label>
@@ -755,6 +797,8 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
               )}
             </div>
 
+            <CompanyExtraFields value={extras} onChange={setExtras} />
+
             <div className="space-y-2 border-t pt-4">
               <Label className="text-base font-semibold">📋 Mais Informações</Label>
               <p className="text-xs text-muted-foreground">Sócios, CNAEs secundários, capital social e outros dados preenchidos automaticamente pela consulta CNPJ</p>
@@ -777,15 +821,18 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
               />
             </div>
           </div>
-        </ScrollArea>
+        </div>
+        )}
 
         <DialogFooter className="flex-shrink-0 border-t pt-4">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancelar
+            {view === "historico" ? "Fechar" : "Cancelar"}
           </Button>
-          <Button onClick={handleSave} disabled={!formData.name.trim()}>
-            {company ? "Salvar" : "Criar"}
-          </Button>
+          {view === "dados" && (
+            <Button onClick={handleSave} disabled={!formData.name.trim()}>
+              {company ? "Salvar" : "Criar"}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

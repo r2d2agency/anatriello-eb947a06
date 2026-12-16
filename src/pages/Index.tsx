@@ -121,8 +121,12 @@ const Index = () => {
         messagesToday: chatStats?.messages_today ?? 0,
         messagesWeek: chatStats?.messages_week ?? 0,
       });
-
-      setRecentCampaigns(campaignsData.slice(0, 5));
+      
+      if (Array.isArray(campaignsData)) {
+        setRecentCampaigns(campaignsData.slice(0, 5));
+      } else {
+        setRecentCampaigns([]);
+      }
       setLoading(false);
 
       // Load non-critical data after UI renders
@@ -184,7 +188,6 @@ const Index = () => {
         <div className="flex items-center justify-between animate-slide-up">
           <div>
             <h1 className="text-2xl font-bold text-foreground">Dashboard</h1>
-            <p className="text-sm text-muted-foreground">Visão geral do seu sistema</p>
           </div>
           <Badge variant="outline" className="gap-1.5 px-3 py-1.5 text-xs">
             <Activity className="h-3 w-3 text-success animate-pulse" />

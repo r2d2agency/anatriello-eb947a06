@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from "react";
+import { useState, useRef, useMemo, useEffect } from "react";
 import {
   Dialog,
   DialogContent,
@@ -23,10 +23,13 @@ import { FileSpreadsheet, Upload, Check, AlertCircle, Plus, X } from "lucide-rea
 import { toast } from "sonner";
 import * as XLSX from "xlsx";
 import { useProspects } from "@/hooks/use-prospects";
+import { useCarteiras } from "@/hooks/use-carteira";
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Carteira sugerida (a que está aberta na tela) */
+  carteiraId?: string;
 }
 
 interface ParsedRow {
@@ -52,7 +55,13 @@ const RESERVED_FIELDS = [
   { key: "is_company", label: "É Empresa", required: false, patterns: ["empresa", "company", "pj", "cnpj", "corporativo"] },
 ];
 
-export default function ProspectImportDialog({ open, onOpenChange }: Props) {
+export default function ProspectImportDialog({ open, onOpenChange, carteiraId }: Props) {
+  const { data: carteirasData } = useCarteiras();
+  const carteiras = carteirasData?.carteiras || [];
+  const [targetCarteira, setTargetCarteira] = useState("");
+  useEffect(() => {
+    if (open) setTargetCarteira(carteiraId || carteiras.find((c) => c.is_default)?.id || "");
+  }, [open, carteiraId, carteiras]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [step, setStep] = useState<"upload" | "mapping" | "preview">("upload");
   const [fileName, setFileName] = useState("");
@@ -222,6 +231,7 @@ export default function ProspectImportDialog({ open, onOpenChange }: Props) {
 
     await bulkCreate.mutateAsync({
       prospects,
+      carteira_id: targetCarteira || undefined,
       createFields: newFieldsToCreate.length > 0 ? newFieldsToCreate : undefined,
     });
     onOpenChange(false);
@@ -433,6 +443,18 @@ export default function ProspectImportDialog({ open, onOpenChange }: Props) {
               <div className="flex items-center gap-2 p-3 bg-destructive/10 text-destructive rounded-lg shrink-0">
                 <AlertCircle className="h-4 w-4" />
                 <span className="text-sm">Mapeie os campos obrigatórios: Nome e Telefone</span>
+              </div>
+            )}
+
+            {carteiras.length > 1 && (
+              <div className="flex items-center gap-2 shrink-0">
+                <Label className="whitespace-nowrap">Entrar na carteira</Label>
+                <Select value={targetCarteira} onValueChange={setTargetCarteira}>
+                  <SelectTrigger className="w-64"><SelectValue placeholder="Escolha a carteira" /></SelectTrigger>
+                  <SelectContent>
+                    {carteiras.map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
               </div>
             )}
 

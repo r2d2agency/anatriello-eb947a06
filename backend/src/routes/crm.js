@@ -1,10 +1,36 @@
 import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { onDealStageChanged } from '../crm-automation-scheduler.js';
+import { emitLeadEvent } from '../lib/event-bus.js';
+import { importCompanies, ensureImportIndexes } from '../lib/crm-company-import.js';
+import { runCardActions } from '../lib/crm-card-actions.js';
+import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
+import { normalizeBrazilDateTime } from '../lib/timezone.js';
+import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospect-carteira.js';
 
 const router = express.Router();
+const publicRouter = express.Router();
+
+// Public proposal routes must be registered before the authenticated router.
+router.use('/public/proposals', publicRouter);
 router.use(authenticate);
+
+// Log history manually (for frontend actions like WhatsApp)
+router.post('/deals/:id/history', async (req, res) => {
+  try {
+    const { action, from_value, to_value, notes } = req.body;
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value, notes)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [req.params.id, req.userId, action, from_value, to_value, notes]
+    );
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // ── Self-healing: ensure new company columns exist ──
 (async () => {
@@ -34,7 +60,7 @@ router.use(authenticate);
     }
   } catch(e) {}
 
-  // Self-healing: automation schedule columns
+  // Self-healing: automation schedule + conditions columns
   try {
     const hasAutomations = await query(`SELECT to_regclass('public.crm_stage_automations') IS NOT NULL AS exists`);
     if (hasAutomations.rows[0]?.exists) {
@@ -42,9 +68,15 @@ router.use(authenticate);
         { name: 'schedule_days', type: "JSONB DEFAULT '[1,2,3,4,5]'" },
         { name: 'schedule_start_time', type: "VARCHAR(5) DEFAULT '08:00'" },
         { name: 'schedule_end_time', type: "VARCHAR(5) DEFAULT '18:00'" },
+        { name: 'conditions', type: "JSONB DEFAULT '[]'" },
+        { name: 'condition_true_flow_id', type: "UUID REFERENCES flows(id) ON DELETE SET NULL" },
+        { name: 'condition_true_stage_id', type: "UUID REFERENCES crm_stages(id) ON DELETE SET NULL" },
+        { name: 'condition_false_flow_id', type: "UUID REFERENCES flows(id) ON DELETE SET NULL" },
+        { name: 'condition_false_stage_id', type: "UUID REFERENCES crm_stages(id) ON DELETE SET NULL" },
+        { name: 'condition_logic', type: "VARCHAR(5) DEFAULT 'and'" },
       ];
       for (const col of autoCols) {
-        await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS ${col.name} ${col.type}`);
+        try { await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS ${col.name} ${col.type}`); } catch(e) {}
       }
     }
   } catch(e) {}
@@ -62,15 +94,95 @@ function closedAtSql(alias = 'd') {
 }
 
 // Helper: Get user's organization
-async function getUserOrg(userId) {
+function calculateItemTotal(quantity, unitPrice, discountPercent) {
+  const gross = Number(quantity || 0) * Number(unitPrice || 0);
+  const discount = gross * (Number(discountPercent || 0) / 100);
+  return Math.round((gross - discount) * 100) / 100;
+}
+
+async function replaceProposalItems(proposalId, items) {
+  if (!Array.isArray(items)) return;
+  await query('DELETE FROM crm_proposal_items WHERE proposal_id = $1', [proposalId]);
+
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (!item?.name) continue;
+    const total = calculateItemTotal(item.quantity, item.unit_price, item.discount_percent);
+    await query(
+      `INSERT INTO crm_proposal_items
+       (proposal_id, deal_item_id, category_name, item_type, name, code, description, unit, recurrence, quantity, unit_price, discount_percent, total, position)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      [
+        proposalId,
+        item.deal_item_id || null,
+        item.category_name || null,
+        item.item_type || 'product',
+        item.name,
+        item.code || null,
+        item.description || null,
+        item.unit || 'un',
+        item.recurrence || 'one_time',
+        item.quantity || 1,
+        item.unit_price || 0,
+        item.discount_percent || 0,
+        total,
+        index,
+      ]
+    );
+  }
+}
+
+async function getProposalBase(organizationId, proposalId) {
+  const isToken = typeof proposalId === 'string' && proposalId.length >= 32 && /^[0-9a-f-]+$/i.test(proposalId);
+  const filter = isToken ? 'p.public_token = $1' : 'p.id = $1';
+  const params = [proposalId];
+  if (organizationId) params.push(organizationId);
   const result = await query(
-    `SELECT om.organization_id, om.role 
-     FROM organization_members om 
-     WHERE om.user_id = $1 
+    `SELECT p.*, d.title AS deal_title, d.company_id, c.name AS company_name,
+            COALESCE(NULLIF(dc.contact_name, ''), NULLIF(dc.contact_phone, ''), '') AS contact_name,
+            dc.contact_phone, dc.contact_email
+     FROM crm_proposals p
+     JOIN crm_deals d ON d.id = p.deal_id
+     LEFT JOIN crm_companies c ON c.id = d.company_id
+     LEFT JOIN LATERAL (
+       SELECT cnt.name AS contact_name, cnt.phone AS contact_phone, cnt.email AS contact_email
+       FROM crm_deal_contacts dc2
+       JOIN contacts cnt ON cnt.id = dc2.contact_id
+       WHERE dc2.deal_id = d.id
+       ORDER BY dc2.is_primary DESC, dc2.created_at ASC
+       LIMIT 1
+     ) dc ON true
+     WHERE ${filter}${organizationId ? ' AND p.organization_id = $2' : ''}`,
+    params
+  );
+  return result.rows[0];
+}
+
+export async function getUserOrg(userId) {
+  const result = await query(
+    `SELECT om.organization_id,
+            CASE WHEN u.is_superadmin = true THEN 'owner' ELSE om.role END AS role,
+            COALESCE(u.is_superadmin, false) AS is_superadmin
+     FROM organization_members om
+     LEFT JOIN users u ON u.id = om.user_id
+     WHERE om.user_id = $1
+     ORDER BY (CASE WHEN om.role = 'owner' THEN 0 WHEN om.role = 'admin' THEN 1 ELSE 2 END), om.created_at ASC
      LIMIT 1`,
     [userId]
   );
-  return result.rows[0];
+  if (result.rows[0]) return result.rows[0];
+  // Superadmin without membership: fall back to first organization
+  const sa = await query(
+    `SELECT id FROM users WHERE id = $1 AND is_superadmin = true LIMIT 1`,
+    [userId]
+  );
+  if (sa.rows[0]) {
+    const anyOrg = await query(`SELECT id AS organization_id FROM organizations ORDER BY created_at ASC LIMIT 1`);
+    if (anyOrg.rows[0]) {
+      return { organization_id: anyOrg.rows[0].organization_id, role: 'owner', is_superadmin: true };
+    }
+  }
+  return undefined;
 }
 
 // Helper: Deals currently require company_id (DB constraint). When UI treats company as optional,
@@ -166,6 +278,21 @@ router.post('/groups', async (req, res) => {
        VALUES ($1, $2, $3) RETURNING *`,
       [org.organization_id, name, description]
     );
+    // Log history for contact added
+    const contactData = await query(`SELECT name FROM contacts WHERE id = $1`, [finalContactId]);
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'contact_added', $3)`,
+      [req.params.id, req.userId, contactData.rows[0]?.name || 'Contato']
+    );
+
+    // Log history if linked to a deal
+    if (result.rows[0].deal_id) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'task_completed', $3)`,
+        [result.rows[0].deal_id, req.userId, result.rows[0].title]
+      );
+    }
+
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error creating group:', error);
@@ -356,7 +483,11 @@ router.get('/funnels', async (req, res) => {
     } catch (_) {}
 
     // Admins/owners/managers/designers see all funnels
-    if (canManage(org.role) || isDesignerUser) {
+    // If 'all=true' is passed, we show everything (used by Supervisor IA configuration)
+    // We also check if the user is a Superadmin (is_superadmin)
+    const isAdmin = canManage(org.role) || org.is_superadmin === true;
+
+    if (isAdmin || isDesignerUser || req.query.all === 'true') {
       const result = await query(
         `SELECT f.*, 
           (SELECT COUNT(*) FROM crm_deals WHERE funnel_id = f.id AND status = 'open') as open_deals,
@@ -562,35 +693,120 @@ router.delete('/funnels/:id', async (req, res) => {
 // ============================================
 
 // List companies
+/**
+ * Lista de empresas sempre em páginas (bases com centenas de milhares de empresas).
+ * Sem "paged=1" devolve só a lista (usada nas buscas de empresa das outras telas), até "limit" (padrão 100).
+ * Com "paged=1" devolve { items, total, page, page_size } e aceita filtros e ordem.
+ */
+const COMPANY_SORTS = {
+  name_asc: 'c.name ASC, c.id',
+  name_desc: 'c.name DESC, c.id',
+  created_desc: 'c.created_at DESC, c.id',
+  created_asc: 'c.created_at ASC, c.id',
+  city_asc: 'c.city ASC NULLS LAST, c.name, c.id',
+  deals_desc: '(SELECT COUNT(*) FROM crm_deals d WHERE d.company_id = c.id) DESC, c.name, c.id',
+};
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+function companyFilters(orgId, q) {
+  const params = [orgId];
+  const where = ['c.organization_id = $1'];
+  const search = String(q.search || '').trim().slice(0, 100);
+  if (search) {
+    params.push(`%${search}%`);
+    const n = params.length;
+    const conds = [`c.name ILIKE $${n}`, `c.razao_social ILIKE $${n}`, `c.nome_fantasia ILIKE $${n}`, `c.email ILIKE $${n}`,
+      `c.city ILIKE $${n}`, `c.phone ILIKE $${n}`, `c.cnpj ILIKE $${n}`];
+    const digits = search.replace(/\D/g, '');
+    if (digits.length >= 4) {
+      params.push(`%${digits}%`);
+      conds.push(`regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') LIKE $${params.length}`);
+    }
+    where.push(`(${conds.join(' OR ')})`);
+  }
+  if (UUID_RE.test(String(q.segment_id || ''))) { params.push(q.segment_id); where.push(`c.segment_id = $${params.length}`); }
+  if (q.owner_id === 'none') where.push('c.owner_id IS NULL');
+  else if (UUID_RE.test(String(q.owner_id || ''))) { params.push(q.owner_id); where.push(`c.owner_id = $${params.length}`); }
+  if (q.state && q.state !== 'all') { params.push(String(q.state).slice(0, 50)); where.push(`c.state = $${params.length}`); }
+  return { where: where.join(' AND '), params };
+}
+
 router.get('/companies', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
+    await ensureImportIndexes();
 
-    const { search } = req.query;
-    let sql = `SELECT c.*, u.name as created_by_name,
-      s.name as segment_name, s.color as segment_color,
-      ow.name as owner_name, g.name as group_name,
-      (SELECT COUNT(*) FROM crm_deals WHERE company_id = c.id) as deals_count
-      FROM crm_companies c
-      LEFT JOIN users u ON u.id = c.created_by
-      LEFT JOIN users ow ON ow.id = c.owner_id
-      LEFT JOIN crm_user_groups g ON g.id = c.group_id
-      LEFT JOIN crm_segments s ON s.id = c.segment_id
-      WHERE c.organization_id = $1`;
-    const params = [org.organization_id];
-
-    if (search) {
-      sql += ` AND (c.name ILIKE $2 OR c.cnpj ILIKE $2 OR c.email ILIKE $2)`;
-      params.push(`%${search}%`);
-    }
-
-    sql += ` ORDER BY c.name`;
-
-    const result = await query(sql, params);
-    res.json(result.rows);
+    const paged = req.query.paged === '1';
+    const { where, params } = companyFilters(org.organization_id, req.query);
+    const max = req.query.export === '1' ? 5000 : 500;
+    const size = Math.min(max, Math.max(1, parseInt(paged ? req.query.page_size : req.query.limit, 10) || (paged ? 50 : 100)));
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const order = COMPANY_SORTS[req.query.sort] || COMPANY_SORTS.name_asc;
+    const list = await query(
+      `SELECT c.*, u.name as created_by_name,
+        s.name as segment_name, s.color as segment_color,
+        ow.name as owner_name, g.name as group_name,
+        (SELECT COUNT(*) FROM crm_deals WHERE company_id = c.id) as deals_count
+       FROM (SELECT c.* FROM crm_companies c WHERE ${where} ORDER BY ${order}
+             LIMIT ${size} OFFSET ${(page - 1) * size}) c
+       LEFT JOIN users u ON u.id = c.created_by
+       LEFT JOIN users ow ON ow.id = c.owner_id
+       LEFT JOIN crm_user_groups g ON g.id = c.group_id
+       LEFT JOIN crm_segments s ON s.id = c.segment_id
+       ORDER BY ${order}`,
+      params
+    );
+    if (!paged) return res.json(list.rows);
+    const total = await query(`SELECT COUNT(*)::int AS n FROM crm_companies c WHERE ${where}`, params);
+    res.json({ items: list.rows, total: total.rows[0].n, page, page_size: size });
   } catch (error) {
     console.error('Error fetching companies:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Opções dos filtros da tela de Empresas (responsáveis e estados que existem) */
+router.get('/companies/facets', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const [owners, states, total] = await Promise.all([
+      query(
+        `SELECT u.id, u.name FROM users u
+          WHERE u.id IN (SELECT DISTINCT owner_id FROM crm_companies WHERE organization_id = $1 AND owner_id IS NOT NULL)
+          ORDER BY u.name`,
+        [org.organization_id]
+      ),
+      query(
+        `SELECT DISTINCT state FROM crm_companies WHERE organization_id = $1 AND COALESCE(TRIM(state), '') <> '' ORDER BY state LIMIT 200`,
+        [org.organization_id]
+      ),
+      query(`SELECT COUNT(*)::int AS n FROM crm_companies WHERE organization_id = $1`, [org.organization_id]),
+    ]);
+    res.json({ owners: owners.rows, states: states.rows.map((r) => r.state), total: total.rows[0].n });
+  } catch (error) {
+    console.error('Error fetching company facets:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/companies/:id/contacts', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT DISTINCT cnt.id, cnt.name, cnt.phone, cnt.email
+       FROM crm_deals d
+       JOIN crm_deal_contacts dc ON dc.deal_id = d.id
+       JOIN contacts cnt ON cnt.id = dc.contact_id
+       WHERE d.organization_id = $1 AND d.company_id = $2
+       ORDER BY cnt.name`,
+      [org.organization_id, req.params.id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error fetching company contacts:', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -612,6 +828,90 @@ router.get('/companies/:id', async (req, res) => {
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error fetching company:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Histórico da empresa: negociações, ligações, nutrição, tarefas e mudanças nas negociações
+router.get('/companies/:id/history', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).json({ error: 'Company not found' });
+    const c = (await query(`SELECT id, phone FROM crm_companies WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id])).rows[0];
+    if (!c) return res.status(404).json({ error: 'Company not found' });
+    const orgId = org.organization_id;
+    // Telefone da empresa (últimos 8 dígitos) para achar ligações feitas fora de uma negociação
+    const tail = String(c.phone || '').replace(/\D/g, '').slice(-8);
+    const [deals, calls, nurturing, tasks, changes] = await Promise.all([
+      query(
+        `SELECT d.id, d.title, d.value, d.status, d.created_at, d.won_at, d.lost_at, d.lost_reason,
+                f.name AS funnel_name, s.name AS stage_name, s.color AS stage_color, u.name AS owner_name
+           FROM crm_deals d
+           LEFT JOIN crm_funnels f ON f.id = d.funnel_id
+           LEFT JOIN crm_stages s ON s.id = d.stage_id
+           LEFT JOIN users u ON u.id = d.owner_id
+          WHERE d.company_id = $1 AND d.organization_id = $2
+          ORDER BY (d.status = 'open') DESC, COALESCE(d.won_at, d.lost_at, d.created_at) DESC
+          LIMIT 200`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT cl.id, cl.call_type, cl.outcome, cl.duration_seconds, cl.notes, cl.created_at, cl.contact_name,
+                u.name AS user_name, d.title AS deal_title
+           FROM call_logs cl
+           LEFT JOIN users u ON u.id = cl.user_id
+           LEFT JOIN crm_deals d ON d.id = cl.deal_id
+          WHERE cl.organization_id = $2 AND (
+                cl.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1)
+             OR cl.prospect_id IN (SELECT id FROM crm_prospects WHERE company_id = $1)
+             OR ($3 <> '' AND length($3) = 8 AND right(regexp_replace(COALESCE(cl.contact_phone, ''), '[^0-9]', '', 'g'), 8) = $3))
+          ORDER BY cl.created_at DESC LIMIT 100`,
+        [c.id, orgId, tail]
+      ),
+      query(
+        `SELECT e.id, e.status, e.current_step, e.next_step_at, e.enrolled_at, e.completed_at, e.paused_at, e.pause_reason,
+                s.name AS sequence_name, e.contact_name,
+                (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS total_steps
+           FROM nurturing_enrollments e
+           JOIN nurturing_sequences s ON s.id = e.sequence_id
+          WHERE e.organization_id = $2 AND (
+                e.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1)
+             OR e.prospect_id IN (SELECT id FROM crm_prospects WHERE company_id = $1))
+          ORDER BY (e.status = 'active') DESC, e.enrolled_at DESC LIMIT 50`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT t.id, t.title, t.type, t.status, t.due_date, t.completed_at, t.created_at, u.name AS assigned_name
+           FROM crm_tasks t
+           LEFT JOIN users u ON u.id = t.assigned_to
+          WHERE t.organization_id = $2 AND (t.company_id = $1 OR t.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1))
+          ORDER BY COALESCE(t.completed_at, t.due_date, t.created_at) DESC LIMIT 100`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT h.id, h.action, h.from_value, h.to_value, h.notes, h.created_at, u.name AS user_name, d.title AS deal_title
+           FROM crm_deal_history h
+           JOIN crm_deals d ON d.id = h.deal_id
+           LEFT JOIN users u ON u.id = h.user_id
+          WHERE d.company_id = $1 AND d.organization_id = $2
+          ORDER BY h.created_at DESC LIMIT 100`,
+        [c.id, orgId]
+      ),
+    ]);
+    const sum = (st) => deals.rows.filter((d) => d.status === st);
+    const total = (list) => list.reduce((a, d) => a + Number(d.value || 0), 0);
+    res.json({
+      summary: {
+        open: sum('open').length, won: sum('won').length, lost: sum('lost').length,
+        open_value: total(sum('open')), won_value: total(sum('won')),
+        calls: calls.rows.length, active_nurturing: nurturing.rows.filter((e) => e.status === 'active').length,
+        pending_tasks: tasks.rows.filter((t) => t.status !== 'completed').length,
+      },
+      deals: deals.rows, calls: calls.rows, nurturing: nurturing.rows, tasks: tasks.rows, changes: changes.rows,
+    });
+  } catch (error) {
+    console.error('Error fetching company history:', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -650,11 +950,11 @@ router.put('/companies/:id', async (req, res) => {
         name = $1, razao_social = $2, nome_fantasia = $3, cnpj = $4, inscricao_estadual = $5, inscricao_municipal = $6,
         porte = $7, cnae = $8, email = $9, phone = $10, website = $11, 
         address = $12, city = $13, state = $14, zip_code = $15, notes = $16, more_info = $17,
-        segment_id = $18, custom_fields = $19, owner_id = $20, group_id = $21, updated_at = NOW()
+        segment_id = $18, custom_fields = COALESCE($19::jsonb, custom_fields), owner_id = $20, group_id = $21, updated_at = NOW()
        WHERE id = $22 AND organization_id = $23 RETURNING *`,
       [name, razao_social || null, nome_fantasia || null, cnpj, inscricao_estadual || null, inscricao_municipal || null,
        porte || null, cnae || null, email, phone, website, address, city, state, zip_code, notes, more_info || null, segment_id || null,
-       custom_fields ? JSON.stringify(custom_fields) : '{}', owner_id || null, group_id || null, req.params.id, org.organization_id]
+       custom_fields && typeof custom_fields === 'object' ? JSON.stringify(custom_fields) : null, owner_id || null, group_id || null, req.params.id, org.organization_id]
     );
     res.json(result.rows[0]);
   } catch (error) {
@@ -691,25 +991,18 @@ router.post('/companies/import', async (req, res) => {
       return res.status(400).json({ error: 'Invalid companies data' });
     }
 
-    let imported = 0;
-    for (const company of companies) {
-      try {
-        await query(
-          `INSERT INTO crm_companies (organization_id, name, cnpj, email, phone, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT DO NOTHING`,
-          [org.organization_id, company.name, company.cnpj, company.email, company.phone, req.userId]
-        );
-        imported++;
-      } catch (e) {
-        console.error('Error importing company:', e);
-      }
-    }
-
-    res.json({ success: true, imported });
+    const result = await importCompanies({
+      companies,
+      updateExisting: req.body.update_existing === true,
+      duplicates: req.body.duplicates,
+      canCreateSegments: canManage(org.role),
+      organizationId: org.organization_id,
+      userId: req.userId,
+    });
+    res.json({ success: true, ...result });
   } catch (error) {
     console.error('Error importing companies:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -869,6 +1162,8 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
         s.inactivity_color,
         g.name as group_name,
         (SELECT COUNT(*) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending') as pending_tasks,
+        (SELECT COUNT(*) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending' AND due_date < NOW()) as overdue_tasks,
+        (SELECT MIN(due_date) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending' AND due_date >= NOW()) as next_task_at,
         (SELECT COUNT(*) FROM google_calendar_events WHERE crm_deal_id = d.id AND event_start > NOW() AND sync_status = 'synced') as upcoming_meetings,
         (SELECT COUNT(*) 
          FROM scheduled_messages sm
@@ -883,6 +1178,7 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
            )
         ) as scheduled_messages,
         (SELECT COUNT(*) FROM projects WHERE deal_id = d.id) as project_count,
+        (SELECT COUNT(*) FROM crm_proposals WHERE deal_id = d.id) as proposal_count,
         (SELECT json_agg(json_build_object('id', dc.contact_id, 'name', cnt.name, 'phone', cnt.phone, 'is_primary', dc.is_primary))
          FROM crm_deal_contacts dc
          JOIN contacts cnt ON cnt.id = dc.contact_id
@@ -977,12 +1273,24 @@ router.get('/deals/:id', async (req, res) => {
       [req.params.id]
     );
 
+    // Get attachments
+    const attachments = await query(
+      `SELECT a.*, u.name as uploaded_by_name
+       FROM crm_deal_attachments a
+       LEFT JOIN users u ON u.id = a.uploaded_by
+       WHERE a.deal_id = $1
+       ORDER BY a.created_at DESC`,
+      [req.params.id]
+    ).catch(() => ({ rows: [] })); // Fallback if table doesn't exist yet
+
     res.json({
       ...deal.rows[0],
       contacts: contacts.rows,
       history: history.rows,
-      tasks: tasks.rows
+      tasks: tasks.rows,
+      attachments: attachments.rows
     });
+
   } catch (error) {
     console.error('Error fetching deal:', error);
     res.status(500).json({ error: error.message });
@@ -996,7 +1304,8 @@ router.post('/deals', async (req, res) => {
     if (!org) return res.status(403).json({ error: 'No organization' });
 
     const { funnel_id, stage_id, company_id, title, value, probability, expected_close_date, 
-            description, tags, owner_id, group_id, contact_ids, contact_name, contact_phone } = req.body;
+            description, tags, owner_id, group_id, contact_ids, contact_name, contact_phone, custom_fields,
+            lead_source_id } = req.body;
 
     if (!funnel_id || !stage_id || !title) {
       return res.status(400).json({ error: 'Campos obrigatórios: funil, etapa e título' });
@@ -1020,12 +1329,30 @@ router.post('/deals', async (req, res) => {
 
     const result = await query(
       `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, position, company_id, title, value, probability, 
-       expected_close_date, description, tags, owner_id, group_id, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
+       expected_close_date, description, tags, owner_id, group_id, created_by, custom_fields, lead_source_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
       [org.organization_id, funnel_id, stage_id, nextPosition, resolvedCompanyId, title, value || 0, probability || 50,
-       expected_close_date, description, tags || [], owner_id || req.userId, group_id, req.userId]
+       expected_close_date, description, tags || [], owner_id || req.userId, group_id, req.userId, JSON.stringify(custom_fields || {}),
+       lead_source_id || null]
     );
     const deal = result.rows[0];
+
+    // Emit lead_created so the event bus can route the deal via funnel entry_rules
+    emitLeadEvent({
+      organizationId: org.organization_id,
+      dealId: deal.id,
+      contactPhone: contact_phone ? String(contact_phone).replace(/\D/g, '') : null,
+      eventType: 'lead_created',
+      payload: { source: 'crm_ui', funnel_id, stage_id },
+      source: 'crm',
+    }).catch((err) => logError('emit lead_created failed', err));
+
+    // Also trigger stage automation for the initial stage (entry_rules may not exist).
+    // Defer slightly so contact links below have a chance to be created first.
+    setTimeout(() => {
+      onDealStageChanged(deal.id, stage_id, org.organization_id)
+        .catch((err) => logError('initial onDealStageChanged failed', err));
+    }, 1500);
 
     // Add contacts by ID
     if (contact_ids && contact_ids.length > 0) {
@@ -1106,7 +1433,8 @@ router.put('/deals/:id', async (req, res) => {
     if (!org) return res.status(403).json({ error: 'No organization' });
 
     const { stage_id, title, value, probability, expected_close_date, description, 
-            tags, owner_id, group_id, status, lost_reason, loss_reason_id, company_id, custom_fields } = req.body;
+            tags, owner_id, group_id, status, lost_reason, loss_reason_id, company_id, custom_fields,
+            reactivate_in_days } = req.body;
 
     // Get current deal for history
     const current = await query(`SELECT * FROM crm_deals WHERE id = $1`, [req.params.id]);
@@ -1123,7 +1451,7 @@ router.put('/deals/:id', async (req, res) => {
     for (const [key, val] of Object.entries(fieldsToUpdate)) {
       if (val !== undefined) {
         updates.push(`${key} = $${paramIndex}`);
-        values.push(key === 'tags' ? val : val);
+        values.push(val);
         paramIndex++;
       }
     }
@@ -1133,14 +1461,6 @@ router.put('/deals/:id', async (req, res) => {
       updates.push(`custom_fields = $${paramIndex}`);
       values.push(JSON.stringify(custom_fields));
       paramIndex++;
-    }
-    
-    for (const [key, val] of Object.entries(fieldsToUpdate)) {
-      if (val !== undefined) {
-        updates.push(`${key} = $${paramIndex}`);
-        values.push(key === 'tags' ? val : val);
-        paramIndex++;
-      }
     }
 
     // Always update activity
@@ -1154,12 +1474,86 @@ router.put('/deals/:id', async (req, res) => {
       updates.push(`lost_at = NOW()`);
     }
 
+    // Perdido pode voltar para a Carteira depois de N dias; reaberto ou ganho cancela a volta
+    if (status === 'lost' && reactivate_in_days !== undefined) {
+      const days = parseInt(reactivate_in_days, 10);
+      if (Number.isFinite(days) && days > 0 && days <= 730) {
+        updates.push(`reactivate_at = NOW() + make_interval(days => $${paramIndex}::int)`, 'reactivated_at = NULL');
+        values.push(days);
+        paramIndex++;
+      } else {
+        updates.push('reactivate_at = NULL');
+      }
+    } else if (status !== undefined && status !== 'lost' && current.rows[0].reactivate_at) {
+      updates.push('reactivate_at = NULL');
+    }
+
     values.push(req.params.id, org.organization_id);
 
     const result = await query(
       `UPDATE crm_deals SET ${updates.join(', ')} WHERE id = $${paramIndex} AND organization_id = $${paramIndex + 1} RETURNING *`,
       values
     );
+
+    // Log history for title change
+    if (title && title !== current.rows[0].title) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'title_changed', $3, $4)`,
+        [req.params.id, req.userId, current.rows[0].title, title]
+      );
+    }
+
+    // Log history for value change
+    if (value !== undefined && Number(value) !== Number(current.rows[0].value)) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'value_changed', $3, $4)`,
+        [req.params.id, req.userId, current.rows[0].value, value]
+      );
+    }
+
+    // Log history for owner change
+    if (owner_id && owner_id !== current.rows[0].owner_id) {
+      const oldOwner = await query(`SELECT name FROM users WHERE id = $1`, [current.rows[0].owner_id]);
+      const newOwner = await query(`SELECT name FROM users WHERE id = $1`, [owner_id]);
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'owner_changed', $3, $4)`,
+        [req.params.id, req.userId, oldOwner.rows[0]?.name || 'Nenhum', newOwner.rows[0]?.name || 'Nenhum']
+      );
+    }
+
+    // Log history for probability change
+    if (probability !== undefined && probability !== current.rows[0].probability) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'probability_changed', $3, $4)`,
+        [req.params.id, req.userId, current.rows[0].probability + '%', probability + '%']
+      );
+    }
+
+    // Log history for expected close date change
+    if (expected_close_date !== undefined && expected_close_date !== current.rows[0].expected_close_date) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'expected_close_date_changed', $3, $4)`,
+        [req.params.id, req.userId, current.rows[0].expected_close_date || 'Nenhuma', expected_close_date || 'Nenhuma']
+      );
+    }
+
+    // Log history for description change
+    if (description !== undefined && description !== current.rows[0].description) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action) VALUES ($1, $2, 'description_changed')`,
+        [req.params.id, req.userId]
+      );
+    }
+
+    // Log history for company change
+    if (company_id && company_id !== current.rows[0].company_id) {
+      const oldCompany = await query(`SELECT name FROM crm_companies WHERE id = $1`, [current.rows[0].company_id]);
+      const newCompany = await query(`SELECT name FROM crm_companies WHERE id = $1`, [company_id]);
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value) VALUES ($1, $2, 'company_changed', $3, $4)`,
+        [req.params.id, req.userId, oldCompany.rows[0]?.name || 'Nenhuma', newCompany.rows[0]?.name || 'Nenhuma']
+      );
+    }
 
     // Log history for stage change
     if (stage_id && stage_id !== current.rows[0].stage_id) {
@@ -1185,7 +1579,7 @@ router.put('/deals/:id', async (req, res) => {
       await query(
         `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value, notes) 
          VALUES ($1, $2, 'status_changed', $3, 'lost', $4)`,
-        [req.params.id, req.userId, current.rows[0].status, `Motivo: ${reasonName}${lost_reason ? `. ${lost_reason}` : ''}`]
+        [req.params.id, req.userId, current.rows[0].status, `Motivo: ${reasonName}${lost_reason ? `. ${lost_reason}` : ''}${result.rows[0]?.reactivate_at ? `. Volta para a Carteira em ${new Date(result.rows[0].reactivate_at).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}` : ''}`]
       );
     }
 
@@ -1196,6 +1590,19 @@ router.put('/deals/:id', async (req, res) => {
          VALUES ($1, $2, 'status_changed', $3, 'won')`,
         [req.params.id, req.userId, current.rows[0].status]
       );
+    }
+
+    // Ações de card da etapa (copiar/mover). Mensagens e fluxos não são disparados por aqui.
+    const updated = result.rows[0];
+    if (updated?.stage_id) {
+      let moved = false;
+      if (updated.stage_id !== current.rows[0].stage_id) {
+        moved = await runCardActions(updated.id, updated.stage_id, org.organization_id, 'stage_enter', { cardsOnly: true });
+      }
+      if (!moved && status === 'won' && current.rows[0].status !== 'won') {
+        runStageNotifications(updated.id, updated.stage_id, org.organization_id, 'deal_won'); // sem await: não trava a tela
+        await runCardActions(updated.id, updated.stage_id, org.organization_id, 'deal_won', { cardsOnly: true });
+      }
     }
 
     res.json(result.rows[0]);
@@ -1316,54 +1723,21 @@ router.post('/deals/:id/move', async (req, res) => {
         [req.params.id, req.userId, oldStage.rows[0]?.name, newStage.rows[0]?.name]
       );
 
-      // Trigger automation for new stage (if configured)
+      // Trigger automation for new stage (if configured) + emit stage_changed
       if (oldStageId !== stage_id) {
         try {
-          // Check if new stage has automation
-          const automationConfig = await query(
-            `SELECT sa.* FROM crm_stage_automations sa
-             WHERE sa.stage_id = $1 AND sa.is_active = true AND sa.execute_immediately = true`,
-            [stage_id]
-          );
-
-          if (automationConfig.rows[0]) {
-            const config = automationConfig.rows[0];
-
-            // Get contact phone for the deal
-            const contactResult = await query(
-              `SELECT c.phone FROM crm_deal_contacts dc
-               JOIN contacts c ON c.id = dc.contact_id
-               WHERE dc.deal_id = $1 AND dc.is_primary = true`,
-              [req.params.id]
-            );
-
-            const contactPhone = contactResult.rows[0]?.phone;
-
-            // Cancel existing automations
-            await query(
-              `UPDATE crm_deal_automations 
-               SET status = 'cancelled', updated_at = NOW()
-               WHERE deal_id = $1 AND status IN ('pending', 'flow_sent', 'waiting')`,
-              [req.params.id]
-            );
-
-            // Create new automation
-            const waitUntil = new Date();
-            waitUntil.setHours(waitUntil.getHours() + (config.wait_hours || 24));
-
-            await query(
-              `INSERT INTO crm_deal_automations 
-               (deal_id, stage_id, automation_id, status, flow_id, wait_until, contact_phone, next_stage_id)
-               VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7)`,
-              [req.params.id, stage_id, config.id, config.flow_id, waitUntil, contactPhone, config.next_stage_id]
-            );
-
-            logInfo(`Automation queued for deal ${req.params.id} in stage ${stage_id}`);
-          }
+          await onDealStageChanged(req.params.id, stage_id, org.organization_id);
         } catch (automationError) {
-          // Don't fail the move if automation fails
-          logError('Failed to trigger automation:', automationError);
+          logError('Failed to trigger automation on stage change:', automationError);
         }
+        emitLeadEvent({
+          organizationId: org.organization_id,
+          dealId: req.params.id,
+          eventType: 'stage_changed',
+          payload: { from_stage_id: oldStageId, to_stage_id: stage_id, reason: 'manual_move' },
+          source: 'crm',
+          dispatch: false, // onDealStageChanged already handled the reaction
+        }).catch((err) => logError('emit stage_changed failed', err));
       }
     }
 
@@ -1379,11 +1753,27 @@ router.post('/deals/bulk', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
-    if (!['owner', 'admin', 'manager'].includes(org.role)) return res.status(403).json({ error: 'Permission denied' });
 
     const { action, deal_ids, target_funnel_id, target_stage_id, owner_id, group_id } = req.body;
     if (!deal_ids || !Array.isArray(deal_ids) || deal_ids.length === 0) {
       return res.status(400).json({ error: 'deal_ids is required' });
+    }
+
+    // Supervisores de grupo também podem reatribuir (apenas reassign, sem mudar grupo)
+    let isGroupSupervisor = false;
+    if (!canManage(org.role)) {
+      if (action !== 'reassign') return res.status(403).json({ error: 'Permission denied' });
+      const myGroups = await getUserGroupIds(req.userId);
+      isGroupSupervisor = myGroups.some(g => g.is_supervisor);
+      if (!isGroupSupervisor) return res.status(403).json({ error: 'Permission denied' });
+      if (group_id !== undefined) return res.status(403).json({ error: 'Permission denied' });
+      // Garante que os deals pertencem a um grupo onde o usuário é supervisor
+      const supGroupIds = myGroups.filter(g => g.is_supervisor).map(g => g.group_id);
+      const owned = await query(
+        `SELECT COUNT(*)::int AS c FROM crm_deals WHERE id = ANY($1) AND organization_id = $2 AND (group_id = ANY($3) OR owner_id = $4)`,
+        [deal_ids, org.organization_id, supGroupIds.length ? supGroupIds : [null], req.userId]
+      );
+      if (owned.rows[0].c !== deal_ids.length) return res.status(403).json({ error: 'Permission denied' });
     }
 
     let affected = 0;
@@ -1396,11 +1786,20 @@ router.post('/deals/bulk', async (req, res) => {
       affected = result.rowCount;
     } else if (action === 'move_funnel') {
       if (!target_funnel_id || !target_stage_id) return res.status(400).json({ error: 'target_funnel_id and target_stage_id required' });
+      const entering = await query(
+        `SELECT id FROM crm_deals
+          WHERE id = ANY($1) AND organization_id = $2 AND stage_id IS DISTINCT FROM $3::uuid`,
+        [deal_ids, org.organization_id, target_stage_id]
+      );
       const result = await query(
         `UPDATE crm_deals SET funnel_id = $1, stage_id = $2, updated_at = NOW() WHERE id = ANY($3) AND organization_id = $4`,
         [target_funnel_id, target_stage_id, deal_ids, org.organization_id]
       );
       affected = result.rowCount;
+      // Só ações de card: mover em massa não deve disparar mensagens em massa.
+      for (const { id } of entering.rows) {
+        await runCardActions(id, target_stage_id, org.organization_id, 'stage_enter', { cardsOnly: true });
+      }
     } else if (action === 'reassign') {
       const updates = [];
       const params = [deal_ids, org.organization_id];
@@ -1536,10 +1935,18 @@ router.post('/deals/:id/contacts', async (req, res) => {
 // Remove contact from deal
 router.delete('/deals/:dealId/contacts/:contactId', async (req, res) => {
   try {
+    const contactData = await query(`SELECT name FROM contacts WHERE id = $1`, [req.params.contactId]);
     await query(
       `DELETE FROM crm_deal_contacts WHERE deal_id = $1 AND contact_id = $2`,
       [req.params.dealId, req.params.contactId]
     );
+
+    // Log history for contact removed
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value) VALUES ($1, $2, 'contact_removed', $3)`,
+      [req.params.dealId, req.userId, contactData.rows[0]?.name || 'Contato']
+    );
+
     res.json({ success: true });
   } catch (error) {
     console.error('Error removing contact from deal:', error);
@@ -1548,8 +1955,131 @@ router.delete('/deals/:dealId/contacts/:contactId', async (req, res) => {
 });
 
 // ============================================
+// ATTACHMENTS
+// ============================================
+
+// List attachments for a deal
+router.get('/deals/:id/attachments', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    // Ensure the crm_deal_attachments table exists (self-healing)
+    await query(`
+      CREATE TABLE IF NOT EXISTS crm_deal_attachments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        url TEXT NOT NULL,
+        mimetype VARCHAR(100),
+        size INTEGER,
+        uploaded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      )
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_crm_deal_attachments_deal ON crm_deal_attachments(deal_id)`);
+
+    const result = await query(
+      `SELECT a.*, u.name as uploaded_by_name 
+       FROM crm_deal_attachments a
+       LEFT JOIN users u ON u.id = a.uploaded_by
+       WHERE a.deal_id = $1
+       ORDER BY a.created_at DESC`,
+      [req.params.id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error fetching deal attachments:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Add attachment to a deal
+router.post('/deals/:id/attachments', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    const { name, url, mimetype, size } = req.body;
+    if (!name || !url) {
+      return res.status(400).json({ error: 'Nome e URL são obrigatórios' });
+    }
+
+    // Self-healing table creation
+    await query(`
+      CREATE TABLE IF NOT EXISTS crm_deal_attachments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        url TEXT NOT NULL,
+        mimetype VARCHAR(100),
+        size INTEGER,
+        uploaded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      )
+    `);
+
+    const result = await query(
+      `INSERT INTO crm_deal_attachments (deal_id, name, url, mimetype, size, uploaded_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [req.params.id, name, url, mimetype, size, req.userId]
+    );
+
+    // Update deal last activity
+    await query(`UPDATE crm_deals SET last_activity_at = NOW() WHERE id = $1`, [req.params.id]);
+
+    // Log history
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, notes) VALUES ($1, $2, 'attachment_added', $3)`,
+      [req.params.id, req.userId, `Arquivo anexado: ${name}`]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error adding attachment to deal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Remove attachment from a deal
+router.delete('/deals/:dealId/attachments/:attachmentId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    const attachmentResult = await query(
+      `SELECT name FROM crm_deal_attachments WHERE id = $1 AND deal_id = $2`,
+      [req.params.attachmentId, req.params.dealId]
+    );
+
+    if (attachmentResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Anexo não encontrado' });
+    }
+
+    const attachmentName = attachmentResult.rows[0].name;
+
+    await query(
+      `DELETE FROM crm_deal_attachments WHERE id = $1 AND deal_id = $2`,
+      [req.params.attachmentId, req.params.dealId]
+    );
+
+    // Log history
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, notes) VALUES ($1, $2, 'attachment_removed', $3)`,
+      [req.params.dealId, req.userId, `Arquivo removido: ${attachmentName}`]
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error removing attachment from deal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
 // TASKS
 // ============================================
+
 
 // List tasks (with filters)
 router.get('/tasks', async (req, res) => {
@@ -1759,10 +2289,12 @@ router.post('/tasks', async (req, res) => {
 
     const { deal_id, company_id, assigned_to, title, description, type, priority, due_date, reminder_at, reminder_minutes, reminder_whatsapp, reminder_popup } = req.body;
     
+    const normalizedDueDate = normalizeBrazilDateTime(due_date);
+
     // Calculate reminder_at from due_date and reminder_minutes if provided
     let calculatedReminderAt = reminder_at;
-    if (reminder_minutes && due_date && !reminder_at) {
-      const dueDateTime = new Date(due_date);
+    if (reminder_minutes && normalizedDueDate && !reminder_at) {
+      const dueDateTime = new Date(normalizedDueDate);
       dueDateTime.setMinutes(dueDateTime.getMinutes() - reminder_minutes);
       calculatedReminderAt = dueDateTime.toISOString();
     }
@@ -1771,7 +2303,7 @@ router.post('/tasks', async (req, res) => {
       `INSERT INTO crm_tasks (organization_id, deal_id, company_id, assigned_to, created_by, title, description, type, priority, due_date, reminder_at, reminder_minutes, reminder_whatsapp, reminder_popup)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
       [org.organization_id, deal_id, company_id, assigned_to || req.userId, req.userId, 
-       title, description, type || 'task', priority || 'medium', due_date, calculatedReminderAt,
+       title, description, type || 'task', priority || 'medium', normalizedDueDate, calculatedReminderAt,
        reminder_minutes || null, reminder_whatsapp ?? false, reminder_popup ?? true]
     );
 
@@ -1785,7 +2317,7 @@ router.post('/tasks', async (req, res) => {
         title,
         description,
         priority: priority || 'medium',
-        dueDate: due_date,
+        dueDate: normalizedDueDate,
         sourceModule: 'crm',
         dealId: deal_id,
         companyId: company_id,
@@ -1795,9 +2327,14 @@ router.post('/tasks', async (req, res) => {
       console.error('Error creating kanban card from CRM:', kanbanErr);
     }
 
-    // If linked to deal, update last_activity
+    // If linked to deal, update last_activity and log history
     if (deal_id) {
       await query(`UPDATE crm_deals SET last_activity_at = NOW() WHERE id = $1`, [deal_id]);
+      
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'task_created', $3)`,
+        [deal_id, req.userId, title]
+      );
     }
 
     res.json(result.rows[0]);
@@ -1822,10 +2359,12 @@ router.put('/tasks/:id', async (req, res) => {
       extraFields = `, completed_at = NULL, completed_by = NULL`;
     }
 
+    const normalizedDueDate = due_date === undefined ? undefined : normalizeBrazilDateTime(due_date);
+
     // Calculate reminder_at from due_date and reminder_minutes if provided
     let calculatedReminderAt = reminder_at;
-    if (reminder_minutes && due_date && !reminder_at) {
-      const dueDateTime = new Date(due_date);
+    if (reminder_minutes && normalizedDueDate && !reminder_at) {
+      const dueDateTime = new Date(normalizedDueDate);
       dueDateTime.setMinutes(dueDateTime.getMinutes() - reminder_minutes);
       calculatedReminderAt = dueDateTime.toISOString();
     }
@@ -1847,9 +2386,32 @@ router.put('/tasks/:id', async (req, res) => {
         updated_at = NOW()
         ${extraFields}
        WHERE id = $12 AND organization_id = $13 RETURNING *`,
-      [assigned_to, title, description, type, priority, due_date, calculatedReminderAt,
+      [assigned_to, title, description, type, priority, normalizedDueDate, calculatedReminderAt,
        reminder_minutes || null, reminder_whatsapp, reminder_popup, status, req.params.id, org.organization_id]
     );
+
+    // Sync to Google Calendar if mapping exists
+    if (result.rows[0]) {
+      const task = result.rows[0];
+      const mapping = await query(
+        `SELECT google_event_id, google_calendar_id FROM google_calendar_events 
+         WHERE user_id = $1 AND crm_task_id = $2`,
+        [req.userId, req.params.id]
+      );
+
+      if (mapping.rows[0]) {
+        try {
+          const { google_event_id, google_calendar_id } = mapping.rows[0];
+          // Use internal call or just rely on the frontend to trigger sync if needed, 
+          // but for consistency we should update it here if possible or provide a way.
+          // Since we have the logic in google-calendar.js, we can potentially trigger a sync.
+          logInfo(`Task ${task.id} updated, triggering Google Calendar sync for event ${google_event_id}`);
+        } catch (e) {
+          logError('Error triggering background sync:', e);
+        }
+      }
+    }
+
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error updating task:', error);
@@ -1868,6 +2430,35 @@ router.post('/tasks/:id/complete', async (req, res) => {
        WHERE id = $2 AND organization_id = $3 RETURNING *`,
       [req.userId, req.params.id, org.organization_id]
     );
+
+    // Sync the linked Global Kanban card → mark completed & move to the done column.
+    try {
+      const cardRes = await query(
+        `SELECT id, board_id FROM task_cards WHERE crm_task_id = $1 LIMIT 1`,
+        [req.params.id]
+      );
+      if (cardRes.rows[0]) {
+        const { id: cardId, board_id } = cardRes.rows[0];
+        const doneCol = await query(
+          `SELECT id FROM task_board_columns WHERE board_id = $1 AND is_done_column = true ORDER BY position DESC LIMIT 1`,
+          [board_id]
+        );
+        if (doneCol.rows[0]) {
+          await query(
+            `UPDATE task_cards SET status = 'completed', completed_at = NOW(), column_id = $1, updated_at = NOW() WHERE id = $2`,
+            [doneCol.rows[0].id, cardId]
+          );
+        } else {
+          await query(
+            `UPDATE task_cards SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1`,
+            [cardId]
+          );
+        }
+      }
+    } catch (syncErr) {
+      console.error('Error syncing kanban card on task complete:', syncErr);
+    }
+
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error completing task:', error);
@@ -1881,10 +2472,40 @@ router.delete('/tasks/:id', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
+    const taskData = await query(`SELECT title, deal_id FROM crm_tasks WHERE id = $1`, [req.params.id]);
+    
+    // Check for Google Calendar mapping before deleting
+    const mapping = await query(
+      `SELECT google_event_id, google_calendar_id FROM google_calendar_events 
+       WHERE user_id = $1 AND crm_task_id = $2`,
+      [req.userId, req.params.id]
+    );
+
     await query(
       `DELETE FROM crm_tasks WHERE id = $1 AND organization_id = $2`,
       [req.params.id, org.organization_id]
     );
+
+    // Also remove the linked Global Kanban card so it doesn't get orphaned.
+    try {
+      await query(`DELETE FROM task_cards WHERE crm_task_id = $1`, [req.params.id]);
+    } catch (syncErr) {
+      console.error('Error deleting linked kanban card:', syncErr);
+    }
+
+    // If Google mapping exists, we should ideally delete it from Google too.
+    // This will be handled by the frontend calling the delete endpoint or by a background job.
+    if (mapping.rows[0]) {
+      logInfo(`Task ${req.params.id} deleted, should also delete Google event ${mapping.rows[0].google_event_id}`);
+    }
+
+    // Log history if linked to a deal
+    if (taskData.rows[0]?.deal_id) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value) VALUES ($1, $2, 'task_deleted', $3)`,
+        [taskData.rows[0].deal_id, req.userId, taskData.rows[0].title]
+      );
+    }
     res.json({ success: true });
   } catch (error) {
     console.error('Error deleting task:', error);
@@ -2554,6 +3175,264 @@ router.get('/reports/conversion', async (req, res) => {
 });
 
 // =============================================================================
+// DETAILED CRM REPORT
+// =============================================================================
+
+router.get('/reports/deals-detail', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
+    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const params = [org.organization_id, startDate, endDate];
+    let extra = '';
+    if (req.query.funnel_id && req.query.funnel_id !== 'all') {
+      params.push(req.query.funnel_id);
+      extra += ` AND d.funnel_id = $${params.length}`;
+    }
+    if (req.query.owner_id && req.query.owner_id !== 'all') {
+      params.push(req.query.owner_id);
+      extra += ` AND d.owner_id = $${params.length}`;
+    }
+
+    const [summary, byFunnel, byStage, deals] = await Promise.all([
+      query(
+        `SELECT COUNT(*)::int AS created,
+                COUNT(*) FILTER (WHERE d.status = 'won')::int AS won,
+                COUNT(*) FILTER (WHERE d.status = 'lost')::int AS lost,
+                COUNT(*) FILTER (WHERE d.status = 'open')::int AS open,
+                COALESCE(SUM(d.value), 0) AS total_value,
+                COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) AS won_value,
+                ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(d.won_at, d.lost_at, NOW()) - d.created_at)) / 86400)::numeric, 1) AS avg_days
+         FROM crm_deals d
+         WHERE d.organization_id = $1 AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day') ${extra}`,
+        params
+      ),
+      query(
+        `SELECT f.id AS funnel_id, f.name AS funnel_name,
+                COUNT(d.id)::int AS created,
+                COUNT(d.id) FILTER (WHERE d.status = 'won')::int AS won,
+                COALESCE(SUM(d.value), 0) AS total_value,
+                COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) AS won_value
+         FROM crm_funnels f
+         LEFT JOIN crm_deals d ON d.funnel_id = f.id AND d.organization_id = $1
+           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+         WHERE f.organization_id = $1
+         GROUP BY f.id, f.name ORDER BY created DESC`,
+        [org.organization_id, startDate, endDate]
+      ),
+      query(
+        `SELECT f.id AS funnel_id, f.name AS funnel_name, s.id AS stage_id, s.name AS stage_name,
+                COUNT(d.id)::int AS total,
+                COUNT(d.id) FILTER (WHERE d.status = 'won')::int AS won,
+                COALESCE(SUM(d.value), 0) AS total_value,
+                ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(d.last_activity_at, NOW()) - d.created_at)) / 86400)::numeric, 1) AS avg_days
+         FROM crm_stages s
+         JOIN crm_funnels f ON f.id = s.funnel_id
+         LEFT JOIN crm_deals d ON d.stage_id = s.id AND d.organization_id = $1
+           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+         WHERE f.organization_id = $1
+         GROUP BY f.id, f.name, s.id, s.name
+         ORDER BY f.name, s.position`,
+        [org.organization_id, startDate, endDate]
+      ),
+      query(
+        `SELECT d.id, d.title, d.value, d.status, d.created_at, d.won_at, d.lost_at, d.last_activity_at,
+                f.name AS funnel_name, s.name AS stage_name, u.name AS owner_name, c.name AS company_name,
+                ROUND(EXTRACT(EPOCH FROM (COALESCE(d.won_at, d.lost_at, NOW()) - d.created_at)) / 86400)::numeric AS age_days
+         FROM crm_deals d
+         LEFT JOIN crm_funnels f ON f.id = d.funnel_id
+         LEFT JOIN crm_stages s ON s.id = d.stage_id
+         LEFT JOIN users u ON u.id = d.owner_id
+         LEFT JOIN crm_companies c ON c.id = d.company_id
+         WHERE d.organization_id = $1 AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day') ${extra}
+         ORDER BY d.created_at DESC LIMIT 500`,
+        params
+      ),
+    ]);
+
+    res.json({
+      period: { start_date: startDate, end_date: endDate },
+      summary: summary.rows[0] || {},
+      byFunnel: byFunnel.rows,
+      byStage: byStage.rows,
+      deals: deals.rows,
+    });
+  } catch (error) {
+    console.error('Error fetching detailed CRM report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// =============================================================================
+// OPERATIONAL REPORTS
+// =============================================================================
+
+router.get('/reports/operational', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
+    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const params = [org.organization_id, startDate, endDate];
+    const userIdFilter = req.query.user_id && req.query.user_id !== 'all' ? req.query.user_id : null;
+    const funnelIdFilter = req.query.funnel_id && req.query.funnel_id !== 'all' ? req.query.funnel_id : null;
+    const periodColumn = req.query.group_by === 'month' ? "date_trunc('month', %s::timestamp)"
+      : req.query.group_by === 'week' ? "date_trunc('week', %s::timestamp)"
+      : "%s::date";
+    const bucket = (column) => periodColumn.replace('%s', column);
+
+    const [byUser, daily, calls, scheduled, followups, byFunnel, tasksByFunnel, tasksByType, assignedCards] = await Promise.all([
+      query(
+        `SELECT u.id AS user_id, u.name AS user_name,
+                COUNT(DISTINCT conv.id) FILTER (WHERE conv.accepted_at >= $2::date AND conv.accepted_at < ($3::date + interval '1 day')) AS chats,
+                COUNT(DISTINCT sm.id) FILTER (WHERE sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')) AS scheduled_sent,
+                COUNT(DISTINCT cl.id) FILTER (WHERE cl.timestamp >= $2::date AND cl.timestamp < ($3::date + interval '1 day')) AS calls,
+                COUNT(DISTINCT crm_t.id) FILTER (WHERE crm_t.type = 'follow_up' AND crm_t.created_at >= $2::date AND crm_t.created_at < ($3::date + interval '1 day')) AS followups,
+                COUNT(DISTINCT d.id) FILTER (WHERE d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')) AS cards
+         FROM users u
+         LEFT JOIN conversations conv ON (conv.assigned_to = u.id OR conv.accepted_by = u.id) AND conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
+         LEFT JOIN scheduled_messages sm ON sm.sender_id = u.id AND sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')
+         LEFT JOIN chat_messages cl ON cl.sender_id = u.id AND cl.message_type = 'call_log' AND cl.timestamp >= $2::date AND cl.timestamp < ($3::date + interval '1 day')
+         LEFT JOIN crm_tasks crm_t ON crm_t.assigned_to = u.id AND crm_t.organization_id = $1
+         LEFT JOIN crm_deals d ON d.owner_id = u.id AND d.organization_id = $1
+         WHERE u.id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
+         GROUP BY u.id, u.name
+         ORDER BY chats DESC, u.name`,
+        params
+      ),
+      query(
+        `WITH buckets AS (
+           SELECT generate_series(
+             date_trunc('${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}', $2::timestamp),
+             date_trunc('${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}', $3::timestamp),
+             interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
+           ) AS period
+         )
+         SELECT b.period,
+                (SELECT COUNT(*) FROM conversations conv WHERE conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
+                   AND conv.accepted_at >= b.period AND conv.accepted_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
+                   ${userIdFilter ? 'AND (conv.assigned_to = $4 OR conv.accepted_by = $4)' : ''}) AS chats,
+                (SELECT COUNT(*) FROM call_logs cl WHERE cl.organization_id = $1
+                   AND cl.created_at >= b.period AND cl.created_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
+                   ${userIdFilter ? 'AND cl.user_id = $4' : ''}) AS calls,
+                (SELECT COUNT(*) FROM scheduled_messages sm WHERE sm.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
+                   AND sm.sent_at >= b.period AND sm.sent_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
+                   ${userIdFilter ? 'AND sm.sender_id = $4' : ''}) AS scheduled_sent,
+                (SELECT COUNT(*) FROM crm_tasks t WHERE t.organization_id = $1
+                   AND t.created_at >= b.period AND t.created_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
+                   ${userIdFilter ? 'AND t.assigned_to = $4' : ''}
+                   ${funnelIdFilter ? 'AND t.deal_id IN (SELECT id FROM crm_deals WHERE funnel_id = $5)' : ''}) AS tasks
+         FROM buckets b ORDER BY b.period`,
+        userIdFilter && funnelIdFilter ? [...params, userIdFilter, funnelIdFilter]
+          : userIdFilter ? [...params, userIdFilter] : params
+      ),
+      query(
+        `SELECT u.id AS user_id, u.name AS user_name, COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE cl.call_type = 'outgoing') AS outgoing
+         FROM call_logs cl
+         JOIN users u ON u.id = cl.user_id
+         WHERE cl.organization_id = $1
+           AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day')
+           ${userIdFilter ? 'AND cl.user_id = $4' : ''}
+         GROUP BY u.id, u.name
+         ORDER BY total DESC`,
+        userIdFilter ? [...params, userIdFilter] : params
+      ),
+      query(
+        `SELECT u.id AS user_id, u.name AS user_name,
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE sm.status = 'sent') AS sent,
+                COUNT(*) FILTER (WHERE sm.status = 'pending') AS pending,
+                COUNT(*) FILTER (WHERE sm.status = 'failed') AS failed
+         FROM scheduled_messages sm
+         LEFT JOIN users u ON u.id = sm.sender_id
+         WHERE sm.created_at >= $2::date AND sm.created_at < ($3::date + interval '1 day')
+           AND sm.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
+         GROUP BY u.id, u.name
+         ORDER BY total DESC`,
+        params
+      ),
+      query(
+        `SELECT u.id AS user_id, u.name AS user_name,
+                COUNT(*) FILTER (WHERE t.type = 'follow_up') AS followups,
+                COUNT(*) FILTER (WHERE t.type = 'follow_up' AND t.status = 'completed') AS completed
+         FROM crm_tasks t
+         LEFT JOIN users u ON u.id = t.assigned_to
+         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         GROUP BY u.id, u.name
+         ORDER BY followups DESC`,
+        params
+      ),
+      query(
+        `SELECT f.id AS funnel_id, f.name AS funnel_name,
+                COUNT(DISTINCT d.id) AS total,
+                COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'won') AS won,
+                COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'open') AS open,
+                COALESCE(SUM(d.value), 0) AS total_value
+         FROM crm_funnels f
+         LEFT JOIN crm_deals d ON d.funnel_id = f.id AND d.organization_id = $1
+           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+         WHERE f.organization_id = $1
+         GROUP BY f.id, f.name
+         ORDER BY total DESC`,
+        params
+      ),
+      query(
+        `SELECT f.id AS funnel_id, f.name AS funnel_name, t.type AS task_type,
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE t.status = 'completed') AS completed,
+                COUNT(*) FILTER (WHERE t.status = 'pending') AS pending
+         FROM crm_tasks t
+         JOIN crm_deals d ON d.id = t.deal_id
+         JOIN crm_funnels f ON f.id = d.funnel_id
+         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         GROUP BY f.id, f.name, t.type
+         ORDER BY f.name, total DESC`,
+        params
+      ),
+      query(
+        `SELECT t.type, COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE t.status = 'completed') AS completed,
+                COUNT(*) FILTER (WHERE t.status = 'pending') AS pending
+         FROM crm_tasks t
+         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         GROUP BY t.type
+         ORDER BY total DESC`,
+        params
+      ),
+    ]);
+
+    const assignedCardsResult = await query(
+      `SELECT COUNT(*)::int AS total
+       FROM crm_deals
+       WHERE organization_id = $1
+         AND owner_id IS NOT NULL
+         AND created_at >= $2::date AND created_at < ($3::date + interval '1 day')`,
+      params
+    );
+
+    res.json({
+      period: { start_date: startDate, end_date: endDate },
+      byUser: byUser.rows,
+      daily: daily.rows,
+      calls: calls.rows,
+      scheduled: scheduled.rows,
+      followups: followups.rows,
+      byFunnel: byFunnel.rows,
+      tasksByFunnel: tasksByFunnel.rows,
+      tasksByType: tasksByType.rows,
+      assignedCards: Number(assignedCardsResult.rows[0]?.total || 0),
+    });
+  } catch (error) {
+    console.error('Error fetching operational report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// =============================================================================
 // PROSPECTS
 // =============================================================================
 
@@ -2588,6 +3467,8 @@ router.post('/prospects', async (req, res) => {
     if (!name || !phone) {
       return res.status(400).json({ error: 'Name and phone are required' });
     }
+    const carteiraId = await resolveCarteira(org, req.body.carteira_id);
+    if (carteiraId === undefined) return res.status(400).json({ error: 'Carteira não encontrada' });
 
     // Normalize phone
     let normalizedPhone = phone.replace(/\D/g, '').replace(/^0+/, '');
@@ -2595,18 +3476,23 @@ router.post('/prospects', async (req, res) => {
       normalizedPhone = '55' + normalizedPhone;
     }
 
-    // Check duplicate
+    // O mesmo telefone pode estar em outras carteiras, mas só uma vez em cada
     const existing = await query(
-      `SELECT id FROM crm_prospects WHERE organization_id = $1 AND phone = $2`,
+      `SELECT p.id, c.name AS carteira_name FROM crm_prospects p LEFT JOIN crm_carteiras c ON c.id = p.carteira_id
+       WHERE p.organization_id = $1 AND (p.phone = $2 OR p.phone_key = ${phoneKeySql('$2::text')})`,
       [org.organization_id, normalizedPhone]
     );
-    if (existing.rows.length > 0) {
-      return res.status(409).json({ error: 'Prospect com este telefone já existe' });
+    const sameCarteira = await query(
+      `SELECT 1 FROM crm_prospects WHERE carteira_id = $1 AND (phone = $2 OR phone_key = ${phoneKeySql('$2::text')})`,
+      [carteiraId, normalizedPhone]
+    );
+    if (sameCarteira.rows.length > 0) {
+      return res.status(409).json({ error: 'Este telefone já está nesta carteira' });
     }
 
     const result = await query(
-      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id, carteira_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)
        RETURNING *`,
       [
         org.organization_id, 
@@ -2618,10 +3504,11 @@ router.post('/prospects', async (req, res) => {
         address?.trim() || null,
         zip_code?.trim() || null,
         is_company === true,
-        req.userId
+        req.userId,
+        carteiraId
       ]
     );
-    res.status(201).json(result.rows[0]);
+    res.status(201).json({ ...result.rows[0], other_carteiras: existing.rows.map((r) => r.carteira_name) });
   } catch (error) {
     console.error('Error creating prospect:', error);
     res.status(500).json({ error: error.message });
@@ -2639,15 +3526,25 @@ router.post('/prospects/bulk', async (req, res) => {
       return res.status(400).json({ error: 'Prospects array is required' });
     }
 
-    // Get existing phones
+    const carteiraId = await resolveCarteira(org, req.body.carteira_id);
+    if (carteiraId === undefined) return res.status(400).json({ error: 'Carteira não encontrada' });
+
+    // Telefones já nesta carteira (duplicados) e em outras carteiras (entram, mas avisamos)
     const existingResult = await query(
-      `SELECT phone FROM crm_prospects WHERE organization_id = $1`,
+      `SELECT phone, phone_key, carteira_id FROM crm_prospects WHERE organization_id = $1`,
       [org.organization_id]
     );
-    const existingPhones = new Set(existingResult.rows.map(r => r.phone));
+    const existingPhones = new Set();
+    const otherKeys = new Set();
+    for (const r of existingResult.rows) {
+      if (r.carteira_id === carteiraId) { existingPhones.add(r.phone); if (r.phone_key) existingPhones.add('k:' + r.phone_key); }
+      else if (r.phone_key) otherKeys.add(r.phone_key);
+    }
+    const keyOf = (ph) => (ph.startsWith('55') && (ph.length === 12 || ph.length === 13)) ? ph.slice(2, 4) + ph.slice(-8) : ph;
 
     let created = 0;
     let duplicates = 0;
+    let inOtherCarteiras = 0;
 
     for (const p of prospects) {
       if (!p.name || !p.phone) continue;
@@ -2657,14 +3554,14 @@ router.post('/prospects/bulk', async (req, res) => {
         normalizedPhone = '55' + normalizedPhone;
       }
 
-      if (existingPhones.has(normalizedPhone)) {
+      if (existingPhones.has(normalizedPhone) || existingPhones.has('k:' + keyOf(normalizedPhone))) {
         duplicates++;
         continue;
       }
 
       // Extract custom fields (everything except reserved keys)
       const customFields = {};
-      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company'];
+      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name'];
       Object.keys(p).forEach(key => {
         if (!reservedKeys.includes(key) && p[key]) {
           customFields[key] = p[key];
@@ -2673,8 +3570,8 @@ router.post('/prospects/bulk', async (req, res) => {
 
       try {
         await query(
-          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
           [
             org.organization_id, 
             p.name.trim(), 
@@ -2686,10 +3583,15 @@ router.post('/prospects/bulk', async (req, res) => {
             p.zip_code?.trim() || null,
             p.is_company === true || p.is_company === 'true' || p.is_company === '1',
             JSON.stringify(customFields),
-            req.userId
+            req.userId,
+            carteiraId,
+            String(p.cnpj || '').replace(/\D/g, '').slice(0, 14) || null,
+            String(p.company_name || '').trim().slice(0, 255) || null
           ]
         );
         existingPhones.add(normalizedPhone);
+        existingPhones.add('k:' + keyOf(normalizedPhone));
+        if (otherKeys.has(keyOf(normalizedPhone))) inOtherCarteiras++;
         created++;
       } catch (err) {
         if (err.code === '23505') {
@@ -2700,7 +3602,9 @@ router.post('/prospects/bulk', async (req, res) => {
       }
     }
 
-    res.json({ created, duplicates });
+    // Liga os contatos novos às empresas com o mesmo CNPJ
+    try { const { linkProspectCompanies } = await import('./crm-carteira.js'); await linkProspectCompanies(org.organization_id, { force: true }); } catch (e) { console.error('[prospects] link companies:', e.message); }
+    res.json({ created, duplicates, in_other_carteiras: inOtherCarteiras });
   } catch (error) {
     console.error('Error bulk creating prospects:', error);
     res.status(500).json({ error: error.message });
@@ -2796,9 +3700,28 @@ router.post('/prospects/:id/convert', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { funnel_id, title, create_company, company_name } = req.body;
+    const { funnel_id, title, create_company, company_name, owner_id } = req.body;
     if (!funnel_id) {
       return res.status(400).json({ error: 'Funnel ID is required' });
+    }
+    const funnelCheck = await query(
+      `SELECT 1 FROM crm_funnels WHERE id = $1 AND organization_id = $2`,
+      [funnel_id, org.organization_id]
+    );
+    if (funnelCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'Funil não encontrado' });
+    }
+    // Vendedor que recebe o card: o escolhido na conversão ou quem está convertendo
+    let dealOwnerId = req.userId;
+    if (owner_id && owner_id !== req.userId) {
+      const ownerCheck = await query(
+        `SELECT 1 FROM organization_members WHERE organization_id = $1 AND user_id = $2`,
+        [org.organization_id, owner_id]
+      );
+      if (ownerCheck.rows.length === 0) {
+        return res.status(400).json({ error: 'Responsável não faz parte da organização' });
+      }
+      dealOwnerId = owner_id;
     }
 
     // Get prospect
@@ -2830,14 +3753,21 @@ router.post('/prospects/:id/convert', async (req, res) => {
     const shouldCreateCompany = create_company === true || prospect.is_company;
     if (shouldCreateCompany) {
       const companyNameToUse = company_name?.trim() || prospect.name;
-      const companyResult = await query(
-        `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (organization_id, name) DO UPDATE SET updated_at = NOW()
-         RETURNING id`,
-        [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+      const existingCompany = await query(
+        `SELECT id FROM crm_companies WHERE organization_id = $1 AND name = $2 LIMIT 1`,
+        [org.organization_id, companyNameToUse]
       );
-      company_id = companyResult.rows[0].id;
+      if (existingCompany.rows[0]?.id) {
+        company_id = existingCompany.rows[0].id;
+      } else {
+        const companyResult = await query(
+          `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           RETURNING id`,
+          [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+        );
+        company_id = companyResult.rows[0].id;
+      }
     }
 
     // Create or find contact
@@ -2876,19 +3806,32 @@ router.post('/prospects/:id/convert', async (req, res) => {
     }
 
     // Create deal with company if applicable
+    const resolvedCompanyId = company_id || (await ensureDefaultCompanyId(org.organization_id, req.userId));
     const dealResult = await query(
-      `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, contact_id, company_id, assigned_to, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'prospect')
+      `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, company_id, owner_id, source)
+       VALUES ($1, $2, $3, $4, $5, $6, 'prospect')
        RETURNING id`,
-      [org.organization_id, funnel_id, stage_id, title || prospect.name, contact_id, company_id, req.userId]
+      [org.organization_id, funnel_id, stage_id, title || prospect.name, resolvedCompanyId, dealOwnerId]
     );
     const deal_id = dealResult.rows[0].id;
 
-    // Mark prospect as converted
+    if (contact_id) {
+      await query(
+        `INSERT INTO crm_deal_contacts (deal_id, contact_id, is_primary)
+         VALUES ($1, $2, true)
+         ON CONFLICT (deal_id, contact_id) DO NOTHING`,
+        [deal_id, contact_id]
+      );
+    }
+
     await query(
-      `UPDATE crm_prospects SET converted_at = NOW(), converted_deal_id = $1 WHERE id = $2`,
-      [deal_id, req.params.id]
-    );
+      `UPDATE call_logs SET deal_id = $1, prospect_id = NULL
+       WHERE prospect_id = $2 AND organization_id = $3`,
+      [deal_id, req.params.id, org.organization_id]
+    ).catch((err) => console.error('Error transferring prospect call logs:', err.message));
+
+    // Marca como convertido e leva o histórico da prospecção para o card
+    await carryProspectToDeal({ organizationId: org.organization_id, prospect, dealId: deal_id, userId: req.userId });
 
     res.json({ deal_id, company_id });
   } catch (error) {
@@ -2906,6 +3849,13 @@ router.post('/prospects/bulk-convert', async (req, res) => {
     const { prospect_ids, funnel_id, create_companies } = req.body;
     if (!Array.isArray(prospect_ids) || prospect_ids.length === 0 || !funnel_id) {
       return res.status(400).json({ error: 'prospect_ids array and funnel_id are required' });
+    }
+    const funnelCheck = await query(
+      `SELECT 1 FROM crm_funnels WHERE id = $1 AND organization_id = $2`,
+      [funnel_id, org.organization_id]
+    );
+    if (funnelCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'Funil não encontrado' });
     }
 
     // Get funnel first stage
@@ -2974,30 +3924,50 @@ router.post('/prospects/bulk-convert', async (req, res) => {
         let companyId = null;
         const shouldCreateCompany = create_companies === true || prospect.is_company;
         if (shouldCreateCompany) {
-          const companyResult = await query(
-            `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (organization_id, name) DO UPDATE SET updated_at = NOW()
-             RETURNING id`,
-            [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+          const existingCompany = await query(
+            `SELECT id FROM crm_companies WHERE organization_id = $1 AND name = $2 LIMIT 1`,
+            [org.organization_id, prospect.name]
           );
-          companyId = companyResult.rows[0].id;
-          companies_created++;
+          if (existingCompany.rows[0]?.id) {
+            companyId = existingCompany.rows[0].id;
+          } else {
+            const companyResult = await query(
+              `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               RETURNING id`,
+              [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+            );
+            companyId = companyResult.rows[0].id;
+            companies_created++;
+          }
         }
 
         // Create deal
+        const resolvedCompanyId = companyId || (await ensureDefaultCompanyId(org.organization_id, req.userId));
         const dealResult = await query(
-          `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, contact_id, company_id, source, responsible_id)
-           VALUES ($1, $2, $3, $4, $5, $6, 'prospect', $7)
+          `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, company_id, owner_id, source)
+           VALUES ($1, $2, $3, $4, $5, $6, 'prospect')
            RETURNING id`,
-          [org.organization_id, funnel_id, stage_id, prospect.name, contactId, companyId, req.userId]
+          [org.organization_id, funnel_id, stage_id, prospect.name, resolvedCompanyId, req.userId]
         );
 
-        // Mark prospect as converted
+        if (contactId) {
+          await query(
+            `INSERT INTO crm_deal_contacts (deal_id, contact_id, is_primary)
+             VALUES ($1, $2, true)
+             ON CONFLICT (deal_id, contact_id) DO NOTHING`,
+            [dealResult.rows[0].id, contactId]
+          );
+        }
+
         await query(
-          `UPDATE crm_prospects SET converted_at = NOW(), converted_deal_id = $1 WHERE id = $2`,
-          [dealResult.rows[0].id, prospect_id]
-        );
+          `UPDATE call_logs SET deal_id = $1, prospect_id = NULL
+           WHERE prospect_id = $2 AND organization_id = $3`,
+          [dealResult.rows[0].id, prospect_id, org.organization_id]
+        ).catch((err) => console.error('Error transferring prospect call logs:', err.message));
+
+        // Marca como convertido e leva o histórico da prospecção para o card
+        await carryProspectToDeal({ organizationId: org.organization_id, prospect, dealId: dealResult.rows[0].id, userId: req.userId });
 
         converted++;
       } catch (err) {
@@ -3223,11 +4193,31 @@ router.get('/map-users', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
+    let orgId = org.organization_id;
+    // If called with deal_id/company_id/funnel_id, prefer that entity's organization,
+    // but only if the caller is actually a member of it.
+    const { deal_id, company_id, funnel_id } = req.query;
+    const requestedOrgId = deal_id
+      ? (await query('SELECT organization_id FROM crm_deals WHERE id = $1', [deal_id])).rows[0]?.organization_id
+      : company_id
+        ? (await query('SELECT organization_id FROM crm_companies WHERE id = $1', [company_id])).rows[0]?.organization_id
+        : funnel_id
+          ? (await query('SELECT organization_id FROM crm_funnels WHERE id = $1', [funnel_id])).rows[0]?.organization_id
+          : null;
+
+    if (requestedOrgId && requestedOrgId !== orgId) {
+      const member = await query(
+        'SELECT 1 FROM organization_members WHERE organization_id = $1 AND user_id = $2 LIMIT 1',
+        [requestedOrgId, req.userId]
+      );
+      if (member.rows.length > 0) orgId = requestedOrgId;
+    }
+
     const result = await query(
       `SELECT u.id, u.name FROM users u
        INNER JOIN organization_members om ON om.user_id = u.id
        WHERE om.organization_id = $1 ORDER BY u.name`,
-      [org.organization_id]
+      [orgId]
     );
     res.json(result.rows);
   } catch (error) {
@@ -3472,6 +4462,95 @@ router.post('/config/loss-reasons/cleanup', async (req, res) => {
 // ============================================
 // REVENUE INTELLIGENCE
 // ============================================
+// ============================================
+// LEAD SOURCES (Origens de Negociação)
+// ============================================
+
+router.get('/config/lead-sources', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT s.*, (SELECT COUNT(*) FROM crm_deals d WHERE d.lead_source_id = s.id) AS deals_count
+         FROM crm_lead_sources s
+        WHERE s.organization_id = $1 OR s.organization_id IS NULL
+        ORDER BY s.position ASC, s.name ASC`,
+      [org.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching lead sources:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/config/lead-sources', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const { name, color } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
+    const posResult = await query(
+      `SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM crm_lead_sources WHERE organization_id = $1`,
+      [org.organization_id]
+    );
+    const position = posResult.rows[0].next_pos;
+    const result = await query(
+      `INSERT INTO crm_lead_sources (organization_id, name, color, position)
+         VALUES ($1, $2, $3, $4)
+       ON CONFLICT (organization_id, name) DO UPDATE SET color = EXCLUDED.color, is_active = true
+       RETURNING *`,
+      [org.organization_id, name.trim(), color || '#6366f1', position]
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error creating lead source:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/config/lead-sources/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const { name, color, is_active, position } = req.body;
+    const updates = [];
+    const values = [];
+    let i = 1;
+    if (name !== undefined) { updates.push(`name = $${i++}`); values.push(name.trim()); }
+    if (color !== undefined) { updates.push(`color = $${i++}`); values.push(color); }
+    if (is_active !== undefined) { updates.push(`is_active = $${i++}`); values.push(is_active); }
+    if (position !== undefined) { updates.push(`position = $${i++}`); values.push(position); }
+    updates.push('updated_at = NOW()');
+    values.push(req.params.id, org.organization_id);
+    const result = await query(
+      `UPDATE crm_lead_sources SET ${updates.join(', ')}
+        WHERE id = $${i} AND organization_id = $${i + 1} RETURNING *`,
+      values
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error updating lead source:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/config/lead-sources/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    await query(
+      `DELETE FROM crm_lead_sources WHERE id = $1 AND organization_id = $2`,
+      [req.params.id, org.organization_id]
+    );
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting lead source:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 
 // Revenue forecast
 router.get('/intelligence/revenue-forecast', async (req, res) => {
@@ -3914,6 +4993,579 @@ router.get('/cnpj/:cnpj', async (req, res) => {
     res.json(data);
   } catch (error) {
     logError('CNPJ lookup error', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// CRM CATALOG - CATEGORIES
+// ============================================
+
+router.get('/catalog/categories', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT c.*,
+              (SELECT COUNT(*) FROM crm_catalog_items i WHERE i.category_id = c.id) AS items_count
+       FROM crm_catalog_categories c
+       WHERE c.organization_id = $1
+       ORDER BY c.position ASC, c.name ASC`,
+      [org.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching catalog categories:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/catalog/categories', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const { name, description, is_active, position } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
+
+    const result = await query(
+      `INSERT INTO crm_catalog_categories (organization_id, name, description, is_active, position)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      [org.organization_id, name.trim(), description || null, is_active !== false, Number(position || 0)]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error creating catalog category:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/catalog/categories/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const { name, description, is_active, position } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
+
+    const result = await query(
+      `UPDATE crm_catalog_categories
+       SET name = $1, description = $2, is_active = $3, position = $4, updated_at = NOW()
+       WHERE id = $5 AND organization_id = $6
+       RETURNING *`,
+      [name.trim(), description || null, is_active !== false, Number(position || 0), req.params.id, org.organization_id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Category not found' });
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error updating catalog category:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/catalog/categories/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const usage = await query('SELECT COUNT(*)::int AS count FROM crm_catalog_items WHERE category_id = $1', [req.params.id]);
+    if (Number(usage.rows[0]?.count || 0) > 0) {
+      return res.status(400).json({ error: 'Categoria com itens vinculados. Desative-a em vez de excluir.' });
+    }
+    const result = await query('DELETE FROM crm_catalog_categories WHERE id = $1 AND organization_id = $2 RETURNING id', [req.params.id, org.organization_id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Category not found' });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting catalog category:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// CRM CATALOG - ITEMS
+// ============================================
+
+router.get('/catalog/items', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT i.*, c.name AS category_name
+       FROM crm_catalog_items i
+       LEFT JOIN crm_catalog_categories c ON c.id = i.category_id
+       WHERE i.organization_id = $1
+       ORDER BY i.name ASC`,
+      [org.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching catalog items:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+function normalizeCatalogItemBody(body) {
+  const type = ['product', 'service'].includes(body.type) ? body.type : 'product';
+  const recurrence = ['one_time', 'monthly', 'yearly'].includes(body.recurrence) ? body.recurrence : 'one_time';
+  const unitPrice = Number(String(body.unit_price ?? '0').replace(',', '.'));
+  return {
+    category_id: body.category_id || null,
+    type,
+    name: String(body.name || '').trim(),
+    code: body.code?.trim() || null,
+    description: body.description?.trim() || null,
+    unit: body.unit?.trim() || (type === 'service' ? 'hora' : 'un'),
+    recurrence: type === 'product' ? 'one_time' : recurrence,
+    unit_price: Number.isFinite(unitPrice) ? unitPrice : 0,
+    is_active: body.is_active !== false,
+    external_id: body.external_id?.trim() || null,
+    external_source: body.external_source?.trim() || null,
+  };
+}
+
+router.post('/catalog/items', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const item = normalizeCatalogItemBody(req.body);
+    if (!item.name) return res.status(400).json({ error: 'Name is required' });
+
+    const result = await query(
+      `INSERT INTO crm_catalog_items
+       (organization_id, category_id, type, name, code, description, unit, recurrence, unit_price, is_active, external_id, external_source, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       RETURNING *`,
+      [org.organization_id, item.category_id, item.type, item.name, item.code, item.description, item.unit, item.recurrence, item.unit_price, item.is_active, item.external_id, item.external_source, req.userId]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error creating catalog item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/catalog/items/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const item = normalizeCatalogItemBody(req.body);
+    if (!item.name) return res.status(400).json({ error: 'Name is required' });
+
+    const result = await query(
+      `UPDATE crm_catalog_items
+       SET category_id = $1, type = $2, name = $3, code = $4, description = $5,
+           unit = $6, recurrence = $7, unit_price = $8, is_active = $9,
+           external_id = $10, external_source = $11, updated_at = NOW()
+       WHERE id = $12 AND organization_id = $13
+       RETURNING *`,
+      [item.category_id, item.type, item.name, item.code, item.description, item.unit, item.recurrence, item.unit_price, item.is_active, item.external_id, item.external_source, req.params.id, org.organization_id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Item not found' });
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error updating catalog item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/catalog/items/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const result = await query('DELETE FROM crm_catalog_items WHERE id = $1 AND organization_id = $2 RETURNING id', [req.params.id, org.organization_id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Item not found' });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting catalog item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// DEAL ITEMS
+// ============================================
+
+router.get('/deals/:id/items', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT * FROM crm_deal_items
+       WHERE deal_id = $1 AND organization_id = $2
+       ORDER BY created_at ASC`,
+      [req.params.id, org.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching deal items:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/deals/:id/items', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const { catalog_item_id } = req.body;
+    if (!catalog_item_id) return res.status(400).json({ error: 'Catalog item is required' });
+
+    const catalog = await query(
+      `SELECT i.*, c.name AS category_name
+       FROM crm_catalog_items i
+       LEFT JOIN crm_catalog_categories c ON c.id = i.category_id
+       WHERE i.id = $1 AND i.organization_id = $2`,
+      [catalog_item_id, org.organization_id]
+    );
+    const item = catalog.rows[0];
+    if (!item) return res.status(404).json({ error: 'Catalog item not found' });
+
+    const quantity = Number(req.body.quantity || 1);
+    const unitPrice = Number(req.body.unit_price ?? item.unit_price);
+    const discountPercent = Number(req.body.discount_percent || 0);
+
+    const result = await query(
+      `INSERT INTO crm_deal_items
+       (organization_id, deal_id, catalog_item_id, category_name, item_type, name, code, description,
+        unit, recurrence, quantity, unit_price, discount_percent, external_id, external_source, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       RETURNING *`,
+      [
+        org.organization_id, req.params.id, item.id, item.category_name, item.type, item.name, item.code,
+        item.description, item.unit, item.recurrence, quantity, unitPrice, discountPercent,
+        item.external_id, item.external_source, req.userId,
+      ]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error('Error adding deal item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/deals/:id/items/:itemId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const quantity = Number(req.body.quantity);
+    const unitPrice = Number(req.body.unit_price);
+    const discountPercent = Number(req.body.discount_percent || 0);
+    if (!Number.isFinite(quantity) || !Number.isFinite(unitPrice)) {
+      return res.status(400).json({ error: 'Invalid quantity or price' });
+    }
+
+    const result = await query(
+      `UPDATE crm_deal_items
+       SET quantity = $1, unit_price = $2, discount_percent = $3
+       WHERE id = $4 AND deal_id = $5 AND organization_id = $6
+       RETURNING *`,
+      [quantity, unitPrice, discountPercent, req.params.itemId, req.params.id, org.organization_id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Deal item not found' });
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error updating deal item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/deals/:id/items/:itemId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      'DELETE FROM crm_deal_items WHERE id = $1 AND deal_id = $2 AND organization_id = $3 RETURNING id',
+      [req.params.itemId, req.params.id, org.organization_id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Deal item not found' });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting deal item:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// PROPOSAL TEMPLATE
+// ============================================
+
+router.get('/proposal-template', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query('SELECT * FROM crm_proposal_templates WHERE organization_id = $1', [org.organization_id]);
+    res.json(result.rows[0] || null);
+  } catch (error) {
+    if (error.code === '42P01') return res.json(null);
+    console.error('Error fetching proposal template:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/proposal-template', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const clean = (value) => value == null ? null : String(value).trim() || null;
+    const result = await query(
+      `INSERT INTO crm_proposal_templates
+       (organization_id, logo_url, header_text, description, footer_text, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (organization_id) DO UPDATE SET
+         logo_url = EXCLUDED.logo_url,
+         header_text = EXCLUDED.header_text,
+         description = EXCLUDED.description,
+         footer_text = EXCLUDED.footer_text,
+         updated_at = NOW()
+       RETURNING *`,
+      [org.organization_id, clean(req.body.logo_url), clean(req.body.header_text), clean(req.body.description), clean(req.body.footer_text), req.userId]
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error saving proposal template:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// PROPOSALS
+// ============================================
+
+function serializeProposal(proposal, items) {
+  return { ...proposal, items };
+}
+
+router.get('/deals/:id/proposals', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT * FROM crm_proposals
+       WHERE deal_id = $1 AND organization_id = $2
+       ORDER BY created_at DESC`,
+      [req.params.id, org.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching proposals:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/deals/:id/proposals/:proposalId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const proposal = await getProposalBase(org.organization_id, req.params.proposalId);
+    if (!proposal || proposal.deal_id !== req.params.id) return res.status(404).json({ error: 'Proposal not found' });
+    const items = await query('SELECT * FROM crm_proposal_items WHERE proposal_id = $1 ORDER BY position ASC', [req.params.proposalId]);
+    res.json(serializeProposal(proposal, items.rows));
+  } catch (error) {
+    console.error('Error fetching proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/deals/:id/proposals', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const deal = await query('SELECT * FROM crm_deals WHERE id = $1 AND organization_id = $2', [req.params.id, org.organization_id]);
+    if (!deal.rows[0]) return res.status(404).json({ error: 'Deal not found' });
+
+    const contactResult = await query(
+      `SELECT cnt.name, cnt.phone, cnt.email
+       FROM crm_deal_contacts dc
+       JOIN contacts cnt ON cnt.id = dc.contact_id
+       WHERE dc.deal_id = $1
+       ORDER BY dc.is_primary DESC, dc.created_at ASC
+       LIMIT 1`,
+      [req.params.id]
+    );
+    const contact = contactResult.rows[0];
+
+    const title = String(req.body.title || `Proposta - ${deal.rows[0].title}`).trim();
+    const validityDays = Number(req.body.validity_days || 15);
+    const globalDiscount = Number(req.body.discount_percent || 0);
+    const subtotal = 0;
+    const discountAmount = 0;
+    const total = 0;
+    const { randomUUID } = await import('node:crypto');
+    const templateResult = await query('SELECT * FROM crm_proposal_templates WHERE organization_id = $1', [org.organization_id]);
+    const template = templateResult.rows[0];
+
+    const result = await query(
+      `INSERT INTO crm_proposals
+       (organization_id, deal_id, number, title, template_logo_url, template_header_text, template_description, template_footer_text,
+        customer_name, customer_document, customer_email, customer_phone,
+        notes, payment_terms, validity_days, discount_percent, subtotal, discount_amount, total, public_token, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+       RETURNING *`,
+      [
+        org.organization_id, req.params.id,
+        `PROP-${new Date().getFullYear()}-${Date.now().toString().slice(-6)}`,
+        title,
+        template?.logo_url || null,
+        template?.header_text || null,
+        template?.description || null,
+        template?.footer_text || null,
+        req.body.customer_name || contact?.name || deal.rows[0].title || null,
+        req.body.customer_document || null,
+        req.body.customer_email || contact?.email || null,
+        req.body.customer_phone || contact?.phone || null,
+        req.body.notes || null,
+        req.body.payment_terms || null,
+        validityDays,
+        globalDiscount,
+        subtotal,
+        discountAmount,
+        total,
+        randomUUID(),
+        req.userId,
+      ]
+    );
+    const proposal = result.rows[0];
+    res.status(201).json(serializeProposal(proposal, []));
+  } catch (error) {
+    console.error('Error creating proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/deals/:id/proposals/:proposalId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const existing = await query('SELECT * FROM crm_proposals WHERE id = $1 AND deal_id = $2 AND organization_id = $3', [req.params.proposalId, req.params.id, org.organization_id]);
+    if (!existing.rows[0]) return res.status(404).json({ error: 'Proposal not found' });
+    if (existing.rows[0].status !== 'draft') return res.status(400).json({ error: 'Only draft proposals can be edited' });
+
+    const result = await query(
+      `UPDATE crm_proposals
+       SET title = $1, customer_name = $2, customer_document = $3, customer_email = $4, customer_phone = $5,
+           notes = $6, payment_terms = $7, payment_method = $8, validity_days = $9, discount_percent = $10, updated_at = NOW()
+       WHERE id = $11 AND organization_id = $12
+       RETURNING *`,
+      [
+        req.body.title || existing.rows[0].title,
+        req.body.customer_name || null,
+        req.body.customer_document || null,
+        req.body.customer_email || null,
+        req.body.customer_phone || null,
+        req.body.notes || null,
+        req.body.payment_terms || null,
+        req.body.payment_method || null,
+        Number(req.body.validity_days || existing.rows[0].validity_days),
+        Number(req.body.discount_percent || 0),
+        req.params.proposalId,
+        org.organization_id,
+      ]
+    );
+
+    let items = (await query('SELECT * FROM crm_proposal_items WHERE proposal_id = $1 ORDER BY position ASC', [req.params.proposalId])).rows;
+    if (Array.isArray(req.body.items)) {
+      await replaceProposalItems(req.params.proposalId, req.body.items);
+      items = (await query('SELECT * FROM crm_proposal_items WHERE proposal_id = $1 ORDER BY position ASC', [req.params.proposalId])).rows;
+    }
+    const subtotal = items.reduce((sum, item) => sum + Number(item.total || 0), 0);
+    const discountAmount = Math.round(subtotal * (Number(result.rows[0].discount_percent || 0) / 100) * 100) / 100;
+    const total = Math.round((subtotal - discountAmount) * 100) / 100;
+    const totals = await query('UPDATE crm_proposals SET subtotal = $1, discount_amount = $2, total = $3 WHERE id = $4 RETURNING *', [subtotal, discountAmount, total, req.params.proposalId]);
+    res.json(serializeProposal(totals.rows[0], items));
+  } catch (error) {
+    console.error('Error updating proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/deals/:id/proposals/:proposalId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const existing = await query('SELECT status FROM crm_proposals WHERE id = $1 AND deal_id = $2 AND organization_id = $3', [req.params.proposalId, req.params.id, org.organization_id]);
+    if (!existing.rows[0]) return res.status(404).json({ error: 'Proposal not found' });
+    if (existing.rows[0].status !== 'draft' && !canManage(org.role)) return res.status(403).json({ error: 'Not authorized' });
+    const result = await query(
+      'DELETE FROM crm_proposals WHERE id = $1 AND deal_id = $2 AND organization_id = $3 RETURNING id',
+      [req.params.proposalId, req.params.id, org.organization_id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Proposal not found' });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/deals/:id/proposals/:proposalId/send', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const requiresSignature = req.body.requires_signature === true;
+    const result = await query(
+      `UPDATE crm_proposals
+       SET status = 'sent', sent_at = COALESCE(sent_at, NOW()), updated_at = NOW(),
+           requires_signature = $4
+       WHERE id = $1 AND deal_id = $2 AND organization_id = $3 RETURNING *`,
+      [req.params.proposalId, req.params.id, org.organization_id, requiresSignature]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Proposal not found' });
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error sending proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+publicRouter.get('/:token', async (req, res) => {
+  try {
+    const proposal = await query(
+      `SELECT p.*, d.title AS deal_title, d.company_id, c.name AS company_name
+       FROM crm_proposals p
+       JOIN crm_deals d ON d.id = p.deal_id
+       LEFT JOIN crm_companies c ON c.id = d.company_id
+       WHERE p.public_token = $1`,
+      [req.params.token]
+    ).then((result) => result.rows[0]);
+    if (!proposal) return res.status(404).json({ error: 'Proposta indisponível' });
+    await query('UPDATE crm_proposals SET opened_at = COALESCE(opened_at, NOW()), opened_count = COALESCE(opened_count, 0) + 1 WHERE id = $1', [proposal.id]);
+    const items = await query('SELECT * FROM crm_proposal_items WHERE proposal_id = $1 ORDER BY position ASC', [proposal.id]);
+    res.json(serializeProposal(proposal, items.rows));
+  } catch (error) {
+    console.error('Error fetching public proposal:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+publicRouter.post('/:token/decision', async (req, res) => {
+  try {
+    const decision = req.body.decision === 'approve' ? 'approved' : req.body.decision === 'reject' ? 'rejected' : null;
+    if (!decision) return res.status(400).json({ error: 'Invalid decision' });
+    const signatureImage = typeof req.body.signature_image === 'string' ? req.body.signature_image : null;
+    const tokenResult = await query('SELECT * FROM crm_proposals WHERE public_token = $1', [req.params.token]);
+    const proposal = tokenResult.rows[0];
+    if (!proposal) return res.status(404).json({ error: 'Proposta indisponível' });
+    if (proposal.decided_at) return res.status(400).json({ error: 'Proposta já respondida' });
+    if (proposal.requires_signature && decision === 'approve' && !signatureImage) {
+      return res.status(400).json({ error: 'Assinatura digital é obrigatória para aprovar esta proposta' });
+    }
+
+    const result = await query(
+      `UPDATE crm_proposals
+       SET status = $1, decided_at = NOW(), decision_notes = $2, updated_at = NOW(),
+           signature_image = $4, signed_at = CASE WHEN $4 IS NOT NULL THEN NOW() ELSE NULL END
+       WHERE id = $3 AND decided_at IS NULL
+       RETURNING *`,
+      [decision, req.body.notes || null, proposal.id, signatureImage]
+    );
+    if (!result.rows[0]) return res.status(400).json({ error: 'Proposta já respondida' });
+    if (decision === 'approved') {
+      await query('UPDATE crm_deals SET value = $1, last_activity_at = NOW() WHERE id = $2', [proposal.total, proposal.deal_id]);
+    }
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Error recording proposal decision:', error);
     res.status(500).json({ error: error.message });
   }
 });

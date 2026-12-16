@@ -1,7 +1,12 @@
 import { query } from './db.js';
 import * as whatsappProvider from './lib/whatsapp-provider.js';
 import nodemailer from 'nodemailer';
+import { sendCrmTemplate } from './lib/crm-welcome-message.js';
 import { log, logError } from './logger.js';
+import {
+  beforeProspectStep, afterProspectStepSent, finishProspectCadence, handleProspectSendFailure,
+  nextCadenceTime, adjustToBusinessWindow, FINAL_WAIT_DAYS, cadenceClock,
+} from './lib/prospect-cadence.js';
 
 /**
  * Nurturing Sequence Scheduler
@@ -48,6 +53,35 @@ async function hasTables(tableNames) {
 
 // Send WhatsApp message
 async function sendWhatsAppStep(enrollment, step, connection) {
+  // Número da API oficial (Meta): fora da janela de 24h só sai template aprovado
+  if (whatsappProvider.detectProvider(connection) === 'meta') {
+    if (!step.meta_template?.name) {
+      return { success: false, error: 'Número da API oficial (Meta) só envia template aprovado: escolha um template nesta mensagem da sequência' };
+    }
+    const name = enrollment.contact_name || '';
+    const vars = {
+      ...(enrollment.variables || {}),
+      nome: name,
+      primeiro_nome: name.trim().split(/\s+/)[0] || '',
+      telefone: enrollment.contact_phone || '',
+      email: enrollment.contact_email || '',
+      empresa: enrollment.variables?.empresa || '',
+    };
+    try {
+      const { metaMessageId, readable } = await sendCrmTemplate({
+        connection,
+        phone: enrollment.contact_phone,
+        template: step.meta_template,
+        vars,
+        contact: { name, phone: enrollment.contact_phone, email: enrollment.contact_email },
+        company: vars.empresa,
+      });
+      return { success: true, messageId: metaMessageId, sentText: readable };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
   const content = replaceVariables(step.whatsapp_content, {
     ...enrollment.variables,
     nome: enrollment.contact_name,
@@ -125,15 +159,22 @@ async function getSmtpConfig(organizationId) {
 // Get WhatsApp connection for organization
 async function getWhatsAppConnection(organizationId) {
   const result = await query(
-    `SELECT 
-       id, provider, api_url, api_key, instance_name, 
-       instance_id, wapi_token, status
+    `SELECT *
      FROM connections
      WHERE organization_id = $1 
        AND (status = 'connected' OR (instance_id IS NOT NULL AND wapi_token IS NOT NULL))
      ORDER BY created_at DESC
      LIMIT 1`,
     [organizationId]
+  );
+  return result.rows[0] || null;
+}
+
+// Conexão escolhida ao colocar o contato na cadência
+async function getConnectionById(organizationId, connectionId) {
+  const result = await query(
+    `SELECT * FROM connections WHERE id = $1 AND organization_id = $2`,
+    [connectionId, organizationId]
   );
   return result.rows[0] || null;
 }
@@ -210,8 +251,18 @@ export async function executeNurturingSteps() {
       stats.processed++;
 
       try {
+        // Cadência da carteira: para se respondeu, respeita o horário comercial
+        const isProspect = !!enrollment.prospect_id;
+        if (isProspect) {
+          const pre = await beforeProspectStep(enrollment);
+          if (!pre.proceed) {
+            stats.skipped++;
+            continue;
+          }
+        }
+
         // Check if contact has replied (should we pause?)
-        if (enrollment.pause_on_reply) {
+        if (enrollment.pause_on_reply && !isProspect) {
           const replied = await hasContactReplied(
             enrollment.id,
             enrollment.conversation_id,
@@ -276,6 +327,8 @@ export async function executeNurturingSteps() {
             [enrollment.sequence_id]
           );
 
+          if (isProspect) await finishProspectCadence(enrollment, enrollment.sequence_name);
+
           stats.completed++;
           log('info', 'nurturing.enrollment.completed', { enrollment_id: enrollment.id });
           continue;
@@ -284,7 +337,7 @@ export async function executeNurturingSteps() {
         const step = stepResult.rows[0];
 
         // Check skip_if_replied for this specific step
-        if (step.skip_if_replied && enrollment.conversation_id) {
+        if (step.skip_if_replied && enrollment.conversation_id && !isProspect) {
           const replied = await hasContactReplied(
             enrollment.id,
             enrollment.conversation_id,
@@ -345,7 +398,9 @@ export async function executeNurturingSteps() {
           if (!enrollment.contact_phone) {
             sendResult = { success: false, error: 'No phone number' };
           } else {
-            const connection = await getWhatsAppConnection(enrollment.organization_id);
+            const connection = enrollment.connection_id
+              ? await getConnectionById(enrollment.organization_id, enrollment.connection_id)
+              : await getWhatsAppConnection(enrollment.organization_id);
             if (!connection) {
               sendResult = { success: false, error: 'No active WhatsApp connection' };
             } else {
@@ -395,6 +450,13 @@ export async function executeNurturingSteps() {
             [step.id]
           );
 
+          if (isProspect) {
+            const sentText = sendResult.sentText || (step.channel === 'whatsapp'
+              ? replaceVariables(step.whatsapp_content, { ...enrollment.variables, nome: enrollment.contact_name, telefone: enrollment.contact_phone, email: enrollment.contact_email })
+              : step.email_subject);
+            await afterProspectStepSent(enrollment, step, enrollment.sequence_name, sentText);
+          }
+
           // Calculate next step time
           const nextStep = await query(
             `SELECT * FROM nurturing_sequence_steps
@@ -402,7 +464,15 @@ export async function executeNurturingSteps() {
             [enrollment.sequence_id, nextStepNum + 1]
           );
 
-          if (nextStep.rows.length === 0) {
+          if (nextStep.rows.length === 0 && isProspect) {
+            // Última mensagem: espera alguns dias pela resposta antes de marcar "Sem resposta"
+            await query(
+              `UPDATE nurturing_enrollments
+               SET current_step = $1, next_step_at = $2, last_activity_at = NOW(), updated_at = NOW()
+               WHERE id = $3`,
+              [nextStepNum, adjustToBusinessWindow(new Date(cadenceClock.now().getTime() + FINAL_WAIT_DAYS * 86400e3)), enrollment.id]
+            );
+          } else if (nextStep.rows.length === 0) {
             // Last step executed - mark as completed
             await query(
               `UPDATE nurturing_enrollments
@@ -422,7 +492,9 @@ export async function executeNurturingSteps() {
             stats.completed++;
           } else {
             // Schedule next step
-            const nextTime = calculateNextStepTime(nextStep.rows[0].delay_value, nextStep.rows[0].delay_unit);
+            const nextTime = isProspect
+              ? nextCadenceTime(nextStep.rows[0].delay_value, nextStep.rows[0].delay_unit)
+              : calculateNextStepTime(nextStep.rows[0].delay_value, nextStep.rows[0].delay_unit);
             await query(
               `UPDATE nurturing_enrollments
                SET current_step = $1, next_step_at = $2, last_activity_at = NOW(), updated_at = NOW()
@@ -445,15 +517,19 @@ export async function executeNurturingSteps() {
             error: sendResult.error
           });
 
-          // Don't block progression on failure - schedule retry or move to next
-          // For now, we'll retry the same step after 1 hour
-          const retryTime = new Date(Date.now() + 60 * 60 * 1000);
-          await query(
-            `UPDATE nurturing_enrollments
-             SET next_step_at = $1, updated_at = NOW()
-             WHERE id = $2`,
-            [retryTime, enrollment.id]
-          );
+          if (isProspect) {
+            await handleProspectSendFailure(enrollment, sendResult.error);
+          } else {
+            // Don't block progression on failure - schedule retry or move to next
+            // For now, we'll retry the same step after 1 hour
+            const retryTime = new Date(Date.now() + 60 * 60 * 1000);
+            await query(
+              `UPDATE nurturing_enrollments
+               SET next_step_at = $1, updated_at = NOW()
+               WHERE id = $2`,
+              [retryTime, enrollment.id]
+            );
+          }
         }
 
         // Small delay between executions to avoid rate limiting

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { cleanAIKey, getOrganizationAIConfig } from '../lib/ai-config.js';
 
 const router = Router();
 router.use(authenticate);
@@ -136,7 +137,16 @@ router.get('/:id([0-9a-fA-F-]{36})/connections', async (req, res) => {
     }
     
     const result = await query(
-      `SELECT id, name, phone_number, status, provider 
+      `SELECT id, name, phone_number, status, instance_id, instance_name, show_groups,
+              CASE
+                WHEN provider = 'meta' THEN 'meta'
+                WHEN provider = 'uazapi' OR uazapi_url IS NOT NULL OR uazapi_token IS NOT NULL THEN 'uazapi'
+                WHEN provider = 'wapi' THEN 'wapi'
+                WHEN instance_id IS NOT NULL THEN 'wapi'
+                WHEN provider IS NOT NULL THEN provider
+                ELSE 'evolution'
+              END as provider,
+              meta_phone_number_id, meta_waba_id, meta_token, meta_webhook_verify_token
        FROM connections 
        WHERE organization_id = $1 
        ORDER BY name`,
@@ -287,6 +297,7 @@ router.get('/:id([0-9a-fA-F-]{36})/modules', async (req, res) => {
       chat: true,
       crm: true,
       rh: true,
+      supervisor: false,
     };
     
     res.json(result.rows[0].modules_enabled || defaultModules);
@@ -330,9 +341,12 @@ router.get('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
 
     // Tentar buscar conexões atribuídas (não falha se tabela não existir)
     let connectionAssignments = {};
+    let defaultConnections = {};
     try {
       const connResult = await query(
-        `SELECT cm.user_id, json_agg(json_build_object('id', c.id, 'name', c.name)) as connections
+        `SELECT cm.user_id,
+                json_agg(json_build_object('id', c.id, 'name', c.name, 'is_default', cm.is_default)) as connections,
+                MAX(CASE WHEN cm.is_default THEN c.id::text END) as default_connection_id
          FROM connection_members cm
          JOIN connections c ON c.id = cm.connection_id
          WHERE c.organization_id = $1
@@ -341,6 +355,10 @@ router.get('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
       );
       connectionAssignments = connResult.rows.reduce((acc, row) => {
         acc[row.user_id] = row.connections;
+        return acc;
+      }, {});
+      defaultConnections = connResult.rows.reduce((acc, row) => {
+        acc[row.user_id] = row.default_connection_id;
         return acc;
       }, {});
     } catch (e) {
@@ -370,6 +388,7 @@ router.get('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
     const members = result.rows.map(member => ({
       ...member,
       assigned_connections: connectionAssignments[member.user_id] || [],
+      default_connection_id: defaultConnections[member.user_id] || null,
       assigned_departments: departmentAssignments[member.user_id] || []
     }));
 
@@ -377,6 +396,48 @@ router.get('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
   } catch (error) {
     console.error('List members error:', error);
     res.status(500).json({ error: 'Erro ao listar membros', details: error.message });
+  }
+});
+
+// Get single member of organization
+router.get('/:id([0-9a-fA-F-]{36})/members/:userId([0-9a-fA-F-]{36})', async (req, res) => {
+  try {
+    const { id, userId } = req.params;
+
+    // Check if user is member
+    const memberCheck = await query(
+      `SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2`,
+      [id, req.userId]
+    );
+    
+    if (memberCheck.rows.length === 0) {
+      return res.status(403).json({ error: 'Acesso negado' });
+    }
+
+    const result = await query(
+      `SELECT 
+        om.*, 
+        u.name, 
+        u.email,
+        u.whatsapp_phone,
+        COALESCE(om.is_active, true) as is_active,
+        pt.name as template_name,
+        pt.color as template_color
+       FROM organization_members om
+       JOIN users u ON u.id = om.user_id
+       LEFT JOIN permission_templates pt ON pt.id = om.permission_template_id
+       WHERE om.organization_id = $1 AND om.user_id = $2`,
+      [id, userId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Membro não encontrado' });
+    }
+
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Get member error:', error);
+    res.status(500).json({ error: 'Erro ao buscar membro', details: error.message });
   }
 });
 
@@ -457,10 +518,10 @@ router.post('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
       // Add new connection assignments
       for (const connId of connection_ids) {
         await query(
-          `INSERT INTO connection_members (connection_id, user_id, can_view, can_send, can_manage)
-           VALUES ($1, $2, true, true, false)
+          `INSERT INTO connection_members (connection_id, user_id, can_view, can_send, can_manage, is_default)
+           VALUES ($1, $2, true, true, false, $3)
            ON CONFLICT (connection_id, user_id) DO NOTHING`,
-          [connId, userId]
+          [connId, userId, req.body.default_connection_id === connId]
         );
       }
     }
@@ -480,10 +541,10 @@ router.post('/:id([0-9a-fA-F-]{36})/members', async (req, res) => {
 });
 
 // Update member's role, connection and department assignments
-router.patch('/:id/members/:userId', async (req, res) => {
+router.patch('/:id([0-9a-fA-F-]{36})/members/:userId([0-9a-fA-F-]{36})', async (req, res) => {
   try {
     const { id, userId } = req.params;
-    const { role, connection_ids, department_ids, is_active } = req.body;
+    const { role, connection_ids, department_ids, is_active, permission_template_id } = req.body;
 
     // Check if user is admin/owner
     const memberCheck = await query(
@@ -511,6 +572,14 @@ router.patch('/:id/members/:userId', async (req, res) => {
       await query(
         `UPDATE organization_members SET role = $1 WHERE organization_id = $2 AND user_id = $3`,
         [role, id, userId]
+      );
+    }
+
+    // Update permission template if provided
+    if (permission_template_id !== undefined) {
+      await query(
+        `UPDATE organization_members SET permission_template_id = $1 WHERE organization_id = $2 AND user_id = $3`,
+        [permission_template_id || null, id, userId]
       );
     }
 
@@ -546,10 +615,10 @@ router.patch('/:id/members/:userId', async (req, res) => {
         // Add new assignments
         for (const connId of connection_ids) {
           await query(
-            `INSERT INTO connection_members (connection_id, user_id, can_view, can_send, can_manage)
-             VALUES ($1, $2, true, true, false)
+            `INSERT INTO connection_members (connection_id, user_id, can_view, can_send, can_manage, is_default)
+             VALUES ($1, $2, true, true, false, $3)
              ON CONFLICT (connection_id, user_id) DO NOTHING`,
-            [connId, userId]
+            [connId, userId, req.body.default_connection_id === connId]
           );
         }
       } catch (e) {
@@ -740,10 +809,20 @@ router.get('/ai-config', async (req, res) => {
     }
 
     const org = orgResult.rows[0];
+    const resolvedConfig = await getOrganizationAIConfig(org.id, org.ai_provider, org.ai_model).catch(() => null);
+    if (resolvedConfig?.apiKey) {
+      return res.json({
+        ai_provider: resolvedConfig.provider || 'none',
+        ai_model: resolvedConfig.model || '',
+        ai_api_key: '••••••••' + resolvedConfig.apiKey.slice(-4),
+      });
+    }
+
+    const orgKey = cleanAIKey(org.ai_api_key);
     res.json({
       ai_provider: org.ai_provider || 'none',
       ai_model: org.ai_model || '',
-      ai_api_key: org.ai_api_key ? '••••••••' + org.ai_api_key.slice(-4) : '',
+      ai_api_key: orgKey ? '••••••••' + orgKey.slice(-4) : '',
     });
   } catch (error) {
     // If columns don't exist, return defaults instead of error
@@ -785,9 +864,13 @@ router.put('/ai-config', async (req, res) => {
 
     // Determine the actual API key to save
     // If the key is masked (starts with ••), keep the existing one
-    let actualApiKey = ai_api_key;
+    let actualApiKey = cleanAIKey(ai_api_key);
     if (ai_api_key && ai_api_key.startsWith('••')) {
-      actualApiKey = existingKey;
+      actualApiKey = cleanAIKey(existingKey);
+      if (!actualApiKey) {
+        const fallbackConfig = await getOrganizationAIConfig(orgId, ai_provider, ai_model).catch(() => null);
+        actualApiKey = fallbackConfig?.apiKey || null;
+      }
     }
 
     await query(
@@ -815,31 +898,42 @@ router.post('/ai-config/test', async (req, res) => {
   try {
     const { ai_provider, ai_model, ai_api_key } = req.body;
 
-    if (!ai_provider || ai_provider === 'none' || !ai_api_key) {
-      return res.status(400).json({ error: 'Provedor e API Key são obrigatórios' });
+    const orgResult = await query(
+      `SELECT o.id, o.ai_api_key
+       FROM organizations o
+       JOIN organization_members om ON om.organization_id = o.id
+       WHERE om.user_id = $1
+       ORDER BY om.created_at
+       LIMIT 1`,
+      [req.userId]
+    );
+
+    if (orgResult.rows.length === 0) {
+      return res.status(400).json({ error: 'Organização não encontrada' });
     }
 
-    // If key is masked, get the real one from DB
-    let actualApiKey = ai_api_key;
-    if (ai_api_key.startsWith('••')) {
-      const orgResult = await query(
-        `SELECT o.ai_api_key
-         FROM organizations o
-         JOIN organization_members om ON om.organization_id = o.id
-         WHERE om.user_id = $1
-         ORDER BY om.created_at
-         LIMIT 1`,
-        [req.userId]
-      );
-      if (orgResult.rows.length === 0 || !orgResult.rows[0].ai_api_key) {
-        return res.status(400).json({ error: 'API Key não encontrada' });
-      }
-      actualApiKey = orgResult.rows[0].ai_api_key;
+    let actualApiKey = cleanAIKey(ai_api_key);
+    const fallbackConfig = await getOrganizationAIConfig(orgResult.rows[0].id, ai_provider, ai_model).catch(() => null);
+
+    // If key is masked, empty, placeholder, or absent, get the real key from DB/legacy org config.
+    if (!actualApiKey) {
+      actualApiKey = fallbackConfig?.apiKey || cleanAIKey(orgResult.rows[0].ai_api_key);
+    }
+
+    const resolvedProvider = (ai_provider && ai_provider !== 'none') ? ai_provider : fallbackConfig?.provider;
+    const resolvedModel = ai_model || fallbackConfig?.model;
+
+    if (!resolvedProvider || resolvedProvider === 'none') {
+      return res.status(400).json({ error: 'Provedor de IA não configurado' });
+    }
+
+    if (!actualApiKey) {
+      return res.status(400).json({ error: 'API Key válida não encontrada. Informe a chave novamente.' });
     }
 
     // Test the connection based on provider
     let testResponse;
-    if (ai_provider === 'openai') {
+    if (resolvedProvider === 'openai') {
       testResponse = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -847,13 +941,13 @@ router.post('/ai-config/test', async (req, res) => {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: ai_model || 'gpt-4o-mini',
+          model: resolvedModel || 'gpt-4o-mini',
           messages: [{ role: 'user', content: 'Diga apenas "OK"' }],
           max_tokens: 5,
         }),
       });
-    } else if (ai_provider === 'gemini') {
-      const geminiModel = ai_model || 'gemini-1.5-flash';
+    } else if (resolvedProvider === 'gemini') {
+      const geminiModel = resolvedModel || 'gemini-1.5-flash';
       testResponse = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${actualApiKey}`,
         {
@@ -865,17 +959,17 @@ router.post('/ai-config/test', async (req, res) => {
           }),
         }
       );
-    } else if (ai_provider === 'openrouter') {
+    } else if (resolvedProvider === 'openrouter') {
       testResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${actualApiKey}`,
           'Content-Type': 'application/json',
-          'HTTP-Referer': process.env.APP_URL || 'https://gleego.app',
-          'X-Title': 'Glee-go Whats',
+          'HTTP-Referer': process.env.APP_URL || 'http://localhost',
+          'X-Title': 'Anatriello',
         },
         body: JSON.stringify({
-          model: ai_model || 'openai/gpt-4o-mini',
+          model: resolvedModel || 'openai/gpt-4o-mini',
           messages: [{ role: 'user', content: 'Diga apenas "OK"' }],
           max_tokens: 5,
         }),
@@ -907,8 +1001,8 @@ router.post('/ai-config/test', async (req, res) => {
         .slice(0, 400);
 
       console.error('AI test failed:', {
-        provider: ai_provider,
-        model: ai_model,
+        provider: resolvedProvider,
+        model: resolvedModel,
         upstreamStatus,
         upstreamMessage,
       });
@@ -933,12 +1027,23 @@ router.post('/ai-config/test', async (req, res) => {
       return res.status(upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus : 400).json({
         error: friendly,
         details: upstreamMessage || undefined,
-        provider: ai_provider,
-        model: ai_model || undefined,
+        provider: resolvedProvider,
+        model: resolvedModel || undefined,
       });
     }
 
-    res.json({ success: true, message: 'Conexão testada com sucesso' });
+    // Se o teste passou, persiste a configuração validada na organização.
+    // Isso evita o caso em que a tela mostra "teste com sucesso", mas outros
+    // módulos (ex.: Workspace) não encontram a chave porque ela veio apenas do
+    // formulário atual ou de uma configuração legada.
+    await query(
+      `UPDATE organizations
+       SET ai_provider = $1, ai_model = $2, ai_api_key = $3, updated_at = NOW()
+       WHERE id = $4`,
+      [resolvedProvider, resolvedModel || null, actualApiKey, orgResult.rows[0].id]
+    );
+
+    res.json({ success: true, message: 'Conexão testada e salva com sucesso' });
   } catch (error) {
     console.error('Test AI config error:', error);
     // Migration resilience: missing columns
@@ -1077,7 +1182,7 @@ router.post('/:id([0-9a-fA-F-]{36})/permission-templates', async (req, res) => {
 });
 
 // Update permission template
-router.put('/:id([0-9a-fA-F-]{36})/permission-templates/:templateId', async (req, res) => {
+router.put('/:id([0-9a-fA-F-]{36})/permission-templates/:templateId([0-9a-fA-F-]{36})', async (req, res) => {
   try {
     const { id, templateId } = req.params;
     const { name, description, color, permissions } = req.body;
@@ -1108,7 +1213,7 @@ router.put('/:id([0-9a-fA-F-]{36})/permission-templates/:templateId', async (req
 });
 
 // Delete permission template
-router.delete('/:id([0-9a-fA-F-]{36})/permission-templates/:templateId', async (req, res) => {
+router.delete('/:id([0-9a-fA-F-]{36})/permission-templates/:templateId([0-9a-fA-F-]{36})', async (req, res) => {
   try {
     const { id, templateId } = req.params;
 
@@ -1233,4 +1338,131 @@ router.put('/:id([0-9a-fA-F-]{36})/app-links', async (req, res) => {
   }
 });
 
+
+// ========================================
+// Access Groups Endpoints
+// ========================================
+
+// List access groups for an organization
+router.get('/:id([0-9a-fA-F-]{36})/access-groups', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const memberCheck = await query(
+      `SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2`,
+      [id, req.userId]
+    );
+    if (memberCheck.rows.length === 0) return res.status(403).json({ error: 'Acesso negado' });
+
+    const result = await query(
+      `SELECT ag.*, 
+        (SELECT json_agg(u.id) FROM access_group_members agm JOIN users u ON u.id = agm.user_id WHERE agm.access_group_id = ag.id) as user_ids,
+        (SELECT json_agg(c.id) FROM access_group_connections agc JOIN connections c ON c.id = agc.connection_id WHERE agc.access_group_id = ag.id) as connection_ids
+       FROM access_groups ag
+       WHERE ag.organization_id = $1
+       ORDER BY ag.created_at DESC`,
+      [id]
+    );
+
+    res.json(result.rows);
+  } catch (error) {
+    console.error('List access groups error:', error);
+    res.status(500).json({ error: 'Erro ao listar grupos de acesso' });
+  }
+});
+
+// Create access group
+router.post('/:id([0-9a-fA-F-]{36})/access-groups', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, user_ids, connection_ids } = req.body;
+
+    const memberCheck = await query(
+      `SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')`,
+      [id, req.userId]
+    );
+    if (memberCheck.rows.length === 0) return res.status(403).json({ error: 'Apenas admins podem criar grupos de acesso' });
+
+    const result = await query(
+      `INSERT INTO access_groups (organization_id, name, description) VALUES ($1, $2, $3) RETURNING *`,
+      [id, name, description]
+    );
+    const group = result.rows[0];
+
+    if (user_ids && Array.isArray(user_ids)) {
+      for (const userId of user_ids) {
+        await query(`INSERT INTO access_group_members (access_group_id, user_id) VALUES ($1, $2)`, [group.id, userId]);
+      }
+    }
+
+    if (connection_ids && Array.isArray(connection_ids)) {
+      for (const connId of connection_ids) {
+        await query(`INSERT INTO access_group_connections (access_group_id, connection_id) VALUES ($1, $2)`, [group.id, connId]);
+      }
+    }
+
+    res.status(201).json(group);
+  } catch (error) {
+    console.error('Create access group error:', error);
+    res.status(500).json({ error: 'Erro ao criar grupo de acesso' });
+  }
+});
+
+// Update access group
+router.patch('/:id([0-9a-fA-F-]{36})/access-groups/:groupId([0-9a-fA-F-]{36})', async (req, res) => {
+  try {
+    const { id, groupId } = req.params;
+    const { name, description, user_ids, connection_ids } = req.body;
+
+    const memberCheck = await query(
+      `SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')`,
+      [id, req.userId]
+    );
+    if (memberCheck.rows.length === 0) return res.status(403).json({ error: 'Apenas admins podem editar grupos de acesso' });
+
+    await query(
+      `UPDATE access_groups SET name = COALESCE($1, name), description = COALESCE($2, description), updated_at = NOW() 
+       WHERE id = $3 AND organization_id = $4`,
+      [name, description, groupId, id]
+    );
+
+    if (user_ids !== undefined && Array.isArray(user_ids)) {
+      await query(`DELETE FROM access_group_members WHERE access_group_id = $1`, [groupId]);
+      for (const userId of user_ids) {
+        await query(`INSERT INTO access_group_members (access_group_id, user_id) VALUES ($1, $2)`, [groupId, userId]);
+      }
+    }
+
+    if (connection_ids !== undefined && Array.isArray(connection_ids)) {
+      await query(`DELETE FROM access_group_connections WHERE access_group_id = $1`, [groupId]);
+      for (const connId of connection_ids) {
+        await query(`INSERT INTO access_group_connections (access_group_id, connection_id) VALUES ($1, $2)`, [groupId, connId]);
+      }
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update access group error:', error);
+    res.status(500).json({ error: 'Erro ao atualizar grupo de acesso' });
+  }
+});
+
+// Delete access group
+router.delete('/:id([0-9a-fA-F-]{36})/access-groups/:groupId([0-9a-fA-F-]{36})', async (req, res) => {
+  try {
+    const { id, groupId } = req.params;
+    const memberCheck = await query(
+      `SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')`,
+      [id, req.userId]
+    );
+    if (memberCheck.rows.length === 0) return res.status(403).json({ error: 'Apenas admins podem excluir grupos de acesso' });
+
+    await query(`DELETE FROM access_groups WHERE id = $1 AND organization_id = $2`, [groupId, id]);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete access group error:', error);
+    res.status(500).json({ error: 'Erro ao excluir grupo de acesso' });
+  }
+});
+
 export default router;
+

@@ -4,8 +4,39 @@ import { query } from '../db.js';
 import { logInfo, logError, getRecentLogs } from '../logger.js';
 import { callAI, callAIWithTools } from '../lib/ai-caller.js';
 import { processKnowledgeSource, searchKnowledge } from '../lib/knowledge-processor.js';
+import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
+import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
 
 const router = Router();
+
+async function ensureAutoReplySchema() {
+  await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS agent_mode VARCHAR(20) DEFAULT 'standard'`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS ai_agent_autoreply_config (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      agent_id UUID NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      is_active BOOLEAN DEFAULT false,
+      paused_until TIMESTAMPTZ,
+      filter_mode VARCHAR(20) DEFAULT 'all',
+      included_tags TEXT[] DEFAULT '{}',
+      excluded_tags TEXT[] DEFAULT '{}',
+      included_contact_ids UUID[] DEFAULT '{}',
+      excluded_contact_ids UUID[] DEFAULT '{}',
+      included_groups TEXT[] DEFAULT '{}',
+      excluded_groups TEXT[] DEFAULT '{}',
+      schedule_enabled BOOLEAN DEFAULT false,
+      schedule_windows JSONB DEFAULT '[]'::jsonb,
+      response_template TEXT,
+      max_responses_per_contact INTEGER DEFAULT 1,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_ai_agent_autoreply_org ON ai_agent_autoreply_config(organization_id)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_ai_agent_autoreply_active ON ai_agent_autoreply_config(is_active) WHERE is_active = true`);
+  await query(`ALTER TABLE ai_agent_autoreply_config ADD COLUMN IF NOT EXISTS connection_ids UUID[] DEFAULT '{}'`);
+}
 
 // Helper to get user's organization and info
 async function getUserContext(userId) {
@@ -134,12 +165,19 @@ router.post('/', authenticate, async (req, res) => {
       lead_scoring_criteria = {},
       auto_create_deal_funnel_id,
       auto_create_deal_stage_id,
-      call_agent_config = {}
+      call_agent_config = {},
+      appbarber_api_key,
+      appbarber_establishment_code,
+      agent_mode = 'standard'
     } = req.body;
 
     if (!name) {
       return res.status(400).json({ error: 'Nome é obrigatório' });
     }
+
+    // Best-effort: ensure agent_mode column exists (older deploys)
+    try { await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS agent_mode VARCHAR(20) DEFAULT 'standard'`); } catch {}
+    try { await ensureAutoReplySchema(); } catch (e) { logError('ai_agents.ensure_autoreply_schema_on_create', e); }
 
      const result = await query(`
       INSERT INTO ai_agents (
@@ -152,16 +190,17 @@ router.post('/', authenticate, async (req, res) => {
         default_department_id, default_user_id,
         lead_scoring_criteria, auto_create_deal_funnel_id, auto_create_deal_stage_id,
         call_agent_config,
+        appbarber_api_key, appbarber_establishment_code,
         created_by
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
          $11, $12, $13, $14::agent_capability[], $15, $16, $17, $18::text[], $19,
-        $20, $21, $22, $23, $24, $25, $26
+        $20, $21, $22, $23, $24, $25, $26, $27, $28
       ) RETURNING *
     `, [
       userCtx.organization_id, name, description, avatar_url,
-      ai_provider, ai_model, ai_api_key,
-      system_prompt || 'Você é um assistente virtual prestativo e profissional.',
+      ai_provider, ai_model, cleanAIKey(ai_api_key) || null,
+       (system_prompt || 'Você é um assistente virtual prestativo e profissional.') + '\n\nREGRAS CRÍTICAS:\n1. NUNCA invente preços ou nomes de profissionais. Use APENAS as ferramentas appbarber_* para obter dados reais.\n2. Se não encontrar uma informação nas ferramentas, diga educadamente que não tem acesso a esse dado no momento.\n3. Sempre consulte a lista de profissionais com a ferramenta appbarber_professionals antes de sugerir um atendente.',
       JSON.stringify(personality_traits), language,
       temperature, max_tokens, context_window,
       capabilities, greeting_message, fallback_message, handoff_message,
@@ -169,8 +208,26 @@ router.post('/', authenticate, async (req, res) => {
       default_department_id || null, default_user_id || null,
       JSON.stringify(lead_scoring_criteria), auto_create_deal_funnel_id || null, auto_create_deal_stage_id || null,
       JSON.stringify(call_agent_config),
+      appbarber_api_key || null, appbarber_establishment_code || null,
       userCtx.id
     ]);
+
+    // Set agent_mode separately (avoids reshaping the big INSERT)
+    if (agent_mode && agent_mode !== 'standard') {
+      try {
+        await query(`UPDATE ai_agents SET agent_mode = $1 WHERE id = $2`, [agent_mode, result.rows[0].id]);
+        result.rows[0].agent_mode = agent_mode;
+
+        if (agent_mode === 'autoreply') {
+          await query(
+            `INSERT INTO ai_agent_autoreply_config (agent_id, organization_id, is_active, filter_mode, connection_ids)
+             VALUES ($1, $2, true, 'all', '{}'::uuid[])
+             ON CONFLICT (agent_id) DO NOTHING`,
+            [result.rows[0].id, userCtx.organization_id]
+          );
+        }
+      } catch (e) { logError('ai_agents.set_mode', e); }
+    }
 
     logInfo('ai_agents.created', { agentId: result.rows[0].id, userId: userCtx.id });
     res.status(201).json(result.rows[0]);
@@ -208,7 +265,9 @@ router.patch('/:id', authenticate, async (req, res) => {
       'default_department_id', 'default_user_id',
       'lead_scoring_criteria', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id',
       'call_agent_config',
-      'notify_external_enabled', 'notify_external_phone', 'notify_external_summary'
+      'notify_external_enabled', 'notify_external_phone', 'notify_external_summary',
+      'appbarber_api_key', 'appbarber_establishment_code',
+      'agent_mode'
     ];
 
     const updates = [];
@@ -227,6 +286,9 @@ router.patch('/:id', authenticate, async (req, res) => {
         // Convert empty strings to null for UUID foreign key fields
         if (['default_user_id', 'default_department_id', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id'].includes(field) && (value === '' || value === null)) {
           value = null;
+        }
+        if (field === 'ai_api_key') {
+          value = cleanAIKey(value) || null;
         }
         if (['personality_traits', 'lead_scoring_criteria', 'call_agent_config'].includes(field) && typeof value === 'object') {
           value = JSON.stringify(value);
@@ -247,6 +309,20 @@ router.patch('/:id', authenticate, async (req, res) => {
       WHERE id = $${paramIndex}
       RETURNING *
     `, values);
+
+    if (result.rows[0]?.agent_mode === 'autoreply') {
+      try {
+        await ensureAutoReplySchema();
+        await query(
+          `INSERT INTO ai_agent_autoreply_config (agent_id, organization_id, is_active, filter_mode, connection_ids)
+           VALUES ($1, $2, COALESCE($3, true), 'all', '{}'::uuid[])
+           ON CONFLICT (agent_id) DO NOTHING`,
+          [req.params.id, userCtx.organization_id, result.rows[0]?.is_active]
+        );
+      } catch (e) {
+        logError('ai_agents.ensure_autoreply_config', e, { agent_id: req.params.id });
+      }
+    }
 
     res.json(result.rows[0]);
   } catch (error) {
@@ -495,14 +571,9 @@ router.post('/:id/knowledge/search', authenticate, async (req, res) => {
     }
 
     const agent = agentResult.rows[0];
-    const provider = agent.ai_provider || agent.org_ai_provider || 'openai';
-    const apiKey = agent.ai_api_key || agent.org_ai_api_key;
+    const aiConfig = await getAgentAIConfig(agent, userCtx.organization_id);
 
-    if (!apiKey) {
-      return res.status(400).json({ error: 'Nenhuma API key configurada' });
-    }
-
-    const results = await searchKnowledge(req.params.id, searchQuery, { provider, apiKey }, top_k);
+    const results = await searchKnowledge(req.params.id, searchQuery, aiConfig, top_k);
     res.json({ results });
   } catch (error) {
     logError('ai_agents.knowledge_search_error', error);
@@ -550,12 +621,7 @@ router.post('/:id/consult', authenticate, async (req, res) => {
     }
 
     const agent = agentResult.rows[0];
-    const provider = agent.ai_provider || agent.org_ai_provider || 'openai';
-    const apiKey = agent.ai_api_key || agent.org_ai_api_key;
-
-    if (!apiKey) {
-      return res.status(400).json({ error: 'Nenhuma API key configurada para este agente' });
-    }
+    const aiConfig = await getAgentAIConfig(agent, userCtx.organization_id);
 
     // Build conversation context string
     const conversationContext = chatMessages
@@ -567,7 +633,7 @@ router.post('/:id/consult', authenticate, async (req, res) => {
     let knowledgeContext = '';
     if (custom_prompt) {
       try {
-        const knowledgeResults = await searchKnowledge(req.params.id, custom_prompt, { provider, apiKey }, 3);
+        const knowledgeResults = await searchKnowledge(req.params.id, custom_prompt, aiConfig, 3);
         if (knowledgeResults.length > 0) {
           knowledgeContext = '\n\n--- Base de Conhecimento ---\n' +
             knowledgeResults.map(r => r.content).join('\n---\n');
@@ -600,7 +666,7 @@ ${conversationContext}
     ];
 
     const result = await callAI(
-      { provider, model: agent.ai_model, apiKey },
+      aiConfig,
       aiMessages,
       { temperature: parseFloat(agent.temperature) || 0.7, maxTokens: parseInt(agent.max_tokens) || 1500 }
     );
@@ -783,36 +849,6 @@ router.get('/:id/stats', authenticate, async (req, res) => {
 });
 
 // ==================== PROCESSAR MENSAGEM (TEST & PRODUÇÃO) ====================
-
-/**
- * Get AI config for an agent (agent-specific key or org fallback)
- */
-async function getAgentAIConfig(agent, organizationId) {
-  if (agent.ai_api_key) {
-    return {
-      provider: agent.ai_provider,
-      model: agent.ai_model,
-      apiKey: agent.ai_api_key,
-    };
-  }
-
-  // Fallback to org AI config
-  const orgResult = await query(
-    `SELECT ai_provider, ai_model, ai_api_key FROM organizations WHERE id = $1`,
-    [organizationId]
-  );
-  const org = orgResult.rows[0];
-
-  if (!org || !org.ai_api_key || org.ai_provider === 'none') {
-    throw new Error('Nenhuma chave de API configurada. Configure uma API Key no agente ou nas configurações da organização.');
-  }
-
-  return {
-    provider: org.ai_provider || agent.ai_provider,
-    model: agent.ai_model || org.ai_model || (org.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-1.5-flash'),
-    apiKey: org.ai_api_key,
-  };
-}
 
 /**
  * Build the call_agent tool definition for OpenAI/Gemini
@@ -1494,9 +1530,528 @@ async function executeGenerateContent(args) {
   });
 }
 
-/**
- * Execute a consult to another specialist agent
- */
+// ==================== APPBARBER TOOLS ====================
+
+ function buildAppBarberServicesTool() {
+   return {
+     type: 'function',
+     function: {
+       name: 'appbarber_services',
+       description: 'Lista os serviços disponíveis para agendamento na barbearia/salão (ex: corte, barba, etc). Use para informar o cliente sobre opções, preços e durações.',
+       parameters: {
+         type: 'object',
+         properties: {
+           professional_code: { type: 'integer', description: 'Código do profissional para filtrar serviços (opcional)' },
+           service_code: { type: 'integer', description: 'Código de um serviço específico (opcional)' },
+         },
+         required: [],
+       },
+     },
+   };
+ }
+ 
+ function buildAppBarberProfessionalsTool() {
+   return {
+     type: 'function',
+     function: {
+       name: 'appbarber_professionals',
+       description: 'Lista todos os profissionais (barbeiros/atendentes) disponíveis no estabelecimento. Use para informar quem está disponível para atendimento.',
+       parameters: {
+         type: 'object',
+         properties: {},
+         required: [],
+       },
+     },
+   };
+ }
+ 
+function buildAppBarberAvailabilityTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_availability',
+      description: 'Consulta horários disponíveis para agendamento em uma data específica. Retorna profissionais e seus horários livres.',
+      parameters: {
+        type: 'object',
+        properties: {
+          start_date: { type: 'string', description: 'Data no formato YYYY-MM-DD' },
+          service_code: { type: 'integer', description: 'Código do serviço (opcional)' },
+          combo_code: { type: 'integer', description: 'Código do combo (opcional)' },
+        },
+        required: ['start_date'],
+      },
+    },
+  };
+}
+
+function buildAppBarberAppointmentTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_appointment',
+      description: 'Cria um agendamento. Requer nome, telefone, data/hora, profissional e serviço.',
+      parameters: {
+        type: 'object',
+        properties: {
+          customer_name: { type: 'string', description: 'Nome do cliente' },
+          customer_phone: { type: 'string', description: 'Telefone com DDD (ex: 5511999998888)' },
+          start_date: { type: 'string', description: 'Data e hora "YYYY-MM-DD HH:mm"' },
+          professional_code: { type: 'integer', description: 'Código do profissional' },
+          service_code: { type: 'integer', description: 'Código do serviço' },
+          duration: { type: 'integer', description: 'Duração em minutos' },
+          observation: { type: 'string', description: 'Observação (opcional)' },
+        },
+        required: ['customer_name', 'customer_phone', 'start_date', 'professional_code', 'service_code', 'duration'],
+      },
+    },
+  };
+}
+
+function buildAppBarberHistoryTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_history',
+      description: 'Consulta histórico de agendamentos num período (máx 31 dias).',
+      parameters: {
+        type: 'object',
+        properties: {
+          start_date: { type: 'string', description: 'Data inicial YYYY-MM-DD' },
+          end_date: { type: 'string', description: 'Data final YYYY-MM-DD' },
+          status_type: { type: 'integer', description: '1=Agendado, 2=Realizado, 3=Cancelado, 4=Bloqueado, 5=Ausente' },
+        },
+        required: ['start_date', 'end_date'],
+      },
+    },
+  };
+}
+
+function buildAppBarberPaymentTypesTool() {
+  return {
+    type: 'function',
+    function: {
+      name: 'appbarber_payment_types',
+      description: 'Lista os tipos de pagamento aceitos pelo estabelecimento (cache local, sem custo de API). Use SEMPRE esta ferramenta antes de informar formas de pagamento. NUNCA invente.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  };
+}
+
+function normalizeAppBarberMoney(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().replace(/\./g, '').replace(',', '.');
+    const parsed = parseFloat(normalized);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function extractAppBarberServices(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  return [];
+}
+
+function isAppBarberCloudflareBlock(response, rawText) {
+  const server = (response.headers.get('server') || '').toLowerCase();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const text = typeof rawText === 'string' ? rawText.toLowerCase() : '';
+  const looksLikeHtml = contentType.includes('text/html') || text.includes('<html') || text.includes('<!doctype html');
+  const looksLikeChallenge = text.includes('just a moment')
+    || text.includes('attention required')
+    || text.includes('cf-browser-verification')
+    || text.includes('challenge-platform')
+    || text.includes('cf-ray')
+    || text.includes('cloudflare');
+
+  return response.status === 403 && (
+    (server.includes('cloudflare') && looksLikeHtml)
+    || (looksLikeHtml && looksLikeChallenge)
+  );
+}
+
+function getAppBarberErrorMessage(response, payload, rawText) {
+  if (isAppBarberCloudflareBlock(response, rawText)) {
+    return 'A AppBarber bloqueou a conexão do servidor via Cloudflare.';
+  }
+
+  if (typeof payload?.message === 'string' && payload.message.trim()) return payload.message;
+  if (typeof payload?.error === 'string' && payload.error.trim()) return payload.error;
+  if (typeof payload?.detail === 'string' && payload.detail.trim()) return payload.detail;
+
+  if (typeof rawText === 'string' && rawText.trim()) {
+    return rawText.replace(/\s+/g, ' ').trim().slice(0, 220);
+  }
+
+  return `Status ${response.status}`;
+}
+
+async function readAppBarberResponse(response) {
+  const rawText = await response.text().catch(() => '');
+  let payload = null;
+
+  if (rawText) {
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      payload = null;
+    }
+  }
+
+  return { rawText, payload };
+}
+
+async function fetchAppBarberServicesFromApi({ apiKey, estCode, professionalCode, serviceCode }) {
+  const params = new URLSearchParams({
+    establishment_code: String(estCode),
+  });
+
+
+  if (professionalCode) params.set('professional_code', String(professionalCode));
+  if (serviceCode) params.set('service_code', String(serviceCode));
+
+  const response = await fetch(`https://api.appbarber.com/v1/services?${params.toString()}`, {
+    headers: {
+      Accept: 'application/json',
+      'X-API-Key': apiKey,
+      'User-Agent': 'curl/8.7.1',
+    },
+  });
+
+  const { rawText, payload } = await readAppBarberResponse(response);
+
+  if (!response.ok) {
+    const error = new Error(getAppBarberErrorMessage(response, payload, rawText));
+    error.status = response.status;
+    error.code = isAppBarberCloudflareBlock(response, rawText)
+      ? 'APPBARBER_CLOUDFLARE_BLOCK'
+      : 'APPBARBER_API_ERROR';
+    error.rawPreview = (rawText || '').slice(0, 300);
+    throw error;
+
+  }
+
+  return extractAppBarberServices(payload);
+}
+
+async function importAppBarberServices(agentId, organizationId, services) {
+  let imported = 0;
+
+  for (const service of services) {
+    if (!service?.service_code || !service?.service_description) continue;
+
+    await query(
+      `INSERT INTO appbarber_services (agent_id, organization_id, service_code, service_description, service_value, service_interval, synced_from_api)
+       VALUES ($1, $2, $3, $4, $5, $6, true)
+       ON CONFLICT (agent_id, service_code)
+       DO UPDATE SET service_description = $4, service_value = $5, service_interval = $6, synced_from_api = true, updated_at = NOW()`,
+      [
+        agentId,
+        organizationId,
+        service.service_code,
+        service.service_description,
+        normalizeAppBarberMoney(service.service_value),
+        parseInt(String(service.service_interval || 30), 10) || 30,
+      ]
+    );
+
+    imported++;
+  }
+
+  return imported;
+}
+
+function extractAppBarberArray(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  return [];
+}
+
+async function fetchAppBarberFromApi({ apiKey, estCode, endpoint, extraParams = {} }) {
+  // Some endpoints accept `type` (services, payment-types, history, professionals)
+  // but `/v1/professional-list` and `/v1/availability` do NOT accept it.
+  const noTypeEndpoints = ['/v1/professional-list', '/v1/availability', '/v1/services', '/v1/payment-types'];
+  const baseParams = { establishment_code: String(estCode) };
+  if (!noTypeEndpoints.includes(endpoint) && !endpoint.includes('list')) {
+    // If it's not one of the known endpoints, and doesn't look like a list, maybe type is needed?
+    // But honestly, it's safer to only add it if we know it's needed.
+    // For now, let's keep it only for unknown ones.
+  }
+
+  const params = new URLSearchParams({ ...baseParams, ...extraParams });
+  const url = `https://api.appbarber.com${endpoint}?${params.toString()}`;
+
+  const response = await fetch(url, {
+    headers: {
+      Accept: 'application/json',
+      'X-API-Key': apiKey,
+      'User-Agent': 'curl/8.7.1',
+    },
+  });
+
+  const { rawText, payload } = await readAppBarberResponse(response);
+
+  if (!response.ok) {
+    const error = new Error(getAppBarberErrorMessage(response, payload, rawText));
+    error.status = response.status;
+    error.code = isAppBarberCloudflareBlock(response, rawText)
+      ? 'APPBARBER_CLOUDFLARE_BLOCK'
+      : 'APPBARBER_API_ERROR';
+    error.rawPreview = (rawText || '').slice(0, 300);
+    throw error;
+  }
+
+  return extractAppBarberArray(payload);
+}
+
+async function importAppBarberProfessionals(agentId, organizationId, professionals) {
+  let imported = 0;
+  for (const p of professionals) {
+    if (!p?.employee_code || !(p?.employee_name || p?.employee_nickname)) continue;
+    await query(
+      `INSERT INTO appbarber_professionals (agent_id, organization_id, employee_code, employee_name, employee_nickname, synced_from_api)
+       VALUES ($1, $2, $3, $4, $5, true)
+       ON CONFLICT (agent_id, employee_code)
+       DO UPDATE SET employee_name = $4, employee_nickname = $5, synced_from_api = true, updated_at = NOW()`,
+      [
+        agentId,
+        organizationId,
+        parseInt(String(p.employee_code), 10),
+        String(p.employee_name || p.employee_nickname || '').slice(0, 255),
+        p.employee_nickname ? String(p.employee_nickname).slice(0, 255) : null,
+      ]
+    );
+    imported++;
+  }
+  return imported;
+}
+
+async function importAppBarberPaymentTypes(agentId, organizationId, paymentTypes) {
+  let imported = 0;
+  for (const pt of paymentTypes) {
+    const code = pt?.payment_code ?? pt?.payment_type_code ?? pt?.code ?? pt?.id;
+    const desc = pt?.payment_description ?? pt?.payment_type_description ?? pt?.description ?? pt?.name;
+    if (!code || !desc) continue;
+    await query(
+      `INSERT INTO appbarber_payment_types (agent_id, organization_id, payment_code, payment_description, synced_from_api)
+       VALUES ($1, $2, $3, $4, true)
+       ON CONFLICT (agent_id, payment_code)
+       DO UPDATE SET payment_description = $4, synced_from_api = true, updated_at = NOW()`,
+      [
+        agentId,
+        organizationId,
+        parseInt(String(code), 10),
+        String(desc).slice(0, 255),
+      ]
+    );
+    imported++;
+  }
+  return imported;
+}
+
+async function executeAppBarberTool(toolName, args, agent) {
+  try {
+    const startedAt = Date.now();
+    const apiKey = agent.appbarber_api_key;
+    const estCode = agent.appbarber_establishment_code;
+    logInfo('ai_agents.appbarber_tool_start', {
+      agentId: agent.id,
+      agentName: agent.name,
+      toolName,
+      args,
+    });
+    if (!apiKey || !estCode) return 'Credenciais AppBarber não configuradas.';
+
+    const baseUrl = 'https://api.appbarber.com';
+    const headers = {
+      Accept: 'application/json',
+      'X-API-Key': apiKey,
+      'Content-Type': 'application/json',
+      'User-Agent': 'curl/8.7.1',
+    };
+
+    switch (toolName) {
+       case 'appbarber_services': {
+         const params = [agent.id];
+         let sql = `SELECT service_code, service_description, service_value, service_interval
+                    FROM appbarber_services
+                    WHERE agent_id = $1 AND is_active = true`;
+
+         if (args.service_code) {
+           params.push(args.service_code);
+           sql += ` AND service_code = $${params.length}`;
+         }
+
+         sql += ' ORDER BY service_description';
+
+         const result = await query(sql, params);
+         if (result.rows.length === 0) {
+           return 'Nenhum serviço cadastrado na tabela local sincronizada. Peça ao administrador para sincronizar os serviços do AppBarber.';
+         }
+
+          const resultText = result.rows
+           .map(s => `• ${s.service_description} (código: ${s.service_code}) - R$ ${parseFloat(s.service_value).toFixed(2)} - ${s.service_interval} min`)
+           .join('\n');
+          logInfo('ai_agents.appbarber_tool_done', {
+            agentId: agent.id,
+            toolName,
+            source: 'tabela_local',
+            durationMs: Date.now() - startedAt,
+            resultPreview: resultText.substring(0, 500),
+          });
+          return resultText;
+       }
+       case 'appbarber_professionals': {
+         // Read from local synced table (same UX as services)
+         const result = await query(
+           `SELECT employee_code, employee_name, employee_nickname
+            FROM appbarber_professionals
+            WHERE agent_id = $1 AND is_active = true
+            ORDER BY employee_name`,
+           [agent.id]
+         );
+         if (result.rows.length === 0) {
+           return 'Nenhum profissional cadastrado na tabela local sincronizada. Peça ao administrador para sincronizar os profissionais do AppBarber.';
+         }
+         const resultText = result.rows
+           .map(p => `• ${p.employee_name || p.employee_nickname} (código: ${p.employee_code})`)
+           .join('\n');
+         logInfo('ai_agents.appbarber_tool_done', {
+           agentId: agent.id,
+           toolName,
+           source: 'tabela_local',
+           durationMs: Date.now() - startedAt,
+           resultPreview: resultText.substring(0, 500),
+         });
+         return resultText;
+        }
+        case 'appbarber_payment_types': {
+          const result = await query(
+            `SELECT payment_code, payment_description
+             FROM appbarber_payment_types
+             WHERE agent_id = $1 AND is_active = true
+             ORDER BY payment_description`,
+            [agent.id]
+          );
+          if (result.rows.length === 0) {
+            return 'Nenhum tipo de pagamento cadastrado na tabela local sincronizada. Peça ao administrador para sincronizar os tipos de pagamento do AppBarber.';
+          }
+          const resultText = result.rows
+            .map(p => `• ${p.payment_description} (código: ${p.payment_code})`)
+            .join('\n');
+          logInfo('ai_agents.appbarber_tool_done', {
+            agentId: agent.id,
+            toolName,
+            source: 'tabela_local',
+            durationMs: Date.now() - startedAt,
+            resultPreview: resultText.substring(0, 500),
+          });
+          return resultText;
+       }
+      case 'appbarber_availability': {
+        const buildAvailabilityParams = (includeServiceCode = true) => {
+          const params = new URLSearchParams({ establishment_code: estCode, start_date: args.start_date });
+          if (includeServiceCode && args.service_code) params.set('service_code', String(args.service_code));
+          if (args.combo_code) params.set('combo_code', String(args.combo_code));
+          return params;
+        };
+        const fetchAvailability = async (params) => {
+          const url = `${baseUrl}/v1/availability?${params}`;
+          logInfo('ai_agents.appbarber_test_availability_request', { url });
+          const resp = await fetch(url, { headers });
+          const { rawText, payload } = await readAppBarberResponse(resp);
+          return { resp, rawText, payload };
+        };
+        const hasSlots = (list) => list.some(p => Array.isArray(p?.available) && p.available.some(s => Boolean(s?.scheduling_time)));
+        const isInvalidServiceFilter = (rawText, payload) => {
+          const text = `${rawText || ''} ${payload?.error || ''} ${payload?.message || ''}`.toLowerCase();
+          return text.includes('invalid_query') || text.includes('service_code') || text.includes('parâmetro') || text.includes('parametro');
+        };
+
+        let availabilityResult = await fetchAvailability(buildAvailabilityParams(true));
+        let list = Array.isArray(availabilityResult.payload?.data) ? availabilityResult.payload.data : [];
+        let fallbackUsed = false;
+
+        if (args.service_code && ((!availabilityResult.resp.ok && isInvalidServiceFilter(availabilityResult.rawText, availabilityResult.payload)) || (availabilityResult.resp.ok && !hasSlots(list)))) {
+          fallbackUsed = true;
+          availabilityResult = await fetchAvailability(buildAvailabilityParams(false));
+          list = Array.isArray(availabilityResult.payload?.data) ? availabilityResult.payload.data : [];
+        }
+
+        logInfo('ai_agents.appbarber_test_availability_response', {
+          status: availabilityResult.resp.status,
+          ok: availabilityResult.resp.ok,
+          professionalsCount: list.length,
+          rawPreview: (availabilityResult.rawText || '').slice(0, 500),
+          fallbackUsed,
+        });
+        if (!availabilityResult.resp.ok) return `Erro AppBarber: ${getAppBarberErrorMessage(availabilityResult.resp, availabilityResult.payload, availabilityResult.rawText)}`;
+        if (!hasSlots(list)) return `Nenhum horário disponível para ${args.start_date}.`;
+
+        // Filter professionals based on local active status
+        const activeProfessionalsResult = await query(
+          `SELECT employee_code FROM appbarber_professionals WHERE agent_id = $1 AND is_active = true`,
+          [agent.id]
+        );
+        const activeCodes = new Set(activeProfessionalsResult.rows.map(p => p.employee_code));
+
+        const filteredList = list.filter(p => activeCodes.has(p.employee_code));
+        
+        if (filteredList.length === 0) {
+          return `Nenhum dos profissionais disponíveis para ${args.start_date} está ativo no sistema no momento.`;
+        }
+
+        const formatted = filteredList.map(p => {
+          const slots = (p.available || []).map(s => s.scheduling_time?.substring(0, 5)).filter(Boolean).join(', ');
+          return `👤 ${p.employee_name || p.employee_nickname} (código: ${p.employee_code}): ${slots || 'Sem horários'}`;
+        }).join('\n');
+        return fallbackUsed ? `ℹ️ Disponibilidade geral do dia (sem filtro de serviço):\n${formatted}` : formatted;
+      }
+      case 'appbarber_appointment': {
+        // Validate service and professional are active locally before creating appointment
+        const [serviceCheck, profCheck] = await Promise.all([
+          query(`SELECT id FROM appbarber_services WHERE agent_id = $1 AND service_code = $2 AND is_active = true`, [agent.id, args.service_code]),
+          query(`SELECT id FROM appbarber_professionals WHERE agent_id = $1 AND employee_code = $2 AND is_active = true`, [agent.id, args.professional_code])
+        ]);
+
+        if (serviceCheck.rows.length === 0) return `O serviço com código ${args.service_code} não está disponível para agendamento no momento.`;
+        if (profCheck.rows.length === 0) return `O profissional com código ${args.professional_code} não está disponível para agendamento no momento.`;
+        const body = {
+          customer_phone: args.customer_phone, customer_name: args.customer_name,
+          establishment_code: parseInt(estCode), start_date: args.start_date,
+          observation: args.observation || '',
+          professionals: [{ professional_code: args.professional_code }],
+          services: [{ service_code: args.service_code, duration: args.duration }],
+        };
+        const resp = await fetch(`${baseUrl}/v1/appointments`, { method: 'POST', headers, body: JSON.stringify(body) });
+        const { rawText, payload } = await readAppBarberResponse(resp);
+        const data = payload || {};
+        if (!resp.ok || (data.data?.error !== 0)) return `Erro ao agendar: ${data.data?.result || getAppBarberErrorMessage(resp, payload, rawText)}`;
+        return `✅ Agendamento criado! Código: ${data.data?.appointment_code || 'N/A'}. ${args.customer_name} em ${args.start_date}.`;
+      }
+      case 'appbarber_history': {
+        const params = new URLSearchParams({ establishment_code: estCode, type: '1', start_date: args.start_date, end_date: args.end_date });
+        if (args.status_type) params.set('status_type', String(args.status_type));
+        const resp = await fetch(`${baseUrl}/v1/appointments/history?${params}`, { headers });
+        const { rawText, payload } = await readAppBarberResponse(resp);
+        if (!resp.ok) return `Erro AppBarber: ${getAppBarberErrorMessage(resp, payload, rawText)}`;
+        const data = payload || {};
+        return (data.data || []).map(a => `• ${a.client_name} - ${a.service_description} com ${a.employee_name} - ${a.scheduling_start} - ${a.scheduling_status}`).join('\n') || 'Nenhum agendamento.';
+      }
+      default: return 'Ferramenta desconhecida';
+    }
+  } catch (error) {
+    logError('ai_agents.appbarber_tool_error', error);
+    return `Erro AppBarber: ${error.message}`;
+  }
+}
+
+
 async function executeCallAgent(organizationId, agentName, question) {
   try {
     // Find the specialist agent
@@ -1583,9 +2138,14 @@ router.post('/:id/test', authenticate, async (req, res) => {
     if (agent.description && agent.description.trim()) {
       systemPrompt += `\n\n${agent.description.trim()}`;
     }
-    if (knowledgeContext) {
-      systemPrompt += `\n\nBase de Conhecimento (use estas informações para responder):\n${knowledgeContext}`;
-    }
+     if (knowledgeContext) {
+       systemPrompt += `\n\nBase de Conhecimento (use estas informações para responder):\n${knowledgeContext}`;
+     }
+ 
+     // Add explicit rules for AppBarber integration to prevent hallucinations
+     if (agent.capabilities.includes('appbarber')) {
+       systemPrompt += `\n\nREGRAS CRÍTICAS DE DADOS (AppBarber):\n1. NUNCA invente nomes de profissionais ou preços.\n2. Para saber quem trabalha no local, use SEMPRE a ferramenta 'appbarber_professionals'. Esta ferramenta retorna apenas profissionais ativos.\n3. Para saber preços e serviços, use 'appbarber_services'. Esta ferramenta retorna apenas serviços e produtos ativos.\n4. Se o usuário perguntar por alguém ou algo que não retornou nas ferramentas, diga que não encontrou esse registro ou que o item não está disponível no momento.`;
+     }
 
     // Build messages
     const messages = [
@@ -1695,6 +2255,16 @@ router.post('/:id/test', authenticate, async (req, res) => {
       tools.push(buildGenerateContentTool());
     }
 
+     // APPBARBER tool
+     if (capabilities.includes('appbarber') && agent.appbarber_api_key && agent.appbarber_establishment_code) {
+       tools.push(buildAppBarberProfessionalsTool());
+       tools.push(buildAppBarberServicesTool());
+       tools.push(buildAppBarberPaymentTypesTool());
+       tools.push(buildAppBarberAvailabilityTool());
+       tools.push(buildAppBarberAppointmentTool());
+       tools.push(buildAppBarberHistoryTool());
+     }
+
     let result;
     let toolCallsExecuted = [];
 
@@ -1722,6 +2292,13 @@ router.post('/:id/test', authenticate, async (req, res) => {
             return await executeSuggestActions(args);
           case 'generate_content':
             return await executeGenerateContent(args);
+           case 'appbarber_professionals':
+           case 'appbarber_services':
+           case 'appbarber_payment_types':
+           case 'appbarber_availability':
+           case 'appbarber_appointment':
+           case 'appbarber_history':
+             return await executeAppBarberTool(toolName, args, agent);
           default:
             return 'Ferramenta desconhecida';
         }
@@ -1742,24 +2319,65 @@ router.post('/:id/test', authenticate, async (req, res) => {
       });
     }
 
+    const requiredTool = capabilities.includes('appbarber')
+      ? detectAppBarberRequiredTool(message)
+      : null;
+    const matchingToolCalls = requiredTool
+      ? toolCallsExecuted.filter(tc => tc.name === requiredTool)
+      : [];
+    const latestToolCall = matchingToolCalls[matchingToolCalls.length - 1] || null;
+    const latestToolStatus = latestToolCall ? getAppBarberToolResultStatus(latestToolCall.result) : 'not_executed';
+    const guardrailApplied = !!requiredTool && (!latestToolCall || latestToolStatus !== 'ok');
+    const finalResponse = guardrailApplied
+      ? buildAppBarberGuardrailResponse(requiredTool, latestToolCall?.result)
+      : result.content;
+
     logInfo('ai_agents.test_chat', {
       agentId: agent.id,
       userId: userCtx.id,
       tokensUsed: result.tokensUsed,
       toolCallsCount: toolCallsExecuted.length,
+      requiredTool,
+      guardrailApplied,
     });
 
-    res.json({
-      response: result.content,
-      tokens_used: result.tokensUsed || 0,
-      model_used: result.model || aiConfig.model,
-      sources_used: knowledgeResult.rows.length > 0 ? ['knowledge_base'] : [],
-      tool_calls: toolCallsExecuted.map(tc => ({
-        tool: tc.name,
-        arguments: tc.arguments,
-        response_preview: typeof tc.result === 'string' ? tc.result.substring(0, 300) : JSON.stringify(tc.result).substring(0, 300),
-      })),
-    });
+     res.json({
+        response: finalResponse,
+       tokens_used: result.tokensUsed || 0,
+       model_used: result.model || aiConfig.model,
+       sources_used: Array.from(new Set([
+         ...(knowledgeResult.rows.length > 0 ? ['knowledge_base'] : []),
+         ...toolCallsExecuted.map(tc => tc.name),
+       ])),
+        reasoning: result.toolCallsExecuted?.map(tc => tc.reasoning).filter(Boolean).join('\n') || null,
+        model_output: result.lastModelContent || result.content || null,
+        guardrail: requiredTool ? {
+          applied: guardrailApplied,
+          required_tool: requiredTool,
+          required_source: inferAppBarberToolSource(requiredTool),
+          execution_status: latestToolStatus,
+          executed: !!latestToolCall,
+          matched_calls: matchingToolCalls.length,
+          latest_result_preview: latestToolCall ? String(latestToolCall.result).substring(0, 500) : null,
+        } : null,
+        trace: {
+          user_message: message,
+          system_prompt: systemPrompt,
+          registered_tools: tools.map(tool => tool.function?.name).filter(Boolean),
+          required_tool: requiredTool,
+          required_source: requiredTool ? inferAppBarberToolSource(requiredTool) : null,
+          message_history: history.slice(-(agent.context_window || 10)),
+        },
+       tool_calls: toolCallsExecuted.map(tc => ({
+         tool: tc.name,
+          source: inferAppBarberToolSource(tc.name),
+         arguments: tc.arguments,
+          status: isAppBarberToolResultFailure(tc.result) ? 'error_or_empty' : 'ok',
+          reasoning: tc.reasoning || null,
+          response_preview: typeof tc.result === 'string' ? tc.result.substring(0, 500) : JSON.stringify(tc.result).substring(0, 500),
+          response_full: typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result),
+       })),
+     });
   } catch (error) {
     logError('ai_agents.test_error', error);
     res.status(500).json({ error: error.message || 'Erro ao processar mensagem' });
@@ -1777,17 +2395,18 @@ router.get('/config/models', authenticate, async (req, res) => {
       { id: 'gpt-3.5-turbo', name: 'GPT-3.5 Turbo', description: 'Econômico' }
     ],
     gemini: [
-      { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro', description: 'Mais capaz, contexto longo' },
-      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash', description: 'Rápido e eficiente' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Estável e poderoso' },
-      { id: 'gemini-1.0-pro', name: 'Gemini 1.0 Pro', description: 'Versão estável' }
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Nova geração recomendada' },
+      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash-Lite', description: 'Econômico e de alta performance' },
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', description: 'Capacidade máxima de raciocínio' },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Geração anterior rápida e multimodal' },
+      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash', description: 'Versão estável legada' },
     ],
     openrouter: [
       { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', description: 'Multimodal poderoso' },
       { id: 'openai/gpt-4o-mini', name: 'OpenAI GPT-4o Mini', description: 'Econômico' },
       { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet', description: 'Excelente raciocínio' },
       { id: 'anthropic/claude-3-haiku', name: 'Claude 3 Haiku', description: 'Rápido e econômico' },
-      { id: 'google/gemini-2.0-flash-001', name: 'Gemini 2.0 Flash', description: 'Google via OpenRouter' },
+      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Google via OpenRouter' },
       { id: 'meta-llama/llama-3.1-70b-instruct', name: 'Llama 3.1 70B', description: 'Open source poderoso' },
       { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', description: 'Custo-benefício' },
     ]
@@ -1856,6 +2475,391 @@ router.post('/templates', authenticate, async (req, res) => {
     logError('ai_agents.template_create_error', error);
     res.status(500).json({ error: 'Erro ao criar template' });
   }
+});
+
+// ==================== APPBARBER SERVICES (LOCAL CACHE) ====================
+
+// List cached services for an agent
+router.get('/:agentId/appbarber-services', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    const result = await query(
+      `SELECT * FROM appbarber_services WHERE agent_id = $1 AND organization_id = $2 ORDER BY service_description`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    logError('appbarber_services.list_error', error);
+    res.status(500).json({ error: 'Erro ao listar serviços' });
+  }
+});
+
+// Add/update a service manually
+router.post('/:agentId/appbarber-services', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    const { service_code, service_description, service_value, service_interval, is_active } = req.body;
+
+    const result = await query(
+      `INSERT INTO appbarber_services (agent_id, organization_id, service_code, service_description, service_value, service_interval, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (agent_id, service_code) 
+       DO UPDATE SET service_description = $4, service_value = $5, service_interval = $6, is_active = $7, updated_at = NOW()
+       RETURNING *`,
+      [req.params.agentId, userCtx.organization_id, service_code, service_description, service_value || 0, service_interval || 30, is_active !== false]
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    logError('appbarber_services.create_error', error);
+    res.status(500).json({ error: 'Erro ao salvar serviço' });
+  }
+});
+
+// Delete a service
+router.delete('/:agentId/appbarber-services/:serviceId', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    await query(
+      `DELETE FROM appbarber_services WHERE id = $1 AND agent_id = $2 AND organization_id = $3`,
+      [req.params.serviceId, req.params.agentId, userCtx.organization_id]
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    logError('appbarber_services.delete_error', error);
+    res.status(500).json({ error: 'Erro ao deletar serviço' });
+  }
+});
+
+// Validate AppBarber credentials without importing
+router.post('/appbarber/validate', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    const apiKey = String(req.body?.appbarber_api_key || '').trim();
+    const estCode = String(req.body?.appbarber_establishment_code || '').trim();
+
+    if (!apiKey || !estCode) {
+      return res.status(400).json({ error: 'Informe a API Key e o código do estabelecimento.' });
+    }
+
+    const services = await fetchAppBarberServicesFromApi({ apiKey, estCode });
+    return res.json({ ok: true, total: services.length });
+  } catch (error) {
+    if (error.code === 'APPBARBER_CLOUDFLARE_BLOCK') {
+      return res.status(502).json({
+        error: 'A AppBarber bloqueou a conexão do servidor via Cloudflare.',
+        code: error.code,
+      });
+    }
+
+    return res.status(400).json({
+      error: error.message || 'Erro ao validar credenciais AppBarber.',
+      code: error.code || 'APPBARBER_VALIDATE_ERROR',
+    });
+  }
+});
+
+// Sync services from AppBarber API (one-time import)
+router.post('/:agentId/appbarber-services/sync', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    if (Array.isArray(req.body?.services) && req.body.services.length > 0) {
+      const imported = await importAppBarberServices(req.params.agentId, userCtx.organization_id, req.body.services);
+      return res.json({ ok: true, imported, total: req.body.services.length, source: 'browser' });
+    }
+
+    // Get agent credentials (allow override from body for first-time sync before save)
+    const agentResult = await query(
+      `SELECT appbarber_api_key, appbarber_establishment_code FROM ai_agents WHERE id = $1 AND organization_id = $2`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    const agent = agentResult.rows[0];
+    const apiKey = req.body.appbarber_api_key || agent?.appbarber_api_key;
+    const estCode = req.body.appbarber_establishment_code || agent?.appbarber_establishment_code;
+
+    if (!apiKey || !estCode) {
+      return res.status(400).json({ error: 'Credenciais AppBarber não configuradas. Salve a API Key e o código do estabelecimento no agente primeiro.' });
+    }
+
+    logInfo('appbarber_sync', { agentId: req.params.agentId, estCode, apiKeyPrefix: apiKey.substring(0, 8) + '...' });
+
+    try {
+      const services = await fetchAppBarberServicesFromApi({ apiKey, estCode });
+      const imported = await importAppBarberServices(req.params.agentId, userCtx.organization_id, services);
+
+      return res.json({ ok: true, imported, total: services.length, source: 'server' });
+    } catch (error) {
+      if (error.code === 'APPBARBER_CLOUDFLARE_BLOCK') {
+        logError('appbarber_sync_cloudflare_block', error, {
+          agentId: req.params.agentId,
+          status: error.status,
+          estCode,
+        });
+        return res.status(502).json({
+          error: 'A AppBarber bloqueou a conexão do servidor via Cloudflare.',
+          code: error.code,
+        });
+      }
+
+      logError('appbarber_sync_api_error', error, {
+        agentId: req.params.agentId,
+        status: error.status,
+        estCode,
+      });
+      return res.status(400).json({ 
+        error: `Erro AppBarber: ${error.message || 'falha ao consultar serviços'}`,
+        details: error.rawPreview || error.message,
+        code: error.code
+      });
+
+    }
+  } catch (error) {
+    logError('appbarber_services.sync_error', error);
+    res.status(500).json({ error: 'Erro ao sincronizar serviços: ' + (error.message || 'erro interno') });
+  }
+});
+
+// ==================== APPBARBER PROFESSIONALS ====================
+
+router.get('/:agentId/appbarber-professionals', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const result = await query(
+      `SELECT * FROM appbarber_professionals WHERE agent_id = $1 AND organization_id = $2 ORDER BY employee_name`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    logError('appbarber_professionals.list_error', error);
+    res.status(500).json({ error: 'Erro ao listar profissionais' });
+  }
+});
+
+router.post('/:agentId/appbarber-professionals', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const { employee_code, employee_name, employee_nickname, is_active } = req.body;
+    const result = await query(
+      `INSERT INTO appbarber_professionals (agent_id, organization_id, employee_code, employee_name, employee_nickname, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (agent_id, employee_code)
+       DO UPDATE SET employee_name = $4, employee_nickname = $5, is_active = $6, updated_at = NOW()
+       RETURNING *`,
+      [req.params.agentId, userCtx.organization_id, parseInt(String(employee_code), 10), employee_name, employee_nickname || null, is_active !== false]
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    logError('appbarber_professionals.create_error', error);
+    res.status(500).json({ error: 'Erro ao salvar profissional' });
+  }
+});
+
+router.delete('/:agentId/appbarber-professionals/:id', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    await query(
+      `DELETE FROM appbarber_professionals WHERE id = $1 AND agent_id = $2 AND organization_id = $3`,
+      [req.params.id, req.params.agentId, userCtx.organization_id]
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    logError('appbarber_professionals.delete_error', error);
+    res.status(500).json({ error: 'Erro ao deletar profissional' });
+  }
+});
+
+router.post('/:agentId/appbarber-professionals/sync', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    const agentResult = await query(
+      `SELECT appbarber_api_key, appbarber_establishment_code FROM ai_agents WHERE id = $1 AND organization_id = $2`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    const agent = agentResult.rows[0];
+    const apiKey = req.body.appbarber_api_key || agent?.appbarber_api_key;
+    const estCode = req.body.appbarber_establishment_code || agent?.appbarber_establishment_code;
+    if (!apiKey || !estCode) {
+      return res.status(400).json({ error: 'Credenciais AppBarber não configuradas.' });
+    }
+
+    logInfo('appbarber_sync_professionals', { agentId: req.params.agentId, estCode, apiKeyPrefix: apiKey.substring(0, 8) + '...' });
+
+    try {
+      // Use /v1/professional-list (lista geral, NÃO exige service_code).
+      // O endpoint /v1/professionals exige service_code obrigatoriamente.
+      const professionals = await fetchAppBarberFromApi({ apiKey, estCode, endpoint: '/v1/professional-list' });
+      const imported = await importAppBarberProfessionals(req.params.agentId, userCtx.organization_id, professionals);
+      return res.json({ ok: true, imported, total: professionals.length, source: 'server' });
+    } catch (error) {
+      logError('appbarber_sync_professionals_error', error, { agentId: req.params.agentId, status: error.status, rawPreview: error.rawPreview });
+      if (error.code === 'APPBARBER_CLOUDFLARE_BLOCK') {
+        return res.status(502).json({ error: 'A AppBarber bloqueou a conexão via Cloudflare.', code: error.code });
+      }
+      return res.status(400).json({ error: `Erro AppBarber: ${error.message || 'falha ao consultar profissionais'}` });
+    }
+  } catch (error) {
+    logError('appbarber_professionals.sync_error', error);
+    res.status(500).json({ error: 'Erro ao sincronizar profissionais: ' + (error.message || 'erro interno') });
+  }
+});
+
+// ==================== APPBARBER PAYMENT TYPES ====================
+
+router.get('/:agentId/appbarber-payment-types', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const result = await query(
+      `SELECT * FROM appbarber_payment_types WHERE agent_id = $1 AND organization_id = $2 ORDER BY payment_description`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    logError('appbarber_payment_types.list_error', error);
+    res.status(500).json({ error: 'Erro ao listar tipos de pagamento' });
+  }
+});
+
+router.post('/:agentId/appbarber-payment-types', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const { payment_code, payment_description, is_active } = req.body;
+    const result = await query(
+      `INSERT INTO appbarber_payment_types (agent_id, organization_id, payment_code, payment_description, is_active)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (agent_id, payment_code)
+       DO UPDATE SET payment_description = $4, is_active = $5, updated_at = NOW()
+       RETURNING *`,
+      [req.params.agentId, userCtx.organization_id, parseInt(String(payment_code), 10), payment_description, is_active !== false]
+    );
+    res.json(result.rows[0]);
+  } catch (error) {
+    logError('appbarber_payment_types.create_error', error);
+    res.status(500).json({ error: 'Erro ao salvar tipo de pagamento' });
+  }
+});
+
+router.delete('/:agentId/appbarber-payment-types/:id', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    await query(
+      `DELETE FROM appbarber_payment_types WHERE id = $1 AND agent_id = $2 AND organization_id = $3`,
+      [req.params.id, req.params.agentId, userCtx.organization_id]
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    logError('appbarber_payment_types.delete_error', error);
+    res.status(500).json({ error: 'Erro ao deletar tipo de pagamento' });
+  }
+});
+
+router.post('/:agentId/appbarber-payment-types/sync', authenticate, async (req, res) => {
+  try {
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+
+    const agentResult = await query(
+      `SELECT appbarber_api_key, appbarber_establishment_code FROM ai_agents WHERE id = $1 AND organization_id = $2`,
+      [req.params.agentId, userCtx.organization_id]
+    );
+    const agent = agentResult.rows[0];
+    const apiKey = req.body.appbarber_api_key || agent?.appbarber_api_key;
+    const estCode = req.body.appbarber_establishment_code || agent?.appbarber_establishment_code;
+    if (!apiKey || !estCode) {
+      return res.status(400).json({ error: 'Credenciais AppBarber não configuradas.' });
+    }
+
+    logInfo('appbarber_sync_payment_types', { agentId: req.params.agentId, estCode, apiKeyPrefix: apiKey.substring(0, 8) + '...' });
+
+    try {
+      const types = await fetchAppBarberFromApi({ apiKey, estCode, endpoint: '/v1/payment-types' });
+      const imported = await importAppBarberPaymentTypes(req.params.agentId, userCtx.organization_id, types);
+      return res.json({ ok: true, imported, total: types.length, source: 'server' });
+    } catch (error) {
+      logError('appbarber_sync_payment_types_error', error, { agentId: req.params.agentId, status: error.status, rawPreview: error.rawPreview });
+      if (error.code === 'APPBARBER_CLOUDFLARE_BLOCK') {
+        return res.status(502).json({ error: 'A AppBarber bloqueou a conexão via Cloudflare.', code: error.code });
+      }
+      return res.status(400).json({ error: `Erro AppBarber: ${error.message || 'falha ao consultar tipos de pagamento'}` });
+    }
+  } catch (error) {
+    logError('appbarber_payment_types.sync_error', error);
+    res.status(500).json({ error: 'Erro ao sincronizar tipos de pagamento: ' + (error.message || 'erro interno') });
+  }
+});
+
+// ==================== APPBARBER COMMERCIAL CONFIGURATION ====================
+const commercialResources = {
+  'freight-types': { table: 'appbarber_freight_types', label: 'frete' },
+  'payment-terms': { table: 'appbarber_payment_terms', label: 'condição de pagamento' },
+  'billing-types': { table: 'appbarber_billing_types', label: 'tipo de faturamento' },
+};
+
+for (const [resource, definition] of Object.entries(commercialResources)) {
+  router.get(`/commercial/${resource}`, authenticate, async (req, res) => {
+    try {
+      const ctx = await getUserContext(req.userId);
+      if (!ctx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+      const result = await query(`SELECT * FROM ${definition.table} WHERE organization_id = $1 ORDER BY name`, [ctx.organization_id]);
+      res.json(result.rows);
+    } catch (error) { logError(`appbarber_commercial.${resource}.list_error`, error); res.status(500).json({ error: `Erro ao listar ${definition.label}` }); }
+  });
+
+  router.post(`/commercial/${resource}`, authenticate, async (req, res) => {
+    try {
+      const ctx = await getUserContext(req.userId);
+      if (!ctx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+      const { code, name, days, is_active = true } = req.body;
+      if (!code || !name) return res.status(400).json({ error: 'code e name são obrigatórios' });
+      const hasDays = definition.table === 'appbarber_payment_terms';
+      const result = await query(
+        `INSERT INTO ${definition.table} (organization_id, code, name${hasDays ? ', days' : ''}, is_active) VALUES ($1, $2, $3${hasDays ? ', $4' : ''}, $${hasDays ? 5 : 4})
+         ON CONFLICT (organization_id, code) DO UPDATE SET name = EXCLUDED.name${hasDays ? ', days = EXCLUDED.days' : ''}, is_active = EXCLUDED.is_active, updated_at = NOW() RETURNING *`,
+        hasDays ? [ctx.organization_id, code, name, days ?? null, is_active] : [ctx.organization_id, code, name, is_active]
+      );
+      res.status(200).json(result.rows[0]);
+    } catch (error) { logError(`appbarber_commercial.${resource}.save_error`, error); res.status(500).json({ error: `Erro ao salvar ${definition.label}` }); }
+  });
+}
+
+router.get('/:agentId/commercial-config', authenticate, async (req, res) => {
+  try {
+    const ctx = await getUserContext(req.userId);
+    if (!ctx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const result = await query('SELECT * FROM appbarber_agent_commercial_config WHERE agent_id = $1 AND organization_id = $2', [req.params.agentId, ctx.organization_id]);
+    res.json(result.rows[0] || null);
+  } catch (error) { logError('appbarber_commercial.config_get_error', error); res.status(500).json({ error: 'Erro ao buscar configuração comercial' }); }
+});
+
+router.put('/:agentId/commercial-config', authenticate, async (req, res) => {
+  try {
+    const ctx = await getUserContext(req.userId);
+    if (!ctx?.organization_id) return res.status(403).json({ error: 'Sem organização' });
+    const { freight_type_id = null, payment_term_id = null, billing_type_id = null, billing_mode = 'venda', is_active = true } = req.body;
+    if (billing_mode === 'faturamento' && !billing_type_id) return res.status(400).json({ error: 'billing_type_id é obrigatório para faturamento' });
+    const agent = await query('SELECT id FROM ai_agents WHERE id = $1 AND organization_id = $2', [req.params.agentId, ctx.organization_id]);
+    if (!agent.rows.length) return res.status(404).json({ error: 'Agente não encontrado' });
+    const result = await query(`INSERT INTO appbarber_agent_commercial_config (agent_id, organization_id, freight_type_id, payment_term_id, billing_type_id, billing_mode, is_active)
+      VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (agent_id) DO UPDATE SET freight_type_id=EXCLUDED.freight_type_id, payment_term_id=EXCLUDED.payment_term_id, billing_type_id=EXCLUDED.billing_type_id, billing_mode=EXCLUDED.billing_mode, is_active=EXCLUDED.is_active, updated_at=NOW() RETURNING *`,
+      [req.params.agentId, ctx.organization_id, freight_type_id, payment_term_id, billing_type_id, billing_mode, is_active]);
+    res.json(result.rows[0]);
+  } catch (error) { logError('appbarber_commercial.config_save_error', error); res.status(500).json({ error: 'Erro ao salvar configuração comercial' }); }
 });
 
 export default router;

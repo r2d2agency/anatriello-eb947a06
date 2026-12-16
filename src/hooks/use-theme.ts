@@ -3,6 +3,9 @@ import { useState, useEffect, useCallback } from 'react';
 export type Theme = 'light' | 'dark' | 'system';
 
 const THEME_KEY = 'app-theme';
+const THEME_EVENT = 'app-theme-change';
+/** Padrão do sistema: claro. O escuro fica a um clique, no topo. */
+export const DEFAULT_THEME: Theme = 'light';
 
 function getSystemTheme(): 'light' | 'dark' {
   if (typeof window === 'undefined') return 'light';
@@ -23,24 +26,38 @@ function applyTheme(theme: Theme) {
   }
 }
 
+function readTheme(): Theme {
+  if (typeof window === 'undefined') return DEFAULT_THEME;
+  return (localStorage.getItem(THEME_KEY) as Theme | null) || DEFAULT_THEME;
+}
+
 export function useTheme() {
-  const [theme, setThemeState] = useState<Theme>(() => {
-    if (typeof window === 'undefined') return 'light';
-    const saved = localStorage.getItem(THEME_KEY) as Theme | null;
-    return saved || 'light';
-  });
+  const [theme, setThemeState] = useState<Theme>(readTheme);
 
 
   const setTheme = useCallback((newTheme: Theme) => {
     setThemeState(newTheme);
     localStorage.setItem(THEME_KEY, newTheme);
     applyTheme(newTheme);
+    // Avisa os outros lugares que usam o tema (topo, Configurações)
+    window.dispatchEvent(new Event(THEME_EVENT));
   }, []);
 
   // Apply theme on mount and when theme changes
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+
+  // Mantém em sincronia: mesma aba (evento) e outras abas (storage)
+  useEffect(() => {
+    const sync = () => setThemeState(readTheme());
+    window.addEventListener(THEME_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(THEME_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
 
   // Listen for system theme changes when using 'system' mode
   useEffect(() => {

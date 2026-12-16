@@ -5,25 +5,33 @@ export const PAGE_PERMISSIONS = [
   { key: 'secretaria_ia', label: 'Secretária IA', section: 'Atendimento', icon: 'Bot' },
   { key: 'agentes_ia', label: 'Agentes IA', section: 'Atendimento', icon: 'Sparkles' },
   { key: 'ia_assistentes', label: 'IA Assistentes', section: 'Atendimento', icon: 'Bot' },
+  { key: 'agentes_modos', label: 'Auto-Resposta', section: 'Atendimento', icon: 'Sparkles' },
   { key: 'chatbots', label: 'Chatbots', section: 'Atendimento', icon: 'Bot' },
   { key: 'fluxos', label: 'Fluxos', section: 'Atendimento', icon: 'GitBranch' },
   { key: 'departamentos', label: 'Departamentos', section: 'Atendimento', icon: 'Building2' },
   { key: 'agendamentos', label: 'Agendamentos', section: 'Atendimento', icon: 'Bell' },
+  { key: 'respostas_rapidas', label: 'Respostas Rápidas', section: 'Atendimento', icon: 'MessageSquare' },
   { key: 'tags', label: 'Tags', section: 'Atendimento', icon: 'Receipt' },
   { key: 'contatos', label: 'Contatos', section: 'Atendimento', icon: 'Users' },
   
   // CRM
   { key: 'crm_negociacoes', label: 'Negociações', section: 'CRM', icon: 'Kanban' },
-  { key: 'crm_prospects', label: 'Prospects', section: 'CRM', icon: 'UserPlus' },
+  { key: 'crm_prospects', label: 'Carteira (SDR)', section: 'CRM', icon: 'UserPlus' },
   { key: 'crm_empresas', label: 'Empresas', section: 'CRM', icon: 'Building2' },
+  { key: 'crm_catalogo', label: 'Catálogo', section: 'CRM', icon: 'Package' },
   { key: 'projetos', label: 'Projetos', section: 'CRM', icon: 'FolderKanban' },
   { key: 'mapa', label: 'Mapa', section: 'CRM', icon: 'Map' },
   { key: 'crm_agenda', label: 'Agenda', section: 'CRM', icon: 'CalendarDays' },
   { key: 'crm_tarefas', label: 'Tarefas', section: 'CRM', icon: 'ClipboardList' },
   { key: 'crm_relatorios', label: 'Relatórios', section: 'CRM', icon: 'BarChart3' },
+  { key: 'relatorios_operacionais', label: 'Relatórios Operacionais', section: 'CRM', icon: 'BarChart4' },
+  { key: 'relatorio_chamadas', label: 'Relatório de Chamadas', section: 'CRM', icon: 'Phone' },
   { key: 'revenue_intelligence', label: 'Revenue Intel', section: 'CRM', icon: 'Brain' },
   { key: 'modulo_fantasma', label: 'Módulo Fantasma', section: 'CRM', icon: 'Ghost' },
   { key: 'crm_configuracoes', label: 'Configurações CRM', section: 'CRM', icon: 'Settings' },
+  { key: 'sales_seo', label: 'Análise SEO e Vendas', section: 'CRM', icon: 'Target' },
+  { key: 'workspace_dev', label: 'Workspace Dev', section: 'CRM', icon: 'Code' },
+  { key: 'supervisor_ia', label: 'Supervisor IA', section: 'CRM', icon: 'Shield' },
   
   // RH
   { key: 'rh_holding', label: 'Holding', section: 'RH', icon: 'Building2' },
@@ -54,6 +62,7 @@ export const PAGE_PERMISSIONS = [
   { key: 'fluxos_externos', label: 'Fluxos Externos', section: 'Disparos', icon: 'FileText' },
   { key: 'webhooks', label: 'Webhooks', section: 'Disparos', icon: 'Webhook' },
   { key: 'ctwa_analytics', label: 'CTWA Analytics', section: 'Disparos', icon: 'MousePointerClick' },
+  { key: 'pesquisas', label: 'Pesquisas', section: 'Disparos', icon: 'Star' },
   { key: 'lead_gleego', label: 'Lead Gleego', section: 'Disparos', icon: 'BarChart4' },
   
   // Minha Conta

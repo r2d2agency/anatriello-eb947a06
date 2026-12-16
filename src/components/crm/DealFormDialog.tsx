@@ -5,9 +5,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { CRMFunnel, useCRMDealMutations, useCRMCompanies, useCRMFunnel, useCRMGroups } from "@/hooks/use-crm";
+import { CRMFunnel, useCRMDealMutations, useCRMCompanies, useCRMFunnel, useCRMGroups, useCRMFunnels } from "@/hooks/use-crm";
 import { Slider } from "@/components/ui/slider";
 import { Building2, User, Search, Loader2, Plus } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
@@ -15,11 +14,13 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { CompanyDialog } from "./CompanyDialog";
+import { useCRMLeadSources, useCRMLeadSourceMutations } from "@/hooks/use-crm-config";
 
 interface DealFormDialogProps {
   funnel: CRMFunnel | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialCompany?: { id: string; name: string; phone?: string } | null;
 }
 
 function useMyGroups() {
@@ -29,7 +30,7 @@ function useMyGroups() {
   });
 }
 
-export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogProps) {
+export function DealFormDialog({ funnel, open, onOpenChange, initialCompany }: DealFormDialogProps) {
   const { user } = useAuth();
   const canManage = user?.role && ['owner', 'admin', 'manager'].includes(user.role);
 
@@ -49,12 +50,55 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
   const [showCompanyDialog, setShowCompanyDialog] = useState(false);
+  const [ownerId, setOwnerId] = useState("");
+  const [leadSourceId, setLeadSourceId] = useState("");
+  const [newSourceName, setNewSourceName] = useState("");
+  const [showNewSource, setShowNewSource] = useState(false);
+  const [selectedFunnelId, setSelectedFunnelId] = useState(funnel?.id || '');
+  const [companyContacts, setCompanyContacts] = useState<Array<{ id: string; name: string; phone: string }>>([]);
+  const [selectedContactIds, setSelectedContactIds] = useState<string[]>([]);
 
   const { data: companies } = useCRMCompanies(companySearchQuery.length >= 2 ? companySearchQuery : undefined);
-  const { data: funnelData } = useCRMFunnel(funnel?.id || null);
+  const { data: funnels } = useCRMFunnels();
+  const { data: funnelData } = useCRMFunnel(selectedFunnelId || null);
   const { data: groups } = useCRMGroups();
   const { data: myGroups } = useMyGroups();
   const { createDeal } = useCRMDealMutations();
+  const { data: leadSources } = useCRMLeadSources();
+  const { createLeadSource } = useCRMLeadSourceMutations();
+  const { data: orgMembers } = useQuery({
+    queryKey: ["org-members-for-deal"],
+    queryFn: async () => {
+      // 1) /api/crm/map-users
+      try {
+        const viaMap = await api<any[]>('/api/crm/map-users');
+        if (Array.isArray(viaMap) && viaMap.length) {
+          return viaMap
+            .map((m: any) => ({ id: m.id || m.user_id, name: m.name || m.email || m.full_name }))
+            .filter((m: any) => m.id);
+        }
+      } catch (e) {
+        console.error('[DealFormDialog] map-users failed:', e);
+      }
+      // 2) /api/organizations/:id/members
+      try {
+        const orgs = await api<any[]>('/api/organizations');
+        const orgId = orgs?.[0]?.id || sessionStorage.getItem('user_org_id') || localStorage.getItem('user_org_id');
+        if (orgId) {
+          const members = await api<any[]>(`/api/organizations/${orgId}/members`);
+          if (Array.isArray(members) && members.length) {
+            return members
+              .map((m: any) => ({ id: m.user_id || m.id, name: m.name || m.email || m.full_name }))
+              .filter((m: any) => m.id);
+          }
+        }
+      } catch (e) {
+        console.error('[DealFormDialog] org-members failed:', e);
+      }
+      return [];
+    },
+    staleTime: 0,
+  });
 
   // Auto-fill group for non-managers
   useEffect(() => {
@@ -62,6 +106,23 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
       setGroupId(myGroups[0].id);
     }
   }, [canManage, myGroups, groupId]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (!selectedFunnelId && funnel?.id) setSelectedFunnelId(funnel.id);
+    if (initialCompany) {
+      setCompanyId(initialCompany.id);
+      setSelectedCompanyName(initialCompany.name);
+      setMode('company');
+      setTitle((current) => current || initialCompany.name);
+      api<Array<{ id: string; name: string; phone: string }>>(`/api/crm/companies/${initialCompany.id}/contacts`)
+        .then((contacts) => {
+          setCompanyContacts(contacts || []);
+          setSelectedContactIds((contacts || []).map((c) => c.id));
+        })
+        .catch(() => { setCompanyContacts([]); setSelectedContactIds([]); });
+    }
+  }, [open, initialCompany, funnel?.id, selectedFunnelId]);
 
   useEffect(() => {
     if (open && funnelData?.stages?.length) {
@@ -73,12 +134,12 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
   }, [open, funnelData]);
 
   const handleSave = () => {
-    if (!funnel || !title.trim() || !stageId) return;
+    if (!selectedFunnelId || !title.trim() || !stageId) return;
     if (mode === "company" && !companyId) return;
     if (mode === "contact" && (!contactName.trim() || !contactPhone.trim())) return;
 
     createDeal.mutate({
-      funnel_id: funnel.id,
+      funnel_id: selectedFunnelId,
       stage_id: stageId,
       company_id: mode === "company" ? companyId : undefined,
       title,
@@ -87,8 +148,11 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
       expected_close_date: expectedCloseDate || undefined,
       description,
       group_id: groupId || undefined,
+      owner_id: ownerId || undefined,
+      lead_source_id: leadSourceId || undefined,
       contact_name: mode === "contact" ? contactName : undefined,
       contact_phone: mode === "contact" ? contactPhone : undefined,
+      contact_ids: mode === "company" && selectedContactIds.length > 0 ? selectedContactIds : undefined,
     } as any);
 
     resetForm();
@@ -109,6 +173,23 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
     setContactName("");
     setContactPhone("");
     setMode("company");
+    setOwnerId("");
+    setLeadSourceId("");
+    setNewSourceName("");
+    setShowNewSource(false);
+    setSelectedContactIds([]);
+    setCompanyContacts([]);
+  };
+
+  const handleCreateSource = async () => {
+    const name = newSourceName.trim();
+    if (!name) return;
+    try {
+      const created = await createLeadSource.mutateAsync({ name });
+      if (created?.id) setLeadSourceId(created.id);
+      setNewSourceName("");
+      setShowNewSource(false);
+    } catch {/* toast handled */}
   };
 
   const isValid = () => {
@@ -126,12 +207,13 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
   return (
     <>
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg max-h-[90vh] flex flex-col" aria-describedby={undefined}>
+      <DialogContent className="max-w-lg max-h-[calc(100dvh-2rem)] !flex !flex-col overflow-hidden" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>Nova Negociação</DialogTitle>
+          <p className="sr-only">Formulário para criar uma nova negociação</p>
         </DialogHeader>
 
-        <ScrollArea className="flex-1">
+        <div className="-mr-3 max-h-[calc(100dvh-12rem)] overflow-y-auto pr-3 scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent">
           <div className="space-y-4 p-1">
             <div className="space-y-2">
               <Label>Título *</Label>
@@ -243,6 +325,40 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
             </div>
 
             <div className="space-y-2">
+              <Label>Funil *</Label>
+              <Select value={selectedFunnelId} onValueChange={(value) => { setSelectedFunnelId(value); setStageId(''); }}>
+                <SelectTrigger><SelectValue placeholder="Selecione o funil" /></SelectTrigger>
+                <SelectContent>
+                  {(funnels || []).map((item) => (
+                    <SelectItem key={item.id} value={item.id!}>{item.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {mode === 'company' && companyContacts.length > 0 && (
+              <div className="space-y-2 rounded-lg border p-3">
+                <Label>Contatos da empresa</Label>
+                <div className="max-h-28 overflow-y-auto space-y-1">
+                  {companyContacts.map((contact) => (
+                    <label key={contact.id} className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={selectedContactIds.includes(contact.id)}
+                        onChange={() => setSelectedContactIds((current) =>
+                          current.includes(contact.id)
+                            ? current.filter((id) => id !== contact.id)
+                            : [...current, contact.id]
+                        )}
+                      />
+                      <span className="truncate">{contact.name} {contact.phone ? `— ${contact.phone}` : ''}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2">
               <Label>Etapa *</Label>
               <Select value={stageId} onValueChange={setStageId}>
                 <SelectTrigger>
@@ -318,6 +434,73 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
               </div>
             ) : null}
 
+            {/* Vendedor responsável */}
+            {canManage && (
+              <div className="space-y-2">
+                <Label className="flex items-center gap-2">
+                  <User className="h-4 w-4" /> Vendedor responsável
+                </Label>
+                <Select value={ownerId || "none"} onValueChange={(v) => setOwnerId(v === "none" ? "" : v)}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Atribuir a um vendedor (opcional)" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">Eu mesmo</SelectItem>
+                    {orgMembers?.map((m) => (
+                      <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            {/* Origem */}
+            <div className="space-y-2">
+              <Label>Origem</Label>
+              {showNewSource ? (
+                <div className="flex gap-2">
+                  <Input
+                    autoFocus
+                    value={newSourceName}
+                    onChange={(e) => setNewSourceName(e.target.value)}
+                    placeholder="Ex: Feira, BNI, Indicação..."
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") { e.preventDefault(); handleCreateSource(); }
+                      if (e.key === "Escape") { setShowNewSource(false); setNewSourceName(""); }
+                    }}
+                  />
+                  <Button type="button" size="sm" onClick={handleCreateSource} disabled={!newSourceName.trim() || createLeadSource.isPending}>
+                    Salvar
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => { setShowNewSource(false); setNewSourceName(""); }}>
+                    Cancelar
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex gap-2">
+                  <Select value={leadSourceId || "none"} onValueChange={(v) => setLeadSourceId(v === "none" ? "" : v)}>
+                    <SelectTrigger className="flex-1">
+                      <SelectValue placeholder="Selecione uma origem (opcional)" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nenhuma</SelectItem>
+                      {leadSources?.filter(s => s.is_active).map((s) => (
+                        <SelectItem key={s.id} value={s.id}>
+                          <div className="flex items-center gap-2">
+                            <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: s.color }} />
+                            {s.name}
+                          </div>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Button type="button" variant="outline" size="icon" title="Nova origem" onClick={() => setShowNewSource(true)}>
+                    <Plus className="h-4 w-4" />
+                  </Button>
+                </div>
+              )}
+            </div>
+
             <div className="space-y-2">
               <Label>Descrição</Label>
               <Textarea
@@ -328,7 +511,7 @@ export function DealFormDialog({ funnel, open, onOpenChange }: DealFormDialogPro
               />
             </div>
           </div>
-        </ScrollArea>
+        </div>
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

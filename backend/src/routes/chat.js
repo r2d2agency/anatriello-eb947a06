@@ -1,39 +1,87 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
+import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template-send.js';
+import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
+import { filenameFromContent } from '../lib/uazapi-media.js';
+import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
+
 
 const router = Router();
-
-// Get user's organization with role
-async function getUserOrganization(userId) {
-  const result = await query(
-    `SELECT om.organization_id, om.role 
-     FROM organization_members om 
-     WHERE om.user_id = $1 
-     LIMIT 1`,
-    [userId]
-  );
-  return result.rows[0] || null;
-}
 
 // Check if user role is view-only (manager = supervisor)
 function isViewOnlyRole(role) {
   return role === 'manager';
 }
 
-// Get user's connections based on their access rights:
-// ALL users (including owner) only see connections assigned via connection_members
-async function getUserConnections(userId) {
-  const specificResult = await query(
-    `SELECT DISTINCT cm.connection_id as id
-     FROM connection_members cm
-     WHERE cm.user_id = $1`,
+// Atendente que escreve numa conversa individual sem dono passa a ser o dono;
+// sem isso ela não apareceria na lista dele. Admin e grupos ficam como estão.
+function claimsOnSend(userOrg, conversation) {
+  const isGroup = conversation.is_group === true || String(conversation.remote_jid || '').includes('@g.us');
+  return !isGroup && !['owner', 'admin'].includes(userOrg?.role);
+}
+
+// Quais conversas o usuário enxerga dentro das conexões dele. Usado na lista e
+// nos contadores das abas, para os números baterem com o que aparece.
+// O parâmetro de número `index` recebe o id do usuário; retorno vazio = sem restrição.
+async function getConversationVisibility(userId, userOrg, index) {
+  if (['owner', 'admin'].includes(userOrg?.role)) return '';
+
+  if (userOrg) {
+    const org = await query(`SELECT modules_enabled FROM organizations WHERE id = $1`, [userOrg.organization_id]);
+    if (org.rows[0]?.modules_enabled?.shared_conversations === true) return '';
+  }
+
+  const groups = await query(`SELECT 1 FROM access_group_members WHERE user_id = $1 LIMIT 1`, [userId]);
+  if (groups.rows.length > 0) {
+    return ` AND (
+      conv.assigned_to = $${index}
+      OR conv.assigned_to IS NULL
+      OR conv.assigned_to IN (
+        SELECT user_id FROM access_group_members
+        WHERE access_group_id IN (
+          SELECT access_group_id FROM access_group_members WHERE user_id = $${index}
+        )
+      )
+    )`;
+  }
+
+  // Padrão (regra da Anatriello, por departamento): supervisor de departamento vê tudo;
+  // os demais veem as próprias, as dos seus departamentos e a fila geral sem departamento.
+  const supervisor = await query(
+    `SELECT 1 FROM department_members WHERE user_id = $1 AND role = 'supervisor' LIMIT 1`,
     [userId]
   );
-  
-  return specificResult.rows.map(r => r.id);
+  if (supervisor.rows.length > 0) return '';
+
+  return ` AND (
+      conv.assigned_to = $${index}
+      OR conv.department_id IN (SELECT department_id FROM department_members WHERE user_id = $${index})
+      OR (conv.department_id IS NULL AND conv.attendance_status = 'waiting')
+    )`;
+}
+
+/** Grava o nome na conversa e na agenda; sem a agenda, o webhook troca pelo nome do perfil do WhatsApp. */
+async function saveConversationContactName(conversation, name, userId) {
+  const digits = (v) => String(v || '').replace(/\D/g, '');
+  const cleanName = String(name || '').trim().slice(0, 255);
+  const phone = digits(conversation.contact_phone) || digits(String(conversation.remote_jid || '').split('@')[0]);
+  // Nome que é só o próprio telefone não é nome
+  if (!cleanName || !phone || /^[\d\s()+-]+$/.test(cleanName)) return;
+
+  await query(`UPDATE conversations SET contact_name = $1, updated_at = NOW() WHERE id = $2`, [cleanName, conversation.id]);
+  await query(
+    `INSERT INTO chat_contacts (connection_id, phone, name, jid, created_by, created_at, updated_at, is_deleted)
+     VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), false)
+     ON CONFLICT (connection_id, phone)
+     DO UPDATE SET name = EXCLUDED.name, updated_at = NOW(), is_deleted = false`,
+    [conversation.connection_id, conversation.contact_phone || phone, cleanName, conversation.remote_jid, userId]
+  );
 }
 
 async function hasColumn(tableName, columnName) {
@@ -65,6 +113,56 @@ async function hasTable(tableName) {
   return Boolean(result.rows[0]?.exists_table);
 }
 
+// Delete all conversations (and their messages/notes/tags) matching a contact's
+// phone/jid within a connection. Used when a contact is deleted from the agenda
+// so its conversation history doesn't survive orphaned.
+async function deleteConversationsForContact(connectionId, phone, jid) {
+  if (!connectionId || (!phone && !jid)) return 0;
+
+  const convResult = await query(
+    `SELECT id FROM conversations WHERE connection_id = $1 AND (contact_phone = $2 OR remote_jid = $3)`,
+    [connectionId, phone || null, jid || null]
+  );
+
+  for (const conv of convResult.rows) {
+    await query(`DELETE FROM conversation_notes WHERE conversation_id = $1`, [conv.id]);
+    await query(`DELETE FROM conversation_tag_links WHERE conversation_id = $1`, [conv.id]);
+    await query(`DELETE FROM chat_messages WHERE conversation_id = $1`, [conv.id]);
+    await query(`DELETE FROM conversations WHERE id = $1`, [conv.id]);
+  }
+
+  return convResult.rows.length;
+}
+
+// Resolve an agenda contact id (which may live in chat_contacts or, for
+// campaign-list-only contacts, in contacts/contact_lists) to its underlying
+// connection/phone/jid, plus whether it's a chat_contacts row (required for
+// contact_tag_links, since that table's FK points at chat_contacts.id).
+async function resolveContactRef(id, connectionIds) {
+  const chatContactLookup = await query(
+    `SELECT id, connection_id, phone, jid FROM chat_contacts WHERE id = $1 AND connection_id = ANY($2)`,
+    [id, connectionIds]
+  );
+  if (chatContactLookup.rows.length > 0) {
+    const row = chatContactLookup.rows[0];
+    return { chatContactId: row.id, connectionId: row.connection_id, phone: row.phone, jid: row.jid };
+  }
+
+  const listContactLookup = await query(
+    `SELECT cl.connection_id, ct.phone
+     FROM contacts ct
+     JOIN contact_lists cl ON cl.id = ct.list_id
+     WHERE ct.id = $1 AND cl.connection_id = ANY($2)`,
+    [id, connectionIds]
+  );
+  if (listContactLookup.rows.length > 0) {
+    const row = listContactLookup.rows[0];
+    return { chatContactId: null, connectionId: row.connection_id, phone: row.phone, jid: null };
+  }
+
+  return null;
+}
+
 // ==========================================
 // CONVERSATIONS
 // ==========================================
@@ -82,60 +180,16 @@ router.get('/conversations/attendance-counts', authenticate, async (req, res) =>
 
     // Get user's role and department membership for visibility
     const userOrg = await getUserOrganization(req.userId);
-    const isAdminOrSupervisor = userOrg && ['owner', 'admin'].includes(userOrg.role);
-    
-    const userDeptsResult = await query(
-      `SELECT department_id, role FROM department_members WHERE user_id = $1`,
-      [req.userId]
-    );
-    const userDepartmentIds = userDeptsResult.rows.map(r => r.department_id);
-    const isSupervisorInAnyDept = userDeptsResult.rows.some(r => r.role === 'supervisor');
 
     let groupFilter = '';
     if (is_group === 'true') {
-      groupFilter = ` AND COALESCE(conv.is_group, false) = true`;
+      groupFilter = ` AND (COALESCE(conv.is_group, false) = true OR conv.remote_jid LIKE '%@g.us')`;
     } else if (is_group === 'false') {
-      groupFilter = ` AND COALESCE(conv.is_group, false) = false`;
+      groupFilter = ` AND COALESCE(conv.is_group, false) = false AND conv.remote_jid NOT LIKE '%@g.us'`;
     }
 
-    // Check if org has shared_conversations enabled
-    let sharedConversations = false;
-    if (userOrg) {
-      try {
-        const orgResult = await query(
-          `SELECT modules_enabled FROM organizations WHERE id = $1`,
-          [userOrg.organization_id]
-        );
-        if (orgResult.rows[0]?.modules_enabled?.shared_conversations) {
-          sharedConversations = true;
-        }
-      } catch {}
-    }
-
-    // Build visibility filter based on user role
-    let visibilityFilter = '';
-    const params = [connectionIds];
-    let paramIndex = 2;
-
-    if (!sharedConversations && !isAdminOrSupervisor && !isSupervisorInAnyDept) {
-      if (userDepartmentIds.length > 0) {
-        visibilityFilter = ` AND (
-          conv.assigned_to = $${paramIndex}
-          OR conv.department_id = ANY($${paramIndex + 1}::uuid[])
-          OR (conv.department_id IS NULL AND conv.attendance_status = 'waiting')
-        )`;
-        params.push(req.userId);
-        params.push(userDepartmentIds);
-        paramIndex += 2;
-      } else {
-        visibilityFilter = ` AND (
-          conv.assigned_to = $${paramIndex}
-          OR (conv.department_id IS NULL AND conv.attendance_status = 'waiting')
-        )`;
-        params.push(req.userId);
-        paramIndex++;
-      }
-    }
+    const visibilityFilter = await getConversationVisibility(req.userId, userOrg, 2);
+    const params = visibilityFilter ? [connectionIds, req.userId] : [connectionIds];
 
     try {
       const result = await query(`
@@ -200,9 +254,9 @@ router.get('/conversations/attendance-stats', authenticate, async (req, res) => 
 
     let groupFilter = '';
     if (is_group === 'true') {
-      groupFilter = ` AND COALESCE(conv.is_group, false) = true`;
+      groupFilter = ` AND (COALESCE(conv.is_group, false) = true OR conv.remote_jid LIKE '%@g.us')`;
     } else if (is_group === 'false') {
-      groupFilter = ` AND COALESCE(conv.is_group, false) = false`;
+      groupFilter = ` AND COALESCE(conv.is_group, false) = false AND conv.remote_jid NOT LIKE '%@g.us'`;
     }
 
     try {
@@ -369,37 +423,64 @@ router.get('/messages/search', authenticate, async (req, res) => {
       return res.json({ results: [] });
     }
 
-    const { q, limit = 50 } = req.query;
+    const { q, limit = 50, from_date, to_date } = req.query;
     
     if (!q || q.length < 2) {
       return res.json({ results: [] });
     }
 
     const searchQuery = `%${q}%`;
-    const maxResults = Math.min(parseInt(limit) || 50, 100);
+    const maxResults = Math.min(parseInt(limit) || 50, 500); // Increased to 500
 
-    const result = await query(`
+    let queryText = `
       SELECT 
         m.id as message_id,
         m.conversation_id,
         m.content,
         m.timestamp,
-        m.is_from_me,
+        COALESCE(m.from_me, false) as is_from_me,
         conv.contact_name,
         conv.contact_phone,
         conv.group_name,
-        conv.is_group
+        (COALESCE(conv.is_group, false) OR conv.remote_jid LIKE '%@g.us') AS is_group,
+        conv.attendance_status
       FROM chat_messages m
       JOIN conversations conv ON conv.id = m.conversation_id
       WHERE conv.connection_id = ANY($1)
         AND m.content ILIKE $2
         AND m.content IS NOT NULL
         AND m.content != ''
-      ORDER BY m.timestamp DESC
-      LIMIT $3
-    `, [connectionIds, searchQuery, maxResults]);
+        AND COALESCE(conv.is_archived, false) = false
+    `;
+
+    const queryParams = [connectionIds, searchQuery];
+    let paramCount = 2;
+
+    if (from_date) {
+      paramCount++;
+      queryText += ` AND m.timestamp >= $${paramCount}`;
+      queryParams.push(from_date + ' 00:00:00');
+    }
+
+    if (to_date) {
+      paramCount++;
+      queryText += ` AND m.timestamp <= $${paramCount}`;
+      queryParams.push(to_date + ' 23:59:59');
+    }
+
+    // Count total results for this search (without limit)
+    const countQueryText = `SELECT COUNT(*) FROM (${queryText}) as search_results`;
+    const countResult = await query(countQueryText, queryParams);
+    const totalCount = parseInt(countResult.rows[0]?.count || 0);
+
+    // Now apply ordering and limit for the actual results
+    const finalQueryText = `${queryText} ORDER BY m.timestamp DESC LIMIT $${paramCount + 1}`;
+    const finalQueryParams = [...queryParams, maxResults];
+
+    const result = await query(finalQueryText, finalQueryParams);
 
     res.json({
+      totalCount,
       results: result.rows.map(row => ({
         message_id: row.message_id,
         conversation_id: row.conversation_id,
@@ -410,6 +491,7 @@ router.get('/messages/search', authenticate, async (req, res) => {
         content: row.content,
         timestamp: row.timestamp,
         is_from_me: row.is_from_me || false,
+        attendance_status: row.attendance_status || 'attending',
       }))
     });
   } catch (error) {
@@ -421,10 +503,9 @@ router.get('/messages/search', authenticate, async (req, res) => {
 router.get('/conversations/unread', authenticate, async (req, res) => {
   try {
     const connectionIds = await getUserConnections(req.userId);
-    const [hasAttendanceStatus, hasIsGroup, hasChatMessages] = await Promise.all([
+    const [hasAttendanceStatus, hasIsGroup] = await Promise.all([
       hasColumn('conversations', 'attendance_status'),
       hasColumn('conversations', 'is_group'),
-      hasTable('chat_messages'),
     ]);
     
     if (connectionIds.length === 0) {
@@ -435,15 +516,8 @@ router.get('/conversations/unread', authenticate, async (req, res) => {
       ? 'conv.attendance_status'
       : 'NULL::text as attendance_status';
     const isGroupSelect = hasIsGroup
-      ? 'COALESCE(conv.is_group, false) as is_group'
-      : 'false as is_group';
-    const lastMessageSelect = hasChatMessages
-      ? '(SELECT content FROM chat_messages WHERE conversation_id = conv.id ORDER BY timestamp DESC LIMIT 1) as last_message,'
-      : 'NULL::text as last_message,';
-    const lastMessageTypeSelect = hasChatMessages
-      ? '(SELECT message_type FROM chat_messages WHERE conversation_id = conv.id ORDER BY timestamp DESC LIMIT 1) as last_message_type'
-      : 'NULL::text as last_message_type';
-
+      ? "(COALESCE(conv.is_group, false) OR conv.remote_jid LIKE '%@g.us') as is_group"
+      : "(conv.remote_jid LIKE '%@g.us') as is_group";
     const result = await query(`
       SELECT 
         conv.id,
@@ -456,10 +530,28 @@ router.get('/conversations/unread', authenticate, async (req, res) => {
         conv.created_at,
         conv.connection_id,
         conn.name as connection_name,
-        ${lastMessageSelect}
-        ${lastMessageTypeSelect}
+        lm.content as last_message,
+        lm.message_type as last_message_type,
+        (SELECT json_build_object(
+          'flow_name', f.name,
+          'node_name', fn.name,
+          'started_at', fs.started_at,
+          'wait_reply_expires_at', fs.wait_reply_expires_at
+        )
+        FROM flow_sessions fs
+        JOIN flows f ON f.id = fs.flow_id
+        LEFT JOIN flow_nodes fn ON fn.flow_id = fs.flow_id AND fn.node_id = fs.current_node_id
+        WHERE fs.conversation_id = conv.id AND fs.is_active = true
+        LIMIT 1
+       ) as active_flow
       FROM conversations conv
       JOIN connections conn ON conn.id = conv.connection_id
+      LEFT JOIN LATERAL (
+        SELECT content, message_type
+        FROM chat_messages 
+        WHERE conversation_id = conv.id 
+        ORDER BY timestamp DESC LIMIT 1
+      ) lm ON true
       WHERE conv.connection_id = ANY($1)
         AND conv.unread_count > 0
         AND conv.is_archived = false
@@ -483,40 +575,203 @@ router.get('/conversations', authenticate, async (req, res) => {
       return res.json([]);
     }
 
-    const { search, tag, assigned, archived, connection, includeEmpty, is_group, attendance_status, department, favorite } = req.query;
-
-    // Get user's role and department membership
-    const userOrg = await getUserOrganization(req.userId);
-    const isAdminOrSupervisor = userOrg && ['owner', 'admin'].includes(userOrg.role);
+    const { 
+      attendance_status, 
+      assigned: assigned_alias,
+      assigned_to = assigned_alias, // a tela envia "assigned"
+      department_id, 
+      search, 
+      limit = 50, 
+      offset = 0,
+      is_group,
+      connection_id: filterConnectionId,
+      show_archived: show_archived_raw = 'false',
+      favorite,
+      has_reply,
+      tag
+    } = req.query;
     
-    const userDeptsResult = await query(
-      `SELECT department_id, role FROM department_members WHERE user_id = $1`,
-      [req.userId]
+    const show_archived = String(show_archived_raw) === 'true';
+
+    const userOrg = await getUserOrganization(req.userId);
+
+    let filter = `conv.connection_id = ANY($1)`;
+    const params = [connectionIds];
+    let paramIndex = 2;
+
+    // Filter by one or more connections (always within the allowed ones)
+    const rawConnections = req.query.connection_ids ?? filterConnectionId;
+    const requested = rawConnections && typeof rawConnections === 'object'
+      ? Object.values(rawConnections)
+      : [rawConnections].filter((v) => v && v !== 'all');
+    if (requested.length > 0) {
+      filter += ` AND conv.connection_id = ANY($${paramIndex})`;
+      params.push(connectionIds.filter((id) => requested.includes(id)));
+      paramIndex++;
+    }
+
+    const visibilityFilter = await getConversationVisibility(req.userId, userOrg, paramIndex);
+    if (visibilityFilter) {
+      filter += visibilityFilter;
+      params.push(req.userId);
+      paramIndex++;
+    }
+
+    // Apply standard filters
+    if (attendance_status) {
+      if (attendance_status === 'attending') {
+        filter += ` AND (conv.attendance_status = 'attending' OR conv.attendance_status IS NULL)`;
+      } else {
+        filter += ` AND conv.attendance_status = $${paramIndex}`;
+        params.push(attendance_status);
+        paramIndex++;
+      }
+    }
+    if (is_group === 'true') {
+      filter += ` AND (COALESCE(conv.is_group, false) = true OR conv.remote_jid LIKE '%@g.us')`;
+    } else if (is_group === 'false') {
+      filter += ` AND COALESCE(conv.is_group, false) = false AND conv.remote_jid NOT LIKE '%@g.us'`;
+    }
+
+    if (show_archived) {
+      filter += ` AND conv.is_archived = true`;
+    } else {
+      filter += ` AND conv.is_archived = false`;
+    }
+
+    if (favorite === 'true') {
+      filter += ` AND COALESCE(conv.is_favorite, false) = true`;
+    }
+
+    // Separates campaign/disparo sends still awaiting a first reply from ones where
+    // the contact already answered - both otherwise sit in attendance_status 'waiting'
+    // with no way to tell them apart.
+    if (has_reply === 'true') {
+      filter += ` AND EXISTS (
+        SELECT 1 FROM chat_messages cm_reply
+        WHERE cm_reply.conversation_id = conv.id AND cm_reply.from_me = false
+      )`;
+    }
+
+    if (tag && tag !== 'all') {
+      filter += ` AND EXISTS (
+        SELECT 1 FROM conversation_tag_links ctl 
+        WHERE ctl.conversation_id = conv.id AND ctl.tag_id = $${paramIndex}
+      )`;
+      params.push(tag);
+      paramIndex++;
+    }
+
+    if (assigned_to === 'me') {
+      filter += ` AND conv.assigned_to = $${paramIndex}`;
+      params.push(req.userId);
+      paramIndex++;
+    } else if (assigned_to === 'unassigned') {
+      filter += ` AND conv.assigned_to IS NULL`;
+    } else if (assigned_to && assigned_to !== 'all') {
+      filter += ` AND conv.assigned_to = $${paramIndex}`;
+      params.push(assigned_to);
+      paramIndex++;
+    }
+
+    if (department_id && department_id !== 'all') {
+      filter += ` AND conv.department_id = $${paramIndex}`;
+      params.push(department_id);
+      paramIndex++;
+    }
+
+    if (search) {
+      filter += ` AND (conv.contact_name ILIKE $${paramIndex} OR conv.contact_phone ILIKE $${paramIndex} OR conv.group_name ILIKE $${paramIndex})`;
+      params.push(`%${search}%`);
+      paramIndex++;
+    }
+
+    // Execute the final query
+    const result = await query(
+      `SELECT conv.*, (COALESCE(conv.is_group, false) OR conv.remote_jid LIKE '%@g.us') AS is_group, conn.name as connection_name, conn.provider as connection_provider, u.name as assigned_name, d.name as department_name,
+        COALESCE(
+          (SELECT json_agg(json_build_object('id', t.id, 'name', t.name, 'color', t.color))
+           FROM conversation_tag_links ctl
+           JOIN conversation_tags t ON t.id = ctl.tag_id
+           WHERE ctl.conversation_id = conv.id
+          ), '[]'::json
+        ) as tags,
+        lm.content as last_message,
+        lm.message_type as last_message_type,
+        lm.timestamp as last_message_at,
+        lm.from_me as last_message_from_me
+       FROM conversations conv
+       JOIN connections conn ON conn.id = conv.connection_id
+       LEFT JOIN users u ON u.id = conv.assigned_to
+       LEFT JOIN departments d ON d.id = conv.department_id
+       LEFT JOIN LATERAL (
+         SELECT content, message_type, timestamp, from_me
+         FROM chat_messages
+         WHERE conversation_id = conv.id
+         ORDER BY timestamp DESC
+         LIMIT 1
+       ) lm ON true
+       WHERE ${filter}
+       ORDER BY COALESCE(conv.is_pinned, false) DESC, conv.last_message_at DESC NULLS LAST, conv.created_at DESC
+       LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+      [...params, parseInt(limit), parseInt(offset)]
     );
-    const userDepartmentIds = userDeptsResult.rows.map(r => r.department_id);
-    const isSupervisorInAnyDept = userDeptsResult.rows.some(r => r.role === 'supervisor');
 
-    // Determine which department(s) to filter by
-    let filterDepartmentIds = null;
-    if (department === 'my') {
-      filterDepartmentIds = userDepartmentIds;
-    } else if (department && department !== 'all') {
-      filterDepartmentIds = [department];
+    res.json(result.rows);
+  } catch (error) {
+    console.error('List conversations error:', error);
+    res.status(500).json({ error: 'Erro ao listar conversas' });
+  }
+});
+
+// Finalize Meta API conversations stuck waiting on the customer for 24h+.
+// Meta's Cloud API only allows free-form replies within 24h of the customer's
+// last message - after that the conversation is effectively dead until the
+// customer writes again, so these just pile up in the "waiting"/"attending"
+// queue with nothing left to do. Manual, on-demand action (not automatic).
+router.post('/conversations/finish-stale', authenticate, async (req, res) => {
+  try {
+    const connectionIds = await getUserConnections(req.userId);
+    if (connectionIds.length === 0) {
+      return res.json({ finished: 0 });
     }
 
-    // Check if org has shared_conversations enabled (must be outside buildQuery which is sync)
-    let sharedConversations = false;
-    if (userOrg) {
-      try {
-        const orgResult = await query(
-          `SELECT modules_enabled FROM organizations WHERE id = $1`,
-          [userOrg.organization_id]
-        );
-        if (orgResult.rows[0]?.modules_enabled?.shared_conversations) {
-          sharedConversations = true;
-        }
-      } catch {}
-    }
+    // Postgres doesn't allow a LATERAL subquery in an UPDATE...FROM clause to
+    // reference the target table (conv), so the "last message per conversation"
+    // lookup has to be a plain CTE joined by conversation_id instead.
+    const result = await query(
+      `WITH last_msgs AS (
+         SELECT DISTINCT ON (conversation_id) conversation_id, from_me, timestamp
+         FROM chat_messages
+         ORDER BY conversation_id, timestamp DESC
+       )
+       UPDATE conversations conv
+       SET attendance_status = 'finished', updated_at = NOW()
+       FROM connections conn, last_msgs lm
+       WHERE conv.connection_id = conn.id
+         AND conv.id = lm.conversation_id
+         AND conn.provider = 'meta'
+         AND conv.connection_id = ANY($1)
+         AND conv.attendance_status IN ('waiting', 'attending')
+         AND conv.is_archived = false
+         AND lm.from_me = true
+         AND lm.timestamp < NOW() - INTERVAL '24 hours'
+       RETURNING conv.id`,
+      [connectionIds]
+    );
+
+    res.json({ finished: result.rowCount });
+  } catch (error) {
+    console.error('Finish stale conversations error:', error);
+    res.status(500).json({ error: 'Erro ao finalizar conversas paradas' });
+  }
+});
+
+// Skip the rest of the existing list conversations implementation by jumping ahead
+const oldListConversationsEnd = true;
+
+/*
+
 
     const buildQuery = (supportsAttendance = true, supportsDepartment = true) => {
       let sql = `
@@ -535,7 +790,19 @@ router.get('/conversations', authenticate, async (req, res) => {
             ), '[]'::json
           ) as tags,
           (SELECT content FROM chat_messages WHERE conversation_id = conv.id ORDER BY timestamp DESC LIMIT 1) as last_message,
-          (SELECT message_type FROM chat_messages WHERE conversation_id = conv.id ORDER BY timestamp DESC LIMIT 1) as last_message_type
+         (SELECT message_type FROM chat_messages WHERE conversation_id = conv.id ORDER BY timestamp DESC LIMIT 1) as last_message_type,
+         (SELECT json_build_object(
+            'flow_name', f.name,
+            'node_name', fn.name,
+            'started_at', fs.started_at,
+            'wait_reply_expires_at', fs.wait_reply_expires_at
+          )
+          FROM flow_sessions fs
+          JOIN flows f ON f.id = fs.flow_id
+          LEFT JOIN flow_nodes fn ON fn.flow_id = fs.flow_id AND fn.node_id = fs.current_node_id
+          WHERE fs.conversation_id = conv.id AND fs.is_active = true
+          LIMIT 1
+         ) as active_flow
         FROM conversations conv
         JOIN connections conn ON conn.id = conv.connection_id
         LEFT JOIN users u ON u.id = conv.assigned_to
@@ -575,7 +842,7 @@ router.get('/conversations', authenticate, async (req, res) => {
 
       // Filter by search
       if (search) {
-        sql += ` AND (conv.contact_name ILIKE $${paramIndex} OR conv.contact_phone ILIKE $${paramIndex} OR conv.group_name ILIKE $${paramIndex})`;
+        sql += ` AND (conv.contact_name ILIKE $${paramIndex} OR conv.contact_phone ILIKE $${paramIndex} OR conv.group_name ILIKE $${paramIndex} OR EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.conversation_id = conv.id AND cm.content ILIKE $${paramIndex} LIMIT 1))`;
         params.push(`%${search}%`);
         paramIndex++;
       }
@@ -604,7 +871,7 @@ router.get('/conversations', authenticate, async (req, res) => {
       }
 
       // Filter by attendance status
-      if (supportsAttendance) {
+      if (supportsAttendance && attendance_status && !search) {
         if (attendance_status === 'waiting') {
           sql += ` AND conv.attendance_status = 'waiting'`;
         } else if (attendance_status === 'attending') {
@@ -626,7 +893,7 @@ router.get('/conversations', authenticate, async (req, res) => {
       // 6. Admin/Supervisor/Owner can see everything
       
       if (supportsDepartment && !sharedConversations && !isAdminOrSupervisor && !isSupervisorInAnyDept) {
-        // Non-admin users: apply visibility restrictions
+        // Non-admin users: apply visibility restrictions if shared_conversations is OFF
         if (userDepartmentIds.length > 0) {
           // User has departments: can see their department conversations + assigned to them + waiting without department
           sql += ` AND (
@@ -663,6 +930,19 @@ router.get('/conversations', authenticate, async (req, res) => {
       // Order by pinned first, then by last_message_at
       sql += ` ORDER BY COALESCE(conv.is_pinned, false) DESC, conv.last_message_at DESC NULLS LAST, conv.created_at DESC`;
 
+      // Add pagination
+      if (limit) {
+        sql += ` LIMIT $${paramIndex}`;
+        params.push(parseInt(limit));
+        paramIndex++;
+      }
+
+      if (offset) {
+        sql += ` OFFSET $${paramIndex}`;
+        params.push(parseInt(offset));
+        paramIndex++;
+      }
+
       return { sql, params };
     };
 
@@ -693,8 +973,10 @@ router.get('/conversations', authenticate, async (req, res) => {
   }
 });
 
+*/
 // Sync group names - fetch from provider for groups with missing names
 router.post('/sync-group-names', authenticate, async (req, res) => {
+
   try {
     const connectionIds = await getUserConnections(req.userId);
     if (connectionIds.length === 0) return res.json({ updated: 0 });
@@ -867,6 +1149,37 @@ router.get('/stats', authenticate, async (req, res) => {
   }
 });
 
+// List all conversations for a phone number (read-only, no auto-create)
+router.get('/conversations/list-by-phone/:phone', authenticate, async (req, res) => {
+  try {
+    const connectionIds = await getUserConnections(req.userId);
+    if (connectionIds.length === 0) return res.json([]);
+    const digits = String(req.params.phone || '').replace(/\D/g, '');
+    const needle = digits.length > 11 ? digits.slice(-11) : digits;
+    if (!needle) return res.json([]);
+    const result = await query(
+      `SELECT conv.id, conv.contact_name, conv.contact_phone, conv.remote_jid,
+              conv.last_message_at, conv.created_at, conv.attendance_status,
+              conn.name AS connection_name, u.name AS assigned_name
+       FROM conversations conv
+       JOIN connections conn ON conn.id = conv.connection_id
+       LEFT JOIN users u ON u.id = conv.assigned_to
+       WHERE conv.connection_id = ANY($1)
+         AND (
+           regexp_replace(COALESCE(conv.contact_phone, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
+           OR regexp_replace(COALESCE(conv.remote_jid, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
+         )
+       ORDER BY conv.last_message_at DESC NULLS LAST
+       LIMIT 100`,
+      [connectionIds, needle]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error listing conversations by phone:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Find conversation by phone number
 router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
   try {
@@ -891,6 +1204,7 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         u.name as assigned_name,
         COALESCE(
           (SELECT json_agg(json_build_object('id', t.id, 'name', t.name, 'color', t.color))
@@ -942,7 +1256,7 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
         (connection_id, remote_jid, contact_phone, contact_name, assigned_to, is_archived, unread_count, attendance_status, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, false, 0, 'attending', NOW(), NOW())
        RETURNING *`,
-      [activeConnectionId, remoteJid, createPhone, createPhone, req.userId]
+      [activeConnectionId, remoteJid, normalizedPhone, normalizedPhone, req.userId]
     );
 
     // Try to find contact name from contacts/chat_contacts
@@ -963,6 +1277,7 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         u.name as assigned_name,
         '[]'::json as tags
       FROM conversations conv
@@ -990,6 +1305,7 @@ router.get('/conversations/:id', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         conn.instance_name,
         conn.api_url,
         conn.api_key,
@@ -1172,6 +1488,34 @@ router.post('/conversations/:id/favorite', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Favorite conversation error:', error);
     res.status(500).json({ error: 'Erro ao favoritar conversa' });
+  }
+});
+
+// Mute/Unmute conversation (silences push notifications)
+router.post('/conversations/:id/mute', authenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { muted } = req.body;
+    const connectionIds = await getUserConnections(req.userId);
+
+    const check = await query(
+      `SELECT id FROM conversations WHERE id = $1 AND connection_id = ANY($2)`,
+      [id, connectionIds]
+    );
+
+    if (check.rows.length === 0) {
+      return res.status(404).json({ error: 'Conversa não encontrada' });
+    }
+
+    await query(
+      `UPDATE conversations SET is_muted = COALESCE($1, false), updated_at = NOW() WHERE id = $2`,
+      [!!muted, id]
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Mute conversation error:', error);
+    res.status(500).json({ error: 'Erro ao silenciar conversa' });
   }
 });
 
@@ -1510,6 +1854,41 @@ router.delete('/conversations/:id', authenticate, async (req, res) => {
   }
 });
 
+// Junta conversas do mesmo contato separadas pelo formato do número (55 / 9º dígito). Admin only.
+// body: { dry_run?: boolean } — dry_run devolve só a prévia, sem alterar nada.
+router.post('/conversations/merge-phone-duplicates', authenticate, async (req, res) => {
+  try {
+    const roleCheck = await query(
+      `SELECT om.role FROM organization_members om WHERE om.user_id = $1`,
+      [req.userId]
+    );
+    const userRole = roleCheck.rows[0]?.role;
+    if (!userRole || !['owner', 'admin'].includes(userRole)) {
+      return res.status(403).json({ error: 'Apenas administradores podem executar esta ação' });
+    }
+
+    const connectionIds = await getUserConnections(req.userId);
+    if (req.body?.dry_run) {
+      const groups = await findPhoneDuplicates(connectionIds);
+      return res.json({
+        dry_run: true,
+        groups: groups.length,
+        conversations_to_merge: groups.reduce((n, g) => n + g.merge.length, 0),
+        items: groups,
+      });
+    }
+
+    const result = await mergePhoneDuplicates(connectionIds);
+    res.json({
+      ...result,
+      message: `${result.merged} conversa(s) duplicada(s) juntada(s) em ${result.groups} contato(s); ${result.messages_moved} mensagem(ns) movida(s).`,
+    });
+  } catch (error) {
+    console.error('Merge phone duplicates error:', error);
+    res.status(500).json({ error: 'Erro ao juntar conversas duplicadas' });
+  }
+});
+
 // Clean up duplicate @lid conversations (Admin only)
 router.post('/conversations/cleanup-duplicates', authenticate, async (req, res) => {
   try {
@@ -1660,7 +2039,7 @@ router.post('/conversations/cleanup-empty', authenticate, async (req, res) => {
 router.get('/conversations/:id/messages', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
-    const { limit = 50, before } = req.query;
+     const { limit = 50, before, days } = req.query;
     const connectionIds = await getUserConnections(req.userId);
 
     // Check access
@@ -1691,11 +2070,26 @@ router.get('/conversations/:id/messages', authenticate, async (req, res) => {
     const params = [id];
     let paramIndex = 2;
 
-    if (before) {
-      sql += ` AND m.timestamp < $${paramIndex}`;
-      params.push(before);
-      paramIndex++;
-    }
+      if (before) {
+        sql += ` AND m.timestamp < $${paramIndex}`;
+        params.push(before);
+        paramIndex++;
+      } else if (days && parseInt(days) > 0) {
+        // Filtra pelos últimos N dias, mas SEMPRE inclui pelo menos as 50 mensagens mais
+        // recentes da conversa. Sem isso, uma conversa parada há mais de N dias aparecia
+        // vazia (as mensagens continuam no banco, só não eram exibidas).
+        sql += ` AND (
+          m.timestamp >= NOW() - ($${paramIndex}::int * INTERVAL '1 day')
+          OR m.id IN (
+            SELECT id FROM chat_messages
+            WHERE conversation_id = $1
+            ORDER BY timestamp DESC
+            LIMIT 50
+          )
+        )`;
+        params.push(parseInt(days));
+        paramIndex++;
+      }
 
     sql += ` ORDER BY m.timestamp DESC LIMIT $${paramIndex}`;
     params.push(parseInt(limit));
@@ -1720,10 +2114,10 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
     }
 
     const { id } = req.params;
-    const { content, message_type = 'text', media_url, media_mimetype, quoted_message_id } = req.body;
+    const { content, message_type = 'text', media_url, media_mimetype, quoted_message_id, filename, duration } = req.body;
     const connectionIds = await getUserConnections(req.userId);
 
-    // Get conversation with connection details (including W-API fields)
+    // Get conversation with connection details (including W-API, UAZAPI and Meta fields)
     const convResult = await query(
       `SELECT 
         conv.*,
@@ -1733,6 +2127,12 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
         conn.provider,
         conn.instance_id,
         conn.wapi_token,
+        conn.uazapi_url,
+        conn.uazapi_token,
+        conn.meta_token,
+        conn.meta_phone_number_id,
+        conn.meta_waba_id,
+        conn.phone_number,
         conn.status as connection_status
       FROM conversations conv
       JOIN connections conn ON conn.id = conv.connection_id
@@ -1746,12 +2146,42 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
 
     const conversation = convResult.rows[0];
 
-    // For W-API, consider connected if has instance_id and token (status may not be updated yet)
+    // For W-API/UAZAPI, tolerate stale DB status and fall back to live status check.
     const provider = whatsappProvider.detectProvider(conversation);
     const isConnected = conversation.connection_status === 'connected' || 
-      (provider === 'wapi' && conversation.instance_id && conversation.wapi_token);
+      (provider === 'meta_inbox' && conversation.connection_status === 'inbox') ||
+      (provider === 'wapi' && conversation.instance_id && conversation.wapi_token) ||
+      (provider === 'uazapi' && (conversation.instance_id || (conversation.uazapi_url && conversation.uazapi_token)));
 
-    if (!isConnected) {
+    let resolvedConnected = Boolean(isConnected);
+
+    if (!resolvedConnected) {
+      try {
+        const liveStatus = await whatsappProvider.checkStatus(conversation);
+        const rawStatus = liveStatus?.status || 'disconnected';
+        const phoneNumber = liveStatus?.phoneNumber || conversation.phone_number || null;
+        const resolvedStatus =
+          conversation.connection_status === 'connected' && rawStatus === 'disconnected' && liveStatus?.transient
+            ? 'connected'
+            : rawStatus;
+
+        if (conversation.connection_status !== resolvedStatus || conversation.phone_number !== phoneNumber) {
+          await query(
+            'UPDATE connections SET status = $1, phone_number = $2, updated_at = NOW() WHERE id = $3',
+            [resolvedStatus, phoneNumber, conversation.connection_id]
+          );
+        }
+
+        resolvedConnected =
+          resolvedStatus === 'connected' ||
+          (provider === 'wapi' && conversation.instance_id && conversation.wapi_token) ||
+          (provider === 'uazapi' && (conversation.instance_id || (conversation.uazapi_url && conversation.uazapi_token)));
+      } catch (statusError) {
+        console.warn('[Chat] Live status check failed during send:', statusError?.message || statusError);
+      }
+    }
+
+    if (!resolvedConnected) {
       return res.status(400).json({ error: 'Conexão não está ativa' });
     }
 
@@ -1761,22 +2191,45 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
     // ============================================================
     const tempMessageId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-    const messageResult = await query(
-      `INSERT INTO chat_messages 
-        (conversation_id, message_id, from_me, sender_id, content, message_type, media_url, media_mimetype, quoted_message_id, status, timestamp)
-       VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, 'pending', NOW())
-       RETURNING *`,
-      [
-        id,
-        tempMessageId,
-        req.userId,
-        content,
-        message_type,
-        media_url || null,
-        media_mimetype || null,
-        quoted_message_id || null,
-      ]
-    );
+    const chatMessagesHasConnectionId = await hasColumn('chat_messages', 'connection_id');
+    let messageResult;
+
+    if (chatMessagesHasConnectionId) {
+      messageResult = await query(
+        `INSERT INTO chat_messages 
+          (conversation_id, message_id, from_me, sender_id, content, message_type, media_url, media_mimetype, quoted_message_id, status, timestamp, connection_id)
+         VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, 'pending', NOW(), $9)
+         RETURNING *`,
+        [
+          id,
+          tempMessageId,
+          req.userId,
+          content,
+          message_type,
+          media_url || null,
+          media_mimetype || null,
+          quoted_message_id || null,
+          conversation.connection_id
+        ]
+      );
+    } else {
+      messageResult = await query(
+        `INSERT INTO chat_messages 
+          (conversation_id, message_id, from_me, sender_id, content, message_type, media_url, media_mimetype, quoted_message_id, status, timestamp)
+         VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, 'pending', NOW())
+         RETURNING *`,
+        [
+          id,
+          tempMessageId,
+          req.userId,
+          content,
+          message_type,
+          media_url || null,
+          media_mimetype || null,
+          quoted_message_id || null,
+        ]
+      );
+    }
 
     const savedMessage = messageResult.rows[0];
 
@@ -1789,28 +2242,15 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
            attendance_status = CASE WHEN attendance_status = 'waiting' THEN 'attending' ELSE attendance_status END,
            accepted_by = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE accepted_by END,
            accepted_at = CASE WHEN attendance_status = 'waiting' THEN NOW() ELSE accepted_at END,
-           assigned_to = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE assigned_to END
+           assigned_to = CASE
+             WHEN attendance_status = 'waiting' THEN $2::uuid
+             WHEN $3::boolean THEN COALESCE(assigned_to, $2::uuid)
+             ELSE assigned_to END
        WHERE id = $1`,
-      [id, req.userId]
+      [id, req.userId, claimsOnSend(userOrg, conversation)]
     );
 
-    // ============================================================
-    // Return response immediately (optimistic)
-    // ============================================================
-    res.status(201).json(savedMessage);
-
-    // ============================================================
-    // PAUSE AI AGENT: When a human sends a message, pause the AI
-    // so it doesn't respond on top of the human agent
-    // ============================================================
-    pauseSessionForHumanReply(id).catch(err => {
-      console.error('Error pausing AI agent session:', err.message);
-    });
-
-    // ============================================================
-    // ASYNC: Send to WhatsApp via unified provider (Evolution or W-API)
-    // ============================================================
-    (async () => {
+    const sendSavedMessageToWhatsapp = async () => {
       try {
         // IMPORTANT: groups must keep the full JID (@g.us). If we strip it,
         // providers will send to an invalid destination.
@@ -1828,36 +2268,227 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
           }
         }
 
+        // Parse interactive menu content for clean display in local DB
+        let cleanContent = content;
+        if (message_type === 'interactive_menu') {
+          try {
+            const data = typeof content === 'string' ? JSON.parse(content) : content;
+            if (data && data.text) {
+              cleanContent = data.text;
+              if (data.footer) cleanContent += `\n_${data.footer}_`;
+            }
+          } catch (e) {}
+        }
+
         // Use unified provider to send message
         const result = await whatsappProvider.sendMessage(
           conversation,
           to,
           content,
           message_type,
-          media_url
+          media_url,
+          filename,
+          duration,
+          media_mimetype
         );
 
         if (result.success) {
-          // Update message with provider message_id and status='sent'
-          await query(
-            `UPDATE chat_messages SET message_id = $1, status = 'sent' WHERE id = $2`,
-            [result.messageId || null, savedMessage.id]
+          // Update message with provider message_id, status='sent' and clean content
+          const sentUpdate = await query(
+            `UPDATE chat_messages
+             SET message_id = COALESCE($1, message_id),
+                 status = 'sent',
+                 content = $3,
+                 error_message = NULL
+             WHERE id = $2
+             RETURNING *`,
+            [result.messageId || null, savedMessage.id, cleanContent]
           );
+          return { success: true, message: sentUpdate.rows[0] || savedMessage };
         } else {
           throw new Error(result.error || 'Falha ao enviar mensagem');
         }
       } catch (bgError) {
         console.error('Background send error:', bgError.message);
         // Mark as failed so UI can show error state, include error message for diagnostics
-        await query(
-          `UPDATE chat_messages SET status = 'failed', error_message = $2 WHERE id = $1`,
+        const failedUpdate = await query(
+          `UPDATE chat_messages SET status = 'failed', error_message = $2 WHERE id = $1 RETURNING *`,
           [savedMessage.id, bgError.message || 'Erro desconhecido']
         ).catch(() => {});
+        return {
+          success: false,
+          error: bgError.message || 'Erro desconhecido',
+          message: failedUpdate?.rows?.[0] || savedMessage,
+        };
       }
-    })();
+    };
+
+    // ============================================================
+    // PAUSE AI AGENT: When a human sends a message, pause the AI
+    // so it doesn't respond on top of the human agent
+    // ============================================================
+    pauseSessionForHumanReply(id).catch(err => {
+      console.error('Error pausing AI agent session:', err.message);
+    });
+
+    const shouldWaitForProvider = Boolean(media_url) && ['image', 'video', 'audio', 'document', 'sticker', 'gif', 'ptv'].includes(String(message_type || '').toLowerCase());
+
+    if (shouldWaitForProvider) {
+      const sendResult = await sendSavedMessageToWhatsapp();
+      if (sendResult.success) {
+        return res.status(201).json(sendResult.message || savedMessage);
+      }
+
+      return res.status(502).json({
+        error: sendResult.error || 'Falha ao enviar mídia para o WhatsApp',
+        message: sendResult.message || savedMessage,
+      });
+    }
+
+    // ============================================================
+    // Return response immediately for text/interactive messages (optimistic)
+    // ============================================================
+    res.status(201).json(savedMessage);
+
+    // ============================================================
+    // ASYNC: Send to WhatsApp via unified provider (Evolution or W-API)
+    // ============================================================
+    sendSavedMessageToWhatsapp();
   } catch (error) {
     console.error('Send message error:', error);
     res.status(500).json({ error: error.message || 'Erro ao enviar mensagem' });
+  }
+});
+
+// Send Meta template message
+router.post('/conversations/:id/send-template', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (userOrg && isViewOnlyRole(userOrg.role)) {
+      return res.status(403).json({ error: 'Sem permissão' });
+    }
+
+    const { id } = req.params;
+    const { template_name, language, components, param_values } = req.body;
+    const connectionIds = await getUserConnections(req.userId);
+
+    const convResult = await query(
+      `SELECT conv.*, conn.meta_token, conn.meta_phone_number_id, conn.meta_waba_id, conn.provider, conn.status as connection_status
+       FROM conversations conv
+       JOIN connections conn ON conn.id = conv.connection_id
+       WHERE conv.id = $1 AND conv.connection_id = ANY($2)`,
+      [id, connectionIds]
+    );
+
+    if (convResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Conversa não encontrada' });
+    }
+
+    const conversation = convResult.rows[0];
+
+    if (conversation.provider !== 'meta') {
+      return res.status(400).json({ error: 'Templates só podem ser enviados em conexões Meta' });
+    }
+
+    if (!conversation.meta_token || !conversation.meta_phone_number_id) {
+      return res.status(400).json({ error: 'Token ou Phone Number ID não configurados' });
+    }
+
+    const cleanPhone = String(conversation.contact_phone || conversation.remote_jid || '').replace(/\D/g, '');
+    if (!cleanPhone) {
+      return res.status(400).json({ error: 'Telefone do contato não encontrado' });
+    }
+
+    // Build template components with parameter values using unified helper
+    
+    const templateComponents = buildTemplateComponents(components || [], param_values || {}, {
+      name: conversation.contact_name || '',
+      phone: cleanPhone,
+    });
+
+    // Send template via Meta API
+    const metaBody = {
+      messaging_product: 'whatsapp',
+      to: cleanPhone,
+      type: 'template',
+      template: {
+        name: template_name,
+        language: { code: language || 'pt_BR' },
+        ...(templateComponents.length > 0 ? { components: templateComponents } : {}),
+      },
+    };
+
+    console.log('[Template Send] Payload:', JSON.stringify(metaBody, null, 2));
+
+    const response = await fetch(
+      `https://graph.facebook.com/v21.0/${conversation.meta_phone_number_id}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${conversation.meta_token}`,
+        },
+        body: JSON.stringify(metaBody),
+      }
+    );
+
+    const result = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const metaErr = result?.error || {};
+      const errorMsg = metaErr.error_user_msg || metaErr.message || `HTTP ${response.status}`;
+      console.error('Meta template send error:', { status: response.status, metaBody, metaError: metaErr });
+      const isParamError = /param/i.test(errorMsg) || /variable/i.test(errorMsg) || response.status === 400;
+      return res.status(response.status).json({ 
+        error: errorMsg, 
+        meta_error_code: metaErr.code, 
+        meta_error_subcode: metaErr.error_subcode,
+        details: isParamError ? 'Verifique se todos os parâmetros {{1}}, {{2}}... foram preenchidos corretamente.' : undefined
+      });
+    }
+
+    const metaMessageId = result?.messages?.[0]?.id || `template_${Date.now()}`;
+
+    // Build readable content from template using unified helper
+    
+    const bodyComp = (components || []).find(c => (c.type || '').toUpperCase() === 'BODY');
+    let readableContent = bodyComp?.text || template_name;
+    const contactObj = { name: conversation.contact_name || '', phone: cleanPhone };
+    
+    if (param_values) {
+      Object.entries(param_values).forEach(([key, value]) => {
+        readableContent = readableContent.replace(key, resolveParamValue(value, contactObj));
+      });
+    }
+
+    // Save to DB
+    const messageResult = await query(
+      `INSERT INTO chat_messages 
+        (conversation_id, message_id, from_me, sender_id, content, message_type, status, timestamp)
+       VALUES ($1, $2, true, $3, $4, 'text', 'sent', NOW())
+       RETURNING *`,
+      [id, metaMessageId, req.userId, `📋 ${readableContent}`]
+    );
+
+    // Update conversation
+    await query(
+      `UPDATE conversations 
+       SET last_message_at = NOW(), updated_at = NOW(),
+           attendance_status = CASE WHEN attendance_status = 'waiting' THEN 'attending' ELSE attendance_status END,
+           accepted_by = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE accepted_by END,
+           accepted_at = CASE WHEN attendance_status = 'waiting' THEN NOW() ELSE accepted_at END,
+           assigned_to = CASE
+             WHEN attendance_status = 'waiting' THEN $2::uuid
+             WHEN $3::boolean THEN COALESCE(assigned_to, $2::uuid)
+             ELSE assigned_to END
+       WHERE id = $1`,
+      [id, req.userId, claimsOnSend(userOrg, conversation)]
+    );
+
+    res.status(201).json(messageResult.rows[0]);
+  } catch (error) {
+    console.error('Send template error:', error);
+    res.status(500).json({ error: error.message || 'Erro ao enviar template' });
   }
 });
 
@@ -1880,7 +2511,8 @@ router.patch('/conversations/:id/messages/:messageId', authenticate, async (req,
     // Get message + connection info
     const msgResult = await query(
       `SELECT m.*, conv.remote_jid, conv.is_group, conv.contact_phone,
-              conn.provider, conn.instance_id, conn.wapi_token, conn.api_url, conn.api_key, conn.instance_name
+              conn.provider, conn.instance_id, conn.wapi_token, conn.api_url, conn.api_key, conn.instance_name,
+              conn.meta_token, conn.meta_phone_number_id, conn.uazapi_url, conn.uazapi_token
        FROM chat_messages m
        JOIN conversations conv ON conv.id = m.conversation_id
        JOIN connections conn ON conn.id = conv.connection_id
@@ -1895,26 +2527,30 @@ router.patch('/conversations/:id/messages/:messageId', authenticate, async (req,
 
     const msg = msgResult.rows[0];
 
-    // Update in DB
+    const previousContent = msg.content || '';
+    const phone = msg.is_group ? msg.remote_jid : (msg.contact_phone || msg.remote_jid?.replace('@s.whatsapp.net', '').replace('@c.us', ''));
+
+    // Sempre confirmar no WhatsApp antes de marcar como editado localmente.
+    // Caso contrário, o chat mostra "editado" mas a mensagem segue intacta no WhatsApp.
+    const editResult = await whatsappProvider.editMessage(msg, phone, msg.message_id, content.trim(), {
+      originalText: previousContent,
+    });
+
+    if (!editResult?.success) {
+      console.error('[chat.edit] Provider edit failed:', editResult?.error, 'provider=', msg.provider, 'message_id=', msg.message_id);
+      return res.status(400).json({ error: editResult?.error || 'Falha ao editar mensagem no WhatsApp' });
+    }
+
     await query(
-      `UPDATE chat_messages SET content = $1, is_edited = true WHERE id = $2`,
-      [content.trim(), messageId]
+      `UPDATE chat_messages
+       SET content = $1,
+           is_edited = true,
+           message_id = COALESCE($3, message_id)
+       WHERE id = $2`,
+      [content.trim(), messageId, editResult.messageId || null]
     );
 
-    // Try to edit on WhatsApp (async, non-blocking)
-    res.json({ success: true });
-
-    (async () => {
-      try {
-        if (msg.provider === 'wapi' && msg.instance_id && msg.wapi_token && msg.message_id) {
-          const { editMessage } = await import('../lib/wapi-provider.js');
-          const phone = msg.is_group ? msg.remote_jid : (msg.contact_phone || msg.remote_jid?.replace('@s.whatsapp.net', ''));
-          await editMessage(msg.instance_id, msg.wapi_token, msg.message_id, phone, content.trim());
-        }
-      } catch (err) {
-        console.error('Edit message on WhatsApp error:', err.message);
-      }
-    })();
+    return res.json({ success: true, messageId: editResult.messageId || msg.message_id });
   } catch (error) {
     console.error('Edit message error:', error);
     res.status(500).json({ error: 'Erro ao editar mensagem' });
@@ -1934,7 +2570,9 @@ router.delete('/conversations/:id/messages/:messageId', authenticate, async (req
 
     const msgResult = await query(
       `SELECT m.*, conv.remote_jid, conv.is_group, conv.contact_phone,
-              conn.provider, conn.instance_id, conn.wapi_token, conn.api_url, conn.api_key, conn.instance_name
+              conn.provider, conn.instance_id, conn.wapi_token, conn.api_url, conn.api_key, conn.instance_name,
+              conn.meta_token, conn.meta_phone_number_id,
+              conn.uazapi_url, conn.uazapi_token
        FROM chat_messages m
        JOIN conversations conv ON conv.id = m.conversation_id
        JOIN connections conn ON conn.id = conv.connection_id
@@ -1949,26 +2587,31 @@ router.delete('/conversations/:id/messages/:messageId', authenticate, async (req
 
     const msg = msgResult.rows[0];
 
-    // Mark as deleted in DB
+    // Apaga primeiro no WhatsApp para garantir que o estado local reflita o real.
+    const phone = msg.is_group ? msg.remote_jid : (msg.contact_phone || msg.remote_jid?.replace('@s.whatsapp.net', '').replace('@c.us', ''));
+    let waResult = { success: false, error: 'Provider não suportado' };
+    try {
+      waResult = await whatsappProvider.deleteMessage(msg, phone, msg.message_id, {
+        originalText: msg.content || msg.message_content || '',
+      });
+    } catch (err) {
+      console.error('Delete message on WhatsApp error:', err.message);
+      waResult = { success: false, error: err.message };
+    }
+
+    if (!waResult?.success) {
+      return res.status(400).json({
+        error: waResult?.error || 'Falha ao apagar no WhatsApp',
+      });
+    }
+
+    // Marca como apagada no banco apenas após sucesso no WhatsApp
     await query(
       `UPDATE chat_messages SET is_deleted = true WHERE id = $1`,
       [messageId]
     );
 
-    res.json({ success: true });
-
-    // Try to delete on WhatsApp (async)
-    (async () => {
-      try {
-        if (msg.provider === 'wapi' && msg.instance_id && msg.wapi_token && msg.message_id) {
-          const { deleteMessage } = await import('../lib/wapi-provider.js');
-          const phone = msg.is_group ? msg.remote_jid : (msg.contact_phone || msg.remote_jid?.replace('@s.whatsapp.net', ''));
-          await deleteMessage(msg.instance_id, msg.wapi_token, msg.message_id, phone);
-        }
-      } catch (err) {
-        console.error('Delete message on WhatsApp error:', err.message);
-      }
-    })();
+    res.json({ success: true, warning: waResult?.warning });
   } catch (error) {
     console.error('Delete message error:', error);
     res.status(500).json({ error: 'Erro ao apagar mensagem' });
@@ -2069,6 +2712,224 @@ router.get('/tags/with-count', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Get tags with count error:', error);
     res.status(500).json({ error: 'Erro ao buscar tags' });
+  }
+});
+
+// Get contacts (conversations) that have a given tag, with last customer reply info
+router.get('/tags/:id/contacts', authenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { start_date, end_date, sort = 'recent' } = req.query;
+    const userOrg = await getUserOrganization(req.userId);
+    const organizationId = userOrg?.organization_id;
+
+    if (!organizationId) {
+      return res.status(400).json({ error: 'Usuário não pertence a uma organização' });
+    }
+
+    const tagResult = await query(
+      `SELECT id FROM conversation_tags WHERE id = $1 AND organization_id = $2`,
+      [id, organizationId]
+    );
+    if (tagResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Tag não encontrada' });
+    }
+
+    const connectionIds = await getUserConnections(req.userId);
+    if (connectionIds.length === 0) {
+      return res.json([]);
+    }
+
+    const isAdminOrSupervisor = userOrg && ['owner', 'admin'].includes(userOrg.role);
+
+    let sharedConversations = false;
+    let accessGroupIds = [];
+    try {
+      const orgResult = await query(
+        `SELECT modules_enabled FROM organizations WHERE id = $1`,
+        [organizationId]
+      );
+      if (orgResult.rows[0]?.modules_enabled?.shared_conversations === true) {
+        sharedConversations = true;
+      }
+      const agResult = await query(
+        `SELECT access_group_id FROM access_group_members WHERE user_id = $1`,
+        [req.userId]
+      );
+      accessGroupIds = agResult.rows.map(r => r.access_group_id);
+    } catch {}
+
+    let filter = `conv.connection_id = ANY($1) AND ctl.tag_id = $2`;
+    const params = [connectionIds, id];
+    let paramIndex = 3;
+
+    if (!isAdminOrSupervisor && !sharedConversations) {
+      if (accessGroupIds.length > 0) {
+        filter += ` AND (
+          conv.assigned_to = $${paramIndex}
+          OR conv.assigned_to IS NULL
+          OR conv.assigned_to IN (
+            SELECT user_id FROM access_group_members
+            WHERE access_group_id IN (
+              SELECT access_group_id FROM access_group_members WHERE user_id = $${paramIndex}
+            )
+          )
+        )`;
+        params.push(req.userId);
+        paramIndex++;
+      } else {
+        filter += ` AND (conv.assigned_to = $${paramIndex} OR (conv.assigned_to IS NULL AND conv.attendance_status = 'waiting'))`;
+        params.push(req.userId);
+        paramIndex++;
+      }
+    }
+
+    if (start_date) {
+      filter += ` AND lc.timestamp >= $${paramIndex}`;
+      params.push(`${start_date} 00:00:00`);
+      paramIndex++;
+    }
+    if (end_date) {
+      filter += ` AND lc.timestamp <= $${paramIndex}`;
+      params.push(`${end_date} 23:59:59.999`);
+      paramIndex++;
+    }
+
+    let orderClause = 'lc.timestamp DESC NULLS LAST, lm.timestamp DESC NULLS LAST';
+    if (sort === 'oldest') {
+      orderClause = 'lc.timestamp ASC NULLS LAST, lm.timestamp ASC NULLS LAST';
+    } else if (sort === 'name') {
+      orderClause = 'COALESCE(conv.contact_name, conv.group_name, conv.contact_phone) ASC NULLS LAST';
+    }
+
+    const result = await query(
+      `SELECT conv.id as conversation_id, NULL::uuid as contact_id, 'conversation' as type,
+        conv.connection_id, conv.contact_name, conv.contact_phone,
+        (COALESCE(conv.is_group, false) OR conv.remote_jid LIKE '%@g.us') AS is_group,
+        conv.group_name, conv.attendance_status, conv.is_archived,
+        conn.name as connection_name, u.name as assigned_name,
+        lm.content as last_message, lm.timestamp as last_message_at,
+        lc.content as last_customer_message, lc.timestamp as last_customer_message_at
+       FROM conversations conv
+       JOIN conversation_tag_links ctl ON ctl.conversation_id = conv.id
+       JOIN connections conn ON conn.id = conv.connection_id
+       LEFT JOIN users u ON u.id = conv.assigned_to
+       LEFT JOIN LATERAL (
+         SELECT content, timestamp
+         FROM chat_messages
+         WHERE conversation_id = conv.id
+         ORDER BY timestamp DESC
+         LIMIT 1
+       ) lm ON true
+       LEFT JOIN LATERAL (
+         SELECT content, timestamp
+         FROM chat_messages
+         WHERE conversation_id = conv.id AND from_me = false
+         ORDER BY timestamp DESC
+         LIMIT 1
+       ) lc ON true
+       WHERE ${filter}
+       ORDER BY ${orderClause}`,
+      params
+    );
+
+    // Also include agenda contacts (chat_contacts) tagged directly via
+    // contact_tag_links — these don't have a conversation yet, so the query
+    // above can't reach them. Skip any phone already returned above so a
+    // contact that *does* have a conversation isn't shown twice.
+    const alreadyPhones = new Set(
+      result.rows.map(r => `${r.connection_id}:${r.contact_phone}`)
+    );
+
+    const contactTagResult = await query(
+      `SELECT cc.id as contact_id, cc.connection_id, cc.name as contact_name, cc.phone as contact_phone,
+        conn.name as connection_name
+       FROM chat_contacts cc
+       JOIN contact_tag_links ctl ON ctl.contact_id = cc.id
+       JOIN connections conn ON conn.id = cc.connection_id
+       WHERE ctl.tag_id = $1
+         AND cc.connection_id = ANY($2)
+         AND COALESCE(cc.is_deleted, false) = false
+       ORDER BY cc.name ASC NULLS LAST`,
+      [id, connectionIds]
+    );
+
+    const contactOnlyRows = contactTagResult.rows
+      .filter(r => !alreadyPhones.has(`${r.connection_id}:${r.contact_phone}`))
+      .map(r => ({
+        conversation_id: null,
+        contact_id: r.contact_id,
+        type: 'contact',
+        connection_id: r.connection_id,
+        contact_name: r.contact_name,
+        contact_phone: r.contact_phone,
+        is_group: false,
+        group_name: null,
+        attendance_status: null,
+        is_archived: false,
+        connection_name: r.connection_name,
+        assigned_name: null,
+        last_message: null,
+        last_message_at: null,
+        last_customer_message: null,
+        last_customer_message_at: null,
+      }));
+
+    res.json([...result.rows, ...contactOnlyRows]);
+  } catch (error) {
+    console.error('Get tag contacts error:', error);
+    res.status(500).json({ error: 'Erro ao buscar contatos da tag' });
+  }
+});
+
+// Add an agenda contact to a tag (search-and-attach from the Tags page).
+router.post('/tags/:id/contacts', authenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { contact_id } = req.body;
+
+    if (!contact_id) {
+      return res.status(400).json({ error: 'contact_id é obrigatório' });
+    }
+
+    const userOrg = await getUserOrganization(req.userId);
+    const tagResult = await query(
+      `SELECT id FROM conversation_tags WHERE id = $1 AND organization_id = $2`,
+      [id, userOrg?.organization_id]
+    );
+    if (tagResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Tag não encontrada' });
+    }
+
+    const connectionIds = await getUserConnections(req.userId);
+    const ref = await resolveContactRef(contact_id, connectionIds);
+    if (!ref || !ref.connectionId || !ref.phone) {
+      return res.status(404).json({ error: 'Contato não encontrado' });
+    }
+
+    const convResult = await query(
+      `SELECT id FROM conversations WHERE connection_id = $1 AND (contact_phone = $2 OR remote_jid = $3) LIMIT 1`,
+      [ref.connectionId, ref.phone, ref.jid || null]
+    );
+
+    if (convResult.rows.length > 0) {
+      await query(
+        `INSERT INTO conversation_tag_links (conversation_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [convResult.rows[0].id, id]
+      );
+    } else if (ref.chatContactId) {
+      await query(
+        `INSERT INTO contact_tag_links (contact_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [ref.chatContactId, id]
+      );
+    } else {
+      return res.status(400).json({ error: 'Este contato ainda não está na agenda de conversas' });
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Add contact to tag error:', error);
+    res.status(500).json({ error: 'Erro ao adicionar contato à tag' });
   }
 });
 
@@ -2604,6 +3465,33 @@ router.post('/conversations/:id/notes', authenticate, async (req, res) => {
       [id, req.userId, content.trim()]
     );
 
+    // Also link note to CRM deals for this contact
+    try {
+      const contactResult = await query(
+        `SELECT contact_phone FROM conversations WHERE id = $1`,
+        [id]
+      );
+      const phone = contactResult.rows[0]?.contact_phone;
+      if (phone) {
+        const dealsResult = await query(
+          `SELECT d.id FROM crm_deals d
+           JOIN crm_deal_contacts dc ON dc.deal_id = d.id
+           JOIN contacts c ON c.id = dc.contact_id
+           WHERE c.phone = $1 AND d.status = 'open'`,
+          [phone]
+        );
+        for (const deal of dealsResult.rows) {
+          await query(
+            `INSERT INTO crm_deal_history (deal_id, user_id, action, notes)
+             VALUES ($1, $2, $3, $4)`,
+            [deal.id, req.userId, 'note', content.trim()]
+          );
+        }
+      }
+    } catch (e) {
+      console.error('Error auto-syncing chat note to CRM:', e);
+    }
+
     // Get user name
     const user = await query(`SELECT name FROM users WHERE id = $1`, [req.userId]);
     const note = {
@@ -2734,7 +3622,8 @@ router.get('/conversations/:id/scheduled', authenticate, async (req, res) => {
 router.post('/conversations/:id/schedule', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
-    const { content, message_type = 'text', media_url, media_mimetype, scheduled_at, timezone = 'America/Sao_Paulo' } = req.body;
+    const { content, message_type = 'text', media_url, media_mimetype, scheduled_at, timezone = 'America/Sao_Paulo', send_text_separate = false,
+      template_name, template_language = 'pt_BR', template_components = null, template_params = null } = req.body;
     const connectionIds = await getUserConnections(req.userId);
 
     if (!scheduled_at) {
@@ -2757,20 +3646,26 @@ router.post('/conversations/:id/schedule', authenticate, async (req, res) => {
     }
 
     const result = await query(
-      `INSERT INTO scheduled_messages 
-        (conversation_id, connection_id, sender_id, content, message_type, media_url, media_mimetype, scheduled_at, timezone)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `INSERT INTO scheduled_messages
+        (conversation_id, connection_id, sender_id, content, message_type, media_url, media_mimetype, scheduled_at, timezone, send_text_separate,
+         template_name, template_language, template_components, template_params)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING *`,
       [
         id,
         convResult.rows[0].connection_id,
         req.userId,
         content,
-        message_type,
+        template_name ? 'template' : message_type,
         media_url || null,
         media_mimetype || null,
         scheduledDate,
-        timezone
+        timezone,
+        send_text_separate,
+        template_name || null,
+        template_language || 'pt_BR',
+        template_components ? JSON.stringify(template_components) : null,
+        template_params ? JSON.stringify(template_params) : null,
       ]
     );
 
@@ -3287,7 +4182,13 @@ router.get('/contacts', authenticate, async (req, res) => {
            AND (conv.remote_jid IS NULL OR conv.remote_jid NOT LIKE '%@g.us')
          ON CONFLICT (connection_id, phone)
          DO UPDATE SET
-           name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
+           name = CASE
+             WHEN chat_contacts.name IS NULL
+               OR chat_contacts.name = ''
+               OR regexp_replace(chat_contacts.name, '\D', '', 'g') = regexp_replace(COALESCE(chat_contacts.phone, ''), '\D', '', 'g')
+             THEN COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name)
+             ELSE chat_contacts.name
+           END,
            jid = COALESCE(EXCLUDED.jid, chat_contacts.jid),
            updated_at = NOW()
          WHERE COALESCE(chat_contacts.is_deleted, false) = false`,
@@ -3322,7 +4223,7 @@ router.get('/contacts', authenticate, async (req, res) => {
         combined.*
       FROM (
         -- Source 1: chat_contacts (from conversations auto-populate + manual adds)
-        SELECT 
+        SELECT
           cc.id,
           cc.name,
           cc.phone,
@@ -3330,10 +4231,24 @@ router.get('/contacts', authenticate, async (req, res) => {
           cc.connection_id,
           c.name as connection_name,
           EXISTS (
-            SELECT 1 FROM conversations conv 
+            SELECT 1 FROM conversations conv
             WHERE conv.connection_id = cc.connection_id
               AND (conv.contact_phone = cc.phone OR conv.remote_jid = cc.jid)
           ) as has_conversation,
+          COALESCE(
+            (SELECT json_agg(json_build_object('id', t.id, 'name', t.name, 'color', t.color))
+             FROM (
+               SELECT tag_id FROM contact_tag_links WHERE contact_id = cc.id
+               UNION
+               SELECT ctl.tag_id
+               FROM conversations conv
+               JOIN conversation_tag_links ctl ON ctl.conversation_id = conv.id
+               WHERE conv.connection_id = cc.connection_id
+                 AND (conv.contact_phone = cc.phone OR conv.remote_jid = cc.jid)
+             ) merged_tags
+             JOIN conversation_tags t ON t.id = merged_tags.tag_id
+            ), '[]'::json
+          ) as tags,
           cc.created_at
         FROM chat_contacts cc
         JOIN connections c ON c.id = cc.connection_id
@@ -3354,10 +4269,11 @@ router.get('/contacts', authenticate, async (req, res) => {
           cl.connection_id,
           cn.name as connection_name,
           EXISTS (
-            SELECT 1 FROM conversations conv 
+            SELECT 1 FROM conversations conv
             WHERE conv.connection_id = cl.connection_id
               AND conv.contact_phone = ct.phone
           ) as has_conversation,
+          '[]'::json as tags,
           ct.created_at
         FROM contacts ct
         JOIN contact_lists cl ON cl.id = ct.list_id
@@ -3392,18 +4308,51 @@ router.patch('/contacts/:id', authenticate, async (req, res) => {
     }
 
     const result = await query(
-      `UPDATE chat_contacts 
+      `UPDATE chat_contacts
        SET name = $1, updated_at = NOW()
        WHERE id = $2 AND connection_id = ANY($3)
        RETURNING *`,
       [name.trim(), id, connectionIds]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Contato não encontrado' });
+    let updatedContact = result.rows[0];
+
+    if (!updatedContact) {
+      // Not a chat_contacts row: the agenda list also includes contacts that
+      // only exist via contact_lists (campaign lists), not chat_contacts.
+      const listResult = await query(
+        `UPDATE contacts ct
+         SET name = $1
+         FROM contact_lists cl
+         WHERE ct.id = $2
+           AND ct.list_id = cl.id
+           AND cl.connection_id = ANY($3)
+         RETURNING ct.*, cl.connection_id`,
+        [name.trim(), id, connectionIds]
+      );
+
+      if (listResult.rows.length === 0) {
+        return res.status(404).json({ error: 'Contato não encontrado' });
+      }
+
+      updatedContact = listResult.rows[0];
     }
 
-    res.json(result.rows[0]);
+    await query(
+      `UPDATE conversations
+       SET contact_name = $1, updated_at = NOW()
+       WHERE connection_id = $2
+         AND (
+           contact_phone = $3
+           OR remote_jid = $4
+           OR remote_jid = $5
+           OR regexp_replace(COALESCE(contact_phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE($3, ''), '\\D', '', 'g')
+           OR regexp_replace(split_part(COALESCE(remote_jid, ''), '@', 1), '\\D', '', 'g') = regexp_replace(COALESCE($3, ''), '\\D', '', 'g')
+         )`,
+      [name.trim(), updatedContact.connection_id, updatedContact.phone, `${updatedContact.phone}@s.whatsapp.net`, `${updatedContact.phone}@c.us`]
+    );
+
+    res.json(updatedContact);
   } catch (error) {
     console.error('Update chat contact error:', error);
     res.status(500).json({ error: 'Erro ao atualizar contato' });
@@ -3440,8 +4389,14 @@ router.post('/contacts/by-phone', authenticate, async (req, res) => {
       `UPDATE conversations
        SET contact_name = $1, updated_at = NOW()
        WHERE connection_id = $2
-         AND (contact_phone = $3 OR remote_jid LIKE $4 OR remote_jid LIKE $5)`,
-      [name.trim(), connection_id, phone, `${phone}@s.whatsapp.net`, `${phone}@%`]
+         AND (
+           contact_phone = $3 
+           OR remote_jid = $4 
+           OR remote_jid = $5
+           OR regexp_replace(COALESCE(contact_phone, ''), '\\D', '', 'g') = regexp_replace(COALESCE($3, ''), '\\D', '', 'g')
+           OR regexp_replace(split_part(COALESCE(remote_jid, ''), '@', 1), '\\D', '', 'g') = regexp_replace(COALESCE($3, ''), '\\D', '', 'g')
+         )`,
+      [name.trim(), connection_id, phone, `${phone}@s.whatsapp.net`, `${phone}@c.us`]
     );
 
     res.json(contactResult.rows[0]);
@@ -3452,31 +4407,156 @@ router.post('/contacts/by-phone', authenticate, async (req, res) => {
 });
 
 // Delete contact from agenda (soft delete to prevent reappearing from conversation sync)
+//
+// The agenda list merges two sources for the same phone (chat_contacts +
+// contacts from campaign contact_lists) via DISTINCT ON, showing only one id.
+// If we only deleted the row matching the clicked id, a duplicate row for the
+// same phone in the *other* table would survive and resurface on next load,
+// making the deletion look like it silently failed. So once we resolve which
+// phone/connection the clicked id belongs to, we delete every row for that
+// phone in BOTH tables.
 router.delete('/contacts/:id', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
     const connectionIds = await getUserConnections(req.userId);
 
-    const result = await query(
+    const ref = await resolveContactRef(id, connectionIds);
+    if (!ref || !ref.connectionId || !ref.phone) {
+      return res.status(404).json({ error: 'Contato não encontrado' });
+    }
+    const { connectionId, phone, jid } = ref;
+
+    const conversationsDeleted = await deleteConversationsForContact(connectionId, phone, jid);
+
+    // Soft-delete every chat_contacts row for this phone within the connection
+    const chatDeleteResult = await query(
       `UPDATE chat_contacts
        SET is_deleted = true, deleted_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND connection_id = ANY($2)
+       WHERE connection_id = $1 AND phone = $2
        RETURNING id`,
-      [id, connectionIds]
+      [connectionId, phone]
     );
 
-    if (result.rows.length === 0) {
+    // Hard-delete every matching row from campaign contact_lists too
+    const listDeleteResult = await query(
+      `DELETE FROM contacts
+       WHERE phone = $1 AND list_id IN (
+         SELECT id FROM contact_lists WHERE connection_id = $2
+       )
+       RETURNING id`,
+      [phone, connectionId]
+    );
+
+    if (chatDeleteResult.rows.length === 0 && listDeleteResult.rows.length === 0) {
       return res.status(404).json({ error: 'Contato não encontrado' });
     }
 
-    res.json({ success: true });
+    res.json({ success: true, conversations_deleted: conversationsDeleted });
   } catch (error) {
     console.error('Delete chat contact error:', error);
     res.status(500).json({ error: 'Erro ao excluir contato' });
   }
 });
 
+// Add a tag to an agenda contact.
+// If the contact currently has a matching conversation, the tag is stored on
+// conversation_tag_links (same place the Chat UI reads from, so it stays in
+// sync automatically). Otherwise it's stored on contact_tag_links, which
+// requires the id to be a chat_contacts row (campaign-list-only contacts
+// can't be tagged yet).
+router.post('/contacts/:id/tags', authenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { tag_id } = req.body;
+
+    if (!tag_id) {
+      return res.status(400).json({ error: 'tag_id é obrigatório' });
+    }
+
+    const connectionIds = await getUserConnections(req.userId);
+    const ref = await resolveContactRef(id, connectionIds);
+    if (!ref || !ref.connectionId || !ref.phone) {
+      return res.status(404).json({ error: 'Contato não encontrado' });
+    }
+
+    const userOrg = await getUserOrganization(req.userId);
+    const tagResult = await query(
+      `SELECT id FROM conversation_tags WHERE id = $1 AND organization_id = $2`,
+      [tag_id, userOrg?.organization_id]
+    );
+    if (tagResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Tag não encontrada' });
+    }
+
+    const convResult = await query(
+      `SELECT id FROM conversations WHERE connection_id = $1 AND (contact_phone = $2 OR remote_jid = $3) LIMIT 1`,
+      [ref.connectionId, ref.phone, ref.jid || null]
+    );
+
+    if (convResult.rows.length > 0) {
+      await query(
+        `INSERT INTO conversation_tag_links (conversation_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [convResult.rows[0].id, tag_id]
+      );
+    } else if (ref.chatContactId) {
+      await query(
+        `INSERT INTO contact_tag_links (contact_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [ref.chatContactId, tag_id]
+      );
+    } else {
+      return res.status(400).json({ error: 'Este contato ainda não está na agenda de conversas' });
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Add tag to contact error:', error);
+    res.status(500).json({ error: 'Erro ao adicionar tag ao contato' });
+  }
+});
+
+// Remove a tag from an agenda contact — removes it wherever it's stored
+// (contact_tag_links and/or a matching conversation's conversation_tag_links).
+router.delete('/contacts/:id/tags/:tagId', authenticate, async (req, res) => {
+  try {
+    const { id, tagId } = req.params;
+    const connectionIds = await getUserConnections(req.userId);
+
+    const ref = await resolveContactRef(id, connectionIds);
+    if (!ref || !ref.connectionId || !ref.phone) {
+      return res.status(404).json({ error: 'Contato não encontrado' });
+    }
+
+    if (ref.chatContactId) {
+      await query(
+        `DELETE FROM contact_tag_links WHERE contact_id = $1 AND tag_id = $2`,
+        [ref.chatContactId, tagId]
+      );
+    }
+
+    const convResult = await query(
+      `SELECT id FROM conversations WHERE connection_id = $1 AND (contact_phone = $2 OR remote_jid = $3)`,
+      [ref.connectionId, ref.phone, ref.jid || null]
+    );
+    for (const conv of convResult.rows) {
+      await query(
+        `DELETE FROM conversation_tag_links WHERE conversation_id = $1 AND tag_id = $2`,
+        [conv.id, tagId]
+      );
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Remove tag from contact error:', error);
+    res.status(500).json({ error: 'Erro ao remover tag do contato' });
+  }
+});
+
 // Bulk delete contacts from agenda (soft delete)
+//
+// Same duplicate-across-tables issue as the single-delete route above: resolve
+// each selected id to its (connection_id, phone), dedupe, then delete every
+// row for that phone in both chat_contacts and campaign contact_lists so no
+// duplicate survives to resurface in the agenda.
 router.post('/contacts/bulk-delete', authenticate, async (req, res) => {
   try {
     const { contact_ids } = req.body;
@@ -3487,17 +4567,61 @@ router.post('/contacts/bulk-delete', authenticate, async (req, res) => {
 
     const connectionIds = await getUserConnections(req.userId);
 
-    const result = await query(
-      `UPDATE chat_contacts
-       SET is_deleted = true, deleted_at = NOW(), updated_at = NOW()
-       WHERE id = ANY($1) AND connection_id = ANY($2)
-       RETURNING id`,
+    const chatContactsLookup = await query(
+      `SELECT id, connection_id, phone, jid FROM chat_contacts WHERE id = ANY($1) AND connection_id = ANY($2)`,
+      [contact_ids, connectionIds]
+    );
+    const listContactsLookup = await query(
+      `SELECT ct.id, cl.connection_id, ct.phone
+       FROM contacts ct
+       JOIN contact_lists cl ON cl.id = ct.list_id
+       WHERE ct.id = ANY($1) AND cl.connection_id = ANY($2)`,
       [contact_ids, connectionIds]
     );
 
-    res.json({ 
-      success: true, 
-      deleted: result.rows.length 
+    // Dedupe (connection_id, phone) pairs across both sources
+    const refsByKey = new Map();
+    for (const row of chatContactsLookup.rows) {
+      refsByKey.set(`${row.connection_id}:${row.phone}`, { connection_id: row.connection_id, phone: row.phone, jid: row.jid });
+    }
+    for (const row of listContactsLookup.rows) {
+      const key = `${row.connection_id}:${row.phone}`;
+      if (!refsByKey.has(key)) {
+        refsByKey.set(key, { connection_id: row.connection_id, phone: row.phone, jid: null });
+      }
+    }
+
+    let conversationsDeleted = 0;
+    let contactsDeleted = 0;
+    for (const ref of refsByKey.values()) {
+      conversationsDeleted += await deleteConversationsForContact(ref.connection_id, ref.phone, ref.jid);
+
+      const chatDeleteResult = await query(
+        `UPDATE chat_contacts
+         SET is_deleted = true, deleted_at = NOW(), updated_at = NOW()
+         WHERE connection_id = $1 AND phone = $2
+         RETURNING id`,
+        [ref.connection_id, ref.phone]
+      );
+
+      const listDeleteResult = await query(
+        `DELETE FROM contacts
+         WHERE phone = $1 AND list_id IN (
+           SELECT id FROM contact_lists WHERE connection_id = $2
+         )
+         RETURNING id`,
+        [ref.phone, ref.connection_id]
+      );
+
+      if (chatDeleteResult.rows.length > 0 || listDeleteResult.rows.length > 0) {
+        contactsDeleted++;
+      }
+    }
+
+    res.json({
+      success: true,
+      deleted: contactsDeleted,
+      conversations_deleted: conversationsDeleted
     });
   } catch (error) {
     console.error('Bulk delete chat contacts error:', error);
@@ -3539,7 +4663,8 @@ router.post('/conversations', authenticate, async (req, res) => {
     const connection = connResult.rows[0];
     const provider = whatsappProvider.detectProvider(connection);
     let isConnected = connection.status === 'connected' ||
-      (provider === 'wapi' && connection.instance_id);
+      (provider === 'wapi' && connection.instance_id) ||
+      (provider === 'uazapi' && connection.instance_id);
 
     if (!isConnected) {
       try {
@@ -3559,7 +4684,8 @@ router.post('/conversations', authenticate, async (req, res) => {
         }
 
         isConnected = resolvedStatus === 'connected' ||
-          (provider === 'wapi' && connection.instance_id);
+          (provider === 'wapi' && connection.instance_id) ||
+          (provider === 'uazapi' && connection.instance_id);
       } catch (statusError) {
         console.warn('[Chat] Live status check failed:', statusError?.message || statusError);
       }
@@ -3613,13 +4739,32 @@ router.post('/conversations', authenticate, async (req, res) => {
     );
 
     if (existingConv.rows.length > 0) {
-      // Update contact name if provided and different
+      // Quem inicia a conversa assume o atendimento, menos se outro atendente
+      // já está com ela (ou se o usuário só pode visualizar).
+      // Conversa sem nome recebe o informado mesmo que seja de outro atendente
       if (contact_name) {
         await query(
           `UPDATE conversations SET contact_name = $1, updated_at = NOW() 
            WHERE id = $2 AND (contact_name IS NULL OR contact_name = contact_phone OR contact_name = '')`,
           [contact_name, existingConv.rows[0].id]
         );
+      }
+      const userOrg = await getUserOrganization(req.userId);
+      if (!isViewOnlyRole(userOrg?.role)) {
+        const claimed = await query(
+          `UPDATE conversations
+           SET assigned_to = $1,
+               accepted_by = CASE WHEN attendance_status = 'attending' THEN accepted_by ELSE $1 END,
+               accepted_at = CASE WHEN attendance_status = 'attending' THEN accepted_at ELSE NOW() END,
+               attendance_status = 'attending',
+               is_archived = false,
+               updated_at = NOW()
+           WHERE id = $2
+             AND (assigned_to IS NULL OR assigned_to = $1 OR attendance_status = 'finished')
+           RETURNING *`,
+          [req.userId, existingConv.rows[0].id]
+        );
+        if (claimed.rows[0]) await saveConversationContactName(claimed.rows[0], contact_name, req.userId);
       }
       
       // Return existing conversation
@@ -3641,7 +4786,12 @@ router.post('/conversations', authenticate, async (req, res) => {
         WHERE conv.id = $1`,
         [existingConv.rows[0].id]
       );
-      return res.json({ ...fullConv.rows[0], existed: true });
+      const conv = fullConv.rows[0];
+      return res.json({
+        ...conv,
+        existed: true,
+        attended_by_other: conv.assigned_to && conv.assigned_to !== req.userId ? conv.assigned_name : null,
+      });
     }
 
     // Create new conversation - when user creates manually, they are attending it
@@ -3654,6 +4804,7 @@ router.post('/conversations', authenticate, async (req, res) => {
     );
 
     const conversation = result.rows[0];
+    await saveConversationContactName(conversation, contact_name, req.userId);
 
     // Return full conversation with connection info
     const fullConv = await query(
@@ -3680,9 +4831,270 @@ router.post('/conversations', authenticate, async (req, res) => {
 // CALL LOGS - Voice call tracking
 // ==========================================
 
+const typeLabels = {
+  outgoing: '📞 Ligação realizada',
+  incoming: '📲 Ligação recebida',
+  missed: '📵 Ligação perdida',
+};
+
+router.post('/deals/:dealId/call-log', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'No organization' });
+
+    const dealResult = await query(
+      `SELECT d.id, d.title
+       FROM crm_deals d
+       WHERE d.id = $1 AND d.organization_id = $2
+       LIMIT 1`,
+      [req.params.dealId, userOrg.organization_id]
+    );
+    const deal = dealResult.rows[0];
+    if (!deal) return res.status(404).json({ error: 'Negociação não encontrada' });
+
+    const phonesResult = await query(
+      `SELECT COALESCE(cnt.phone, cc.phone) AS phone
+       FROM crm_deal_contacts dc
+       LEFT JOIN contacts cnt ON cnt.id = dc.contact_id
+       LEFT JOIN chat_contacts cc ON cc.id = dc.contact_id
+       WHERE dc.deal_id = $1`,
+      [req.params.dealId]
+    );
+
+    let conversationId = null;
+    let contactPhone = null;
+    for (const row of phonesResult.rows) {
+      const digits = String(row.phone || '').replace(/\D/g, '');
+      if (digits.length < 8) continue;
+      contactPhone = row.phone;
+      const convResult = await query(
+        `SELECT id FROM conversations
+         WHERE connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
+           AND regexp_replace(COALESCE(contact_phone, ''), '\\D', '', 'g') LIKE $2
+         ORDER BY last_message_at DESC NULLS LAST
+         LIMIT 1`,
+        [userOrg.organization_id, `%${digits.slice(-11)}%`]
+      );
+      if (convResult.rows[0]?.id) {
+        conversationId = convResult.rows[0].id;
+        break;
+      }
+    }
+
+    const { call_type, outcome, duration_seconds, notes } = req.body;
+    const result = conversationId
+      ? await query(
+          `INSERT INTO chat_messages
+            (conversation_id, message_id, from_me, sender_id, content, message_type, status, timestamp)
+           VALUES ($1, $2, true, $3, $4, 'call_log', 'sent', NOW())
+           RETURNING *`,
+          [
+            conversationId,
+            `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            req.userId,
+            `${typeLabels[call_type] || '📞 Chamada'} - ${outcome || 'Sem resultado'}`,
+          ]
+        ).catch(() => null)
+      : null;
+
+    await query(
+      `INSERT INTO call_logs
+       (organization_id, conversation_id, deal_id, user_id, contact_name, contact_phone,
+        call_type, outcome, duration_seconds, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        userOrg.organization_id,
+        conversationId,
+        req.params.dealId,
+        req.userId,
+        null,
+        contactPhone,
+        call_type || 'outgoing',
+        outcome || 'answered',
+        Number(duration_seconds || 0),
+        notes || null,
+      ]
+    );
+
+    await query(`UPDATE crm_deals SET last_activity_at = NOW() WHERE id = $1`, [req.params.dealId]);
+    res.status(201).json(result?.rows?.[0] || { success: true });
+  } catch (error) {
+    if (error.code === '42P01') return res.status(500).json({ error: 'Tabela de ligações ainda não foi criada. Reinicie o backend.' });
+    console.error('Error logging deal call:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/prospects/:prospectId/call-log', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'No organization' });
+    const prospectResult = await query(
+      `SELECT id, name, phone FROM crm_prospects WHERE id = $1 AND organization_id = $2 LIMIT 1`,
+      [req.params.prospectId, userOrg.organization_id]
+    );
+    const prospect = prospectResult.rows[0];
+    if (!prospect) return res.status(404).json({ error: 'Prospect não encontrado' });
+
+    const { call_type, outcome, duration_seconds, notes } = req.body;
+    await query(
+      `INSERT INTO call_logs
+       (organization_id, conversation_id, prospect_id, user_id, contact_name, contact_phone,
+        call_type, outcome, duration_seconds, notes)
+       VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        userOrg.organization_id,
+        prospect.id,
+        req.userId,
+        prospect.name,
+        prospect.phone,
+        call_type || 'outgoing',
+        outcome || 'answered',
+        Number(duration_seconds || 0),
+        notes || null,
+      ]
+    );
+    res.status(201).json({ success: true });
+  } catch (error) {
+    if (error.code === '42P01') return res.status(500).json({ error: 'Tabela de ligações ainda não foi criada. Reinicie o backend.' });
+    console.error('Error logging prospect call:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/prospects/:prospectId/call-logs', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT cl.*, u.name AS user_name
+       FROM call_logs cl LEFT JOIN users u ON u.id = cl.user_id
+       WHERE cl.prospect_id = $1 AND cl.organization_id = $2
+       ORDER BY cl.created_at DESC LIMIT 200`,
+      [req.params.prospectId, userOrg.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching prospect call logs:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/deals/:dealId/call-logs', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'No organization' });
+    const result = await query(
+      `SELECT cl.*, u.name AS user_name
+       FROM call_logs cl
+       LEFT JOIN users u ON u.id = cl.user_id
+       WHERE cl.deal_id = $1 AND cl.organization_id = $2
+       ORDER BY cl.created_at DESC
+       LIMIT 200`,
+      [req.params.dealId, userOrg.organization_id]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    if (error.code === '42P01') return res.json([]);
+    console.error('Error fetching deal call logs:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/call-logs/report', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'No organization' });
+
+    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
+    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const params = [userOrg.organization_id, startDate, endDate];
+    let extra = '';
+    if (req.query.user_id && req.query.user_id !== 'all') {
+      params.push(req.query.user_id);
+      extra += ` AND cl.user_id = $${params.length}`;
+    }
+    if (req.query.outcome && req.query.outcome !== 'all') {
+      params.push(req.query.outcome);
+      extra += ` AND cl.outcome = $${params.length}`;
+    }
+    if (req.query.contact) {
+      params.push(`%${req.query.contact}%`);
+      extra += ` AND (cl.contact_name ILIKE $${params.length} OR cl.contact_phone ILIKE $${params.length})`;
+    }
+
+    const [summary, byUser, byOutcome, daily, calls] = await Promise.all([
+      query(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE cl.outcome = 'answered')::int AS answered,
+                COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds,
+                COUNT(DISTINCT cl.contact_phone)::int AS contacts
+         FROM call_logs cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}`,
+        params
+      ),
+      query(
+        `SELECT u.id AS user_id, u.name AS user_name, COUNT(*)::int AS total,
+                COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds,
+                COUNT(*) FILTER (WHERE cl.outcome = 'answered')::int AS answered
+         FROM call_logs cl LEFT JOIN users u ON u.id = cl.user_id
+         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+         GROUP BY u.id, u.name ORDER BY total DESC`,
+        params
+      ),
+      query(
+        `SELECT cl.outcome, COUNT(*)::int AS total, COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds
+         FROM call_logs cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+         GROUP BY cl.outcome ORDER BY total DESC`,
+        params
+      ),
+      query(
+        `SELECT cl.created_at::date AS day, COUNT(*)::int AS total,
+                COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds
+         FROM call_logs cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+         GROUP BY cl.created_at::date ORDER BY day`,
+        params
+      ),
+      query(
+        `SELECT cl.id, cl.created_at, cl.call_type, cl.outcome, cl.duration_seconds, cl.notes,
+                cl.contact_name, cl.contact_phone, u.name AS user_name, cl.conversation_id,
+                conv.contact_name AS conversation_contact
+         FROM call_logs cl
+         LEFT JOIN users u ON u.id = cl.user_id
+         LEFT JOIN conversations conv ON conv.id = cl.conversation_id
+         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+         ORDER BY cl.created_at DESC LIMIT 500`,
+        params
+      ),
+    ]);
+
+    res.json({
+      period: { start_date: startDate, end_date: endDate },
+      summary: summary.rows[0] || { total: 0, answered: 0, duration_seconds: 0, contacts: 0 },
+      byUser: byUser.rows,
+      byOutcome: byOutcome.rows,
+      daily: daily.rows,
+      calls: calls.rows,
+    });
+  } catch (error) {
+    if (error.code === '42P01') {
+      return res.json({
+        period: {}, summary: { total: 0, answered: 0, duration_seconds: 0, contacts: 0 },
+        byUser: [], byOutcome: [], daily: [], calls: [],
+      });
+    }
+    console.error('Error fetching call log report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Log a voice call (records it as a special message type in the conversation)
 router.post('/conversations/:id/call-log', authenticate, async (req, res) => {
   try {
+    const { deal_id } = req.body;
     const userOrg = await getUserOrganization(req.userId);
     if (userOrg && isViewOnlyRole(userOrg.role)) {
       return res.status(403).json({ error: 'Supervisores não podem registrar chamadas' });
@@ -3702,6 +5114,7 @@ router.post('/conversations/:id/call-log', authenticate, async (req, res) => {
     if (convResult.rows.length === 0) {
       return res.status(404).json({ error: 'Conversa não encontrada' });
     }
+    const conversation = convResult.rows[0];
 
     // Format duration for display
     const minutes = Math.floor(duration_seconds / 60);
@@ -3743,6 +5156,25 @@ router.post('/conversations/:id/call-log', authenticate, async (req, res) => {
       `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
       [id]
     );
+
+    await query(
+      `INSERT INTO call_logs
+       (organization_id, conversation_id, deal_id, user_id, contact_name, contact_phone,
+        call_type, outcome, duration_seconds, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        userOrg?.organization_id || null,
+        id,
+        deal_id || null,
+        req.userId,
+        conversation.contact_name || null,
+        conversation.contact_phone || null,
+        call_type || 'outgoing',
+        outcome || 'answered',
+        Number(duration_seconds || 0),
+        notes || null,
+      ]
+    ).catch((err) => console.error('Error saving structured call log:', err.message));
 
     // Also add to conversation notes for CRM purposes
     await query(
@@ -3809,26 +5241,8 @@ router.post('/conversations/:id/agent-session', authenticate, async (req, res) =
     );
     const agent = agentResult.rows[0];
 
-    // Send greeting message to contact if configured
-    if (agent?.greeting_message && conv.contact_phone) {
-      try {
-        // Get connection for this conversation
-        const connResult = await query(
-          `SELECT c.* FROM connections c
-           JOIN conversations cv ON cv.connection_id = c.id
-           WHERE cv.id = $1`,
-          [req.params.id]
-        );
-        if (connResult.rows.length > 0) {
-          const greeting = agent.greeting_message.replace(/\{agent_name\}/g, agent.name || 'IA');
-          await whatsappProvider.send(connResult.rows[0], conv.contact_phone, greeting);
-        }
-      } catch (greetErr) {
-        console.error('Erro ao enviar saudação do agente:', greetErr);
-      }
-    }
-
-    // Trigger immediate AI response in background (don't await - respond to client fast)
+    // Trigger immediate AI response in background after reading recent chat history.
+    // Manual activation should continue the current conversation instead of sending a generic greeting.
     triggerAgentFirstMessage(agent_id, req.params.id).catch(err => {
       console.error('Error triggering agent first message:', err);
     });
@@ -3867,4 +5281,136 @@ router.post('/conversations/:id/agent-session/takeover', authenticate, async (re
   }
 });
 
+/**
+ * Retry downloading media for a specific message
+ * This is useful when the provider failed to deliver the media initially
+ */
+router.post('/messages/:messageId/retry-download', authenticate, async (req, res) => {
+  try {
+    const { messageId } = req.params;
+
+    // Find the message and its connection
+    const msgResult = await query(
+      `SELECT m.*, c.id as conn_id, c.provider, c.instance_id, c.wapi_token, c.uazapi_url, c.uazapi_token, c.api_url, c.api_key, c.instance_name
+       FROM chat_messages m
+       JOIN conversations conv ON conv.id = m.conversation_id
+       JOIN connections c ON c.id = conv.connection_id
+       WHERE (m.message_id = $1 OR m.id::text = $1) AND c.id = ANY($2)
+       LIMIT 1`,
+      [messageId, await getUserConnections(req.userId)]
+    );
+
+    if (msgResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Mensagem não encontrada' });
+    }
+
+    const msg = msgResult.rows[0];
+    const connection = {
+      id: msg.conn_id,
+      provider: msg.provider,
+      instance_id: msg.instance_id,
+      wapi_token: msg.wapi_token,
+      uazapi_url: msg.uazapi_url,
+      uazapi_token: msg.uazapi_token,
+      api_url: msg.api_url,
+      api_key: msg.api_key,
+      instance_name: msg.instance_name
+    };
+
+    console.log(`[Chat] Retrying download for message ${msg.message_id} via provider ${connection.provider}`);
+
+    const dl = await whatsappProvider.downloadMedia(connection, msg.message_id, {
+      mimetype: msg.media_mimetype,
+      filename: filenameFromContent(msg.content),
+    });
+
+    if (!dl?.success) {
+      return res.status(400).json({ error: dl?.error || 'Falha ao baixar mídia do provedor' });
+    }
+
+    let publicUrl = null;
+    let mimetype = dl.mimetype || msg.media_mimetype;
+
+    if (dl.url) {
+      // If the provider returned a direct URL
+      if (dl.url.startsWith('http')) {
+        publicUrl = dl.url;
+      } else {
+        const baseUrl = String(process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
+        const cleanPath = dl.url.startsWith('/') ? dl.url : `/uploads/${dl.url}`;
+        publicUrl = baseUrl ? `${baseUrl}${cleanPath}` : cleanPath;
+      }
+    } else if (dl.buffer || dl.base64) {
+      // If the provider returned binary data, save it locally
+      const buf = dl.buffer || Buffer.from(dl.base64, 'base64');
+      const mt = (dl.mimetype || 'application/octet-stream').toLowerCase();
+      
+      const extMap = {
+        'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png',
+        'image/gif': '.gif', 'image/webp': '.webp',
+        'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/3gpp': '.3gp',
+        'audio/ogg': '.ogg', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a',
+        'audio/wav': '.wav', 'audio/webm': '.webm',
+        'application/pdf': '.pdf',
+      };
+      
+      const ext = extMap[mt] || '.bin';
+      const fname = `${Date.now()}_retry_${crypto.randomBytes(4).toString('hex')}${ext}`;
+      const uploadsDir = path.join(process.cwd(), 'uploads');
+      
+      if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+      fs.writeFileSync(path.join(uploadsDir, fname), buf);
+      
+      const baseUrl = String(process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
+      const localPath = `/uploads/${fname}`;
+      publicUrl = baseUrl ? `${baseUrl}${localPath}` : localPath;
+    }
+
+    if (!publicUrl) {
+      return res.status(400).json({ error: 'Mídia baixada mas sem URL disponível' });
+    }
+
+    // Update the message in the database
+    // Also clear the content if it was an error message
+    let newContent = msg.content;
+    const errorStrings = [
+      'o audio nao esta mais disponivel',
+      'audio nao esta mais disponivel',
+      'midia nao esta mais disponivel',
+      'não está mais disponível'
+    ];
+    
+    const contentLower = String(newContent || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    if (errorStrings.some(s => contentLower.includes(s))) {
+      if (msg.message_type === 'audio') newContent = '[Áudio]';
+      else if (msg.message_type === 'image') newContent = '[Imagem]';
+      else if (msg.message_type === 'video') newContent = '[Vídeo]';
+      else if (msg.message_type === 'document') newContent = '[Documento]';
+    }
+
+    await query(
+      `UPDATE chat_messages
+       SET media_url = $1,
+           media_mimetype = COALESCE($2, media_mimetype),
+           content = $3,
+           media_status = 'ready'
+       WHERE id = $4`,
+      [publicUrl, mimetype, newContent, msg.id]
+    );
+
+    res.json({
+      success: true,
+      media_url: publicUrl,
+      media_mimetype: mimetype,
+      media_status: 'ready',
+      content: newContent
+    });
+
+  } catch (error) {
+    console.error('Retry download error:', error);
+    res.status(500).json({ error: 'Erro ao reprocessar download de mídia' });
+  }
+});
+
 export default router;
+

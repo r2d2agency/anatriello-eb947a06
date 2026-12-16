@@ -24,9 +24,10 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { 
   Bot, Brain, MessageSquare, Settings, Zap, Shield,
-  Sparkles, X, Plus, Save, Loader2, Phone, BellRing, CalendarDays
+  Sparkles, X, Plus, Save, Loader2, Phone, BellRing, CalendarDays, Scissors,
+  RefreshCw, Trash2, Package, CheckCircle2, XCircle, ShieldCheck, Users, CreditCard
 } from 'lucide-react';
-import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule } from '@/hooks/use-ai-agents';
+import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType } from '@/hooks/use-ai-agents';
 import { useAuth } from '@/contexts/AuthContext';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -53,6 +54,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'summarize_history', label: 'Resumir Histórico', description: 'Resume interações anteriores com o cliente' },
   { id: 'qualify_leads', label: 'Qualificar Leads', description: 'Scoring automático baseado em dados' },
   { id: 'call_agent', label: 'Chamar Outro Agente', description: 'Consulta outro agente especialista para informações' },
+  { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
 ];
 
 const DEFAULT_SYSTEM_PROMPT = `Você é um assistente virtual profissional e prestativo. Seu objetivo é ajudar os clientes de forma clara, objetiva e amigável.
@@ -108,6 +110,12 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     enabled: !!user?.organization_id,
   });
 
+  const { data: orgDepartments } = useQuery({
+    queryKey: ['org-departments', user?.organization_id],
+    queryFn: () => api<Array<{ id: string; name: string }>>(`/api/organizations/${user?.organization_id}/departments`),
+    enabled: !!user?.organization_id,
+  });
+
   const [formData, setFormData] = useState({
     name: '',
     description: '',
@@ -136,6 +144,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     notify_external_phone: '',
     notify_external_summary: true,
     default_user_id: '' as string,
+    default_department_id: '' as string,
+    appbarber_api_key: '',
+    appbarber_establishment_code: '',
   });
 
   const { createAgent, updateAgent, getAIModels, getAgents } = useAIAgents();
@@ -177,7 +188,10 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_enabled: (agent as any).notify_external_enabled || false,
           notify_external_phone: (agent as any).notify_external_phone || '',
           notify_external_summary: (agent as any).notify_external_summary !== false,
-          default_user_id: (agent as any).default_user_id || '',
+          default_user_id: agent.default_user_id || '',
+          default_department_id: agent.default_department_id || '',
+          appbarber_api_key: agent.appbarber_api_key || '',
+          appbarber_establishment_code: agent.appbarber_establishment_code || '',
         });
       } else {
         setFormData({
@@ -208,6 +222,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_phone: '',
           notify_external_summary: true,
           default_user_id: '',
+          default_department_id: '',
+          appbarber_api_key: '',
+          appbarber_establishment_code: '',
         });
       }
     }
@@ -267,13 +284,15 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
         ai_api_key: formData.ai_api_key || undefined, // Não enviar se vazio
       };
 
-      if (agent?.id) {
-        await updateAgent(agent.id, payload);
-        toast.success('Agente atualizado');
-      } else {
-        await createAgent(payload);
-        toast.success('Agente criado');
+      const savedAgent = agent?.id
+        ? await updateAgent(agent.id, payload)
+        : await createAgent(payload);
+
+      if (!savedAgent) {
+        throw new Error(agent?.id ? 'Não foi possível salvar as alterações do agente.' : 'Não foi possível criar o agente.');
       }
+
+      toast.success(agent?.id ? 'Agente atualizado' : 'Agente criado');
       onSaved();
      } catch (err) {
        const msg = err instanceof Error && err.message ? err.message : 'Erro ao salvar agente';
@@ -319,8 +338,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
             <Bot className="h-5 w-5 text-primary" />
             {agent?.id ? 'Editar Agente' : 'Novo Agente de IA'}
           </DialogTitle>
-          <DialogDescription>
-            Configure as capacidades e comportamento do seu assistente inteligente
+          <DialogDescription className="sr-only">
+            Configurações do agente de IA
           </DialogDescription>
         </DialogHeader>
 
@@ -410,7 +429,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       <Select
                         value={formData.ai_provider}
                         onValueChange={(value: 'openai' | 'gemini' | 'openrouter') => {
-                          const defaultModel = value === 'openai' ? 'gpt-4o-mini' : value === 'gemini' ? 'gemini-1.5-flash' : 'openai/gpt-4o-mini';
+                          const defaultModel = value === 'openai' ? 'gpt-4o-mini' : value === 'gemini' ? 'gemini-2.5-flash' : 'openai/gpt-4o-mini';
                           setFormData(prev => ({
                             ...prev,
                             ai_provider: value,
@@ -468,16 +487,16 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   </div>
 
                   <div className="grid gap-2">
-                    <Label htmlFor="apiKey">Chave de API (opcional)</Label>
+                    <Label htmlFor="apiKey">Chave de API do agente (opcional)</Label>
                     <Input
                       id="apiKey"
                       type="password"
-                      placeholder="Deixe vazio para usar a chave padrão da organização"
+                      placeholder="Deixe vazio para usar a chave da organização"
                       value={formData.ai_api_key}
                       onChange={(e) => setFormData(prev => ({ ...prev, ai_api_key: e.target.value }))}
                     />
                     <p className="text-xs text-muted-foreground">
-                      Use uma chave específica para este agente ou deixe vazio para usar a configuração global
+                      Use uma chave específica só para este agente. Se deixar vazio, o sistema usa automaticamente a chave configurada em Ajustes → IA da organização.
                     </p>
                   </div>
 
@@ -599,7 +618,16 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   </div>
                 )}
 
-                {/* Call Agent Configuration */}
+                {/* AppBarber Configuration */}
+                {formData.capabilities.includes('appbarber') && (
+                  <AppBarberConfigSection
+                    agentId={agent?.id || null}
+                    formData={formData}
+                    setFormData={setFormData}
+                  />
+                )}
+
+
                 {formData.capabilities.includes('call_agent') && (
                   <div className="mt-4 space-y-3 border-t pt-4">
                     <div className="flex items-center gap-2">
@@ -673,6 +701,48 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
               {/* Handoff Tab */}
               <TabsContent value="handoff" className="space-y-4 mt-0">
                 <div className="grid gap-4">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="grid gap-2">
+                      <Label htmlFor="default_user_id">Responsável Padrão</Label>
+                      <Select
+                        value={formData.default_user_id || 'none'}
+                        onValueChange={(v) => setFormData(prev => ({ ...prev, default_user_id: v === 'none' ? '' : v }))}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder="Ninguém (Fila Geral)" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="none">Ninguém (Fila Geral)</SelectItem>
+                          {(orgMembers || []).map((m) => (
+                            <SelectItem key={m.user_id} value={m.user_id}>
+                              {m.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="grid gap-2">
+                      <Label htmlFor="default_department_id">Departamento Padrão</Label>
+                      <Select
+                        value={formData.default_department_id || 'none'}
+                        onValueChange={(v) => setFormData(prev => ({ ...prev, default_department_id: v === 'none' ? '' : v }))}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder="Nenhum (Todos os Agentes)" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="none">Nenhum (Todos os Agentes)</SelectItem>
+                          {(orgDepartments || []).map((d) => (
+                            <SelectItem key={d.id} value={d.id}>
+                              {d.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
                   <div className="grid gap-2">
                     <Label htmlFor="handoff_message">Mensagem de Transferência</Label>
                     <Textarea
@@ -922,5 +992,598 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+// ==================== APPBARBER CONFIG SECTION ====================
+
+function AppBarberConfigSection({ agentId, formData, setFormData }: {
+  agentId: string | null;
+  formData: any;
+  setFormData: React.Dispatch<React.SetStateAction<any>>;
+}) {
+  const { getAppBarberServices, saveAppBarberService, deleteAppBarberService, syncAppBarberServices } = useAIAgents();
+  const [services, setServices] = useState<AppBarberService[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<'idle' | 'valid' | 'invalid'>('idle');
+  const [newService, setNewService] = useState({ service_code: '', service_description: '', service_value: '', service_interval: '30' });
+  const [showAddForm, setShowAddForm] = useState(false);
+
+  const loadServices = useCallback(async () => {
+    if (!agentId) return;
+    const data = await getAppBarberServices(agentId);
+    setServices(data);
+  }, [agentId, getAppBarberServices]);
+
+  const handleValidateToken = async () => {
+    const apiKey = String(formData.appbarber_api_key || '').trim();
+    const establishmentCode = String(formData.appbarber_establishment_code || '').trim();
+
+    if (!apiKey || !establishmentCode) {
+      toast.error('Preencha a API Key e o código do estabelecimento.');
+      return;
+    }
+
+    setValidating(true);
+    setValidationResult('idle');
+    try {
+      const result = await api<{ ok: boolean; total?: number }>('/api/ai-agents/appbarber/validate', {
+        method: 'POST',
+        body: {
+          appbarber_api_key: apiKey,
+          appbarber_establishment_code: establishmentCode,
+        },
+        auth: true,
+      });
+      setValidationResult('valid');
+      toast.success(`API Key válida! ${result.total ?? 0} serviço(s) encontrado(s).`);
+    } catch (err) {
+      setValidationResult('invalid');
+      toast.error(err instanceof Error ? err.message : 'API Key inválida ou erro de conexão');
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  useEffect(() => {
+    loadServices();
+  }, [loadServices]);
+
+  useEffect(() => {
+    setValidationResult('idle');
+  }, [formData.appbarber_api_key, formData.appbarber_establishment_code]);
+
+  const handleSync = async () => {
+    if (!agentId) return;
+    setSyncing(true);
+    try {
+      const result = await syncAppBarberServices(agentId, {
+        appbarber_api_key: String(formData.appbarber_api_key || '').trim(),
+        appbarber_establishment_code: String(formData.appbarber_establishment_code || '').trim(),
+        type: 1,
+      });
+
+      if (!result?.imported) {
+        toast.warning('Nenhum serviço encontrado na API AppBarber.');
+        setSyncing(false);
+        return;
+      }
+
+      const failed = Math.max((result.total ?? result.imported) - result.imported, 0);
+      toast.success(
+        failed > 0
+          ? `${result.imported} serviços importados (${failed} falharam)`
+          : `${result.imported} serviços importados com sucesso`
+      );
+
+      await loadServices();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Erro ao sincronizar serviços');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleAddService = async () => {
+    if (!agentId || !newService.service_code || !newService.service_description) return;
+    const saved = await saveAppBarberService(agentId, {
+      service_code: parseInt(newService.service_code),
+      service_description: newService.service_description,
+      service_value: parseFloat(newService.service_value) || 0,
+      service_interval: parseInt(newService.service_interval) || 30,
+    });
+    if (saved) {
+      toast.success('Serviço adicionado');
+      setNewService({ service_code: '', service_description: '', service_value: '', service_interval: '30' });
+      setShowAddForm(false);
+      loadServices();
+    }
+  };
+
+  const handleDelete = async (serviceId: string) => {
+    if (!agentId) return;
+    await deleteAppBarberService(agentId, serviceId);
+    toast.success('Serviço removido');
+    loadServices();
+  };
+
+  const handleToggle = async (service: AppBarberService) => {
+    if (!agentId) return;
+    await saveAppBarberService(agentId, {
+      service_code: service.service_code,
+      service_description: service.service_description,
+      service_value: service.service_value,
+      service_interval: service.service_interval,
+      is_active: !service.is_active,
+    });
+    loadServices();
+  };
+
+  return (
+    <div className="mt-4 space-y-3 border-t pt-4">
+      <div className="flex items-center gap-2">
+        <Scissors className="h-4 w-4 text-primary" />
+        <h4 className="font-medium text-sm">Integração AppBarber</h4>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Configure as credenciais e gerencie os serviços localmente para reduzir chamadas à API.
+      </p>
+
+      {/* Credentials */}
+      <div className="space-y-3">
+        <div>
+          <Label className="text-xs">API Key</Label>
+          <Input
+            type="password"
+            value={formData.appbarber_api_key}
+            onChange={(e) => setFormData((prev: any) => ({ ...prev, appbarber_api_key: e.target.value }))}
+            placeholder="Ex: ec03cbd6-0c41-4a0e-..."
+            className="text-sm"
+          />
+        </div>
+        <div>
+          <Label className="text-xs">Código do Estabelecimento</Label>
+          <Input
+            value={formData.appbarber_establishment_code}
+            onChange={(e) => setFormData((prev: any) => ({ ...prev, appbarber_establishment_code: e.target.value }))}
+            placeholder="Ex: 21951279"
+            className="text-sm"
+          />
+        </div>
+      </div>
+
+      {/* Validate Button */}
+      <div className="flex items-center gap-2">
+        <Button
+          size="sm"
+          variant={validationResult === 'valid' ? 'default' : validationResult === 'invalid' ? 'destructive' : 'outline'}
+          onClick={handleValidateToken}
+          disabled={validating || !formData.appbarber_api_key || !formData.appbarber_establishment_code}
+          className="text-xs h-8"
+        >
+          {validating ? (
+            <><RefreshCw className="h-3 w-3 mr-1 animate-spin" />Validando...</>
+          ) : validationResult === 'valid' ? (
+            <><CheckCircle2 className="h-3 w-3 mr-1" />Token Válido</>
+          ) : validationResult === 'invalid' ? (
+            <><XCircle className="h-3 w-3 mr-1" />Token Inválido</>
+          ) : (
+            <><ShieldCheck className="h-3 w-3 mr-1" />Validar API Key</>
+          )}
+        </Button>
+        {validationResult === 'valid' && (
+          <span className="text-xs text-green-600">✓ Conexão verificada</span>
+        )}
+        {validationResult === 'invalid' && (
+          <span className="text-xs text-destructive">✗ Verifique as credenciais</span>
+        )}
+      </div>
+      {agentId && (
+        <div className="space-y-3 border-t pt-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Package className="h-4 w-4 text-primary" />
+              <h4 className="font-medium text-sm">Serviços Cadastrados</h4>
+              <Badge variant="secondary" className="text-xs">{services.length}</Badge>
+            </div>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" onClick={handleSync} disabled={syncing} className="text-xs h-7">
+                <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? 'animate-spin' : ''}`} />
+                Sincronizar da API
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setShowAddForm(!showAddForm)} className="text-xs h-7">
+                <Plus className="h-3 w-3 mr-1" />
+                Adicionar
+              </Button>
+            </div>
+          </div>
+
+          <p className="text-xs text-muted-foreground">
+            💡 Serviços são consultados localmente (sem custo). Apenas disponibilidade e agendamento usam a API.
+          </p>
+
+          {/* Add form */}
+          {showAddForm && (
+            <div className="p-3 rounded-lg border bg-muted/30 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <Label className="text-xs">Código</Label>
+                  <Input
+                    type="number"
+                    value={newService.service_code}
+                    onChange={(e) => setNewService(prev => ({ ...prev, service_code: e.target.value }))}
+                    placeholder="Ex: 101"
+                    className="text-sm h-8"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs">Descrição</Label>
+                  <Input
+                    value={newService.service_description}
+                    onChange={(e) => setNewService(prev => ({ ...prev, service_description: e.target.value }))}
+                    placeholder="Ex: Corte Masculino"
+                    className="text-sm h-8"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs">Valor (R$)</Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    value={newService.service_value}
+                    onChange={(e) => setNewService(prev => ({ ...prev, service_value: e.target.value }))}
+                    placeholder="45.00"
+                    className="text-sm h-8"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs">Duração (min)</Label>
+                  <Input
+                    type="number"
+                    value={newService.service_interval}
+                    onChange={(e) => setNewService(prev => ({ ...prev, service_interval: e.target.value }))}
+                    placeholder="30"
+                    className="text-sm h-8"
+                  />
+                </div>
+              </div>
+              <div className="flex gap-2 justify-end">
+                <Button size="sm" variant="ghost" onClick={() => setShowAddForm(false)} className="text-xs h-7">Cancelar</Button>
+                <Button size="sm" onClick={handleAddService} className="text-xs h-7">
+                  <Save className="h-3 w-3 mr-1" />
+                  Salvar
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Services list */}
+          {services.length > 0 ? (
+            <div className="space-y-1 max-h-48 overflow-y-auto">
+              {services.map((s) => (
+                <div key={s.id} className="flex items-center justify-between p-2 rounded-lg border text-sm">
+                  <div className="flex items-center gap-3 flex-1">
+                    <Switch
+                      checked={s.is_active}
+                      onCheckedChange={() => handleToggle(s)}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <span className={`font-medium ${!s.is_active ? 'text-muted-foreground line-through' : ''}`}>
+                        {s.service_description}
+                      </span>
+                      <span className="text-xs text-muted-foreground ml-2">
+                        (cód: {s.service_code})
+                      </span>
+                    </div>
+                    <span className="text-xs font-medium text-primary">
+                      R$ {Number(s.service_value).toFixed(2)}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      {s.service_interval}min
+                    </span>
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => handleDelete(s.id)} className="h-7 w-7 p-0 ml-2">
+                    <Trash2 className="h-3 w-3 text-destructive" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-center py-4 text-xs text-muted-foreground border rounded-lg">
+              Nenhum serviço cadastrado. Use "Sincronizar da API" para importar ou adicione manualmente.
+            </div>
+          )}
+        </div>
+      )}
+
+      {!agentId && (
+        <p className="text-xs text-amber-500">
+          ⚠️ Salve o agente primeiro para gerenciar os serviços.
+        </p>
+      )}
+
+      {agentId && (
+        <>
+          <AppBarberProfessionalsSection agentId={agentId} formData={formData} />
+          <AppBarberPaymentTypesSection agentId={agentId} formData={formData} />
+        </>
+      )}
+    </div>
+  );
+}
+
+// ==================== APPBARBER PROFESSIONALS SECTION ====================
+
+function AppBarberProfessionalsSection({ agentId, formData }: { agentId: string; formData: any }) {
+  const { getAppBarberProfessionals, saveAppBarberProfessional, deleteAppBarberProfessional, syncAppBarberProfessionals } = useAIAgents();
+  const [items, setItems] = useState<AppBarberProfessional[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [newItem, setNewItem] = useState({ employee_code: '', employee_name: '', employee_nickname: '' });
+
+  const load = useCallback(async () => {
+    const data = await getAppBarberProfessionals(agentId);
+    setItems(data);
+  }, [agentId, getAppBarberProfessionals]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const result = await syncAppBarberProfessionals(agentId, {
+        appbarber_api_key: String(formData.appbarber_api_key || '').trim(),
+        appbarber_establishment_code: String(formData.appbarber_establishment_code || '').trim(),
+      });
+      if (!result?.imported) {
+        toast.warning('Nenhum profissional encontrado na API AppBarber.');
+      } else {
+        toast.success(`${result.imported} profissional(is) importado(s)`);
+      }
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Erro ao sincronizar profissionais');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleAdd = async () => {
+    if (!newItem.employee_code || !newItem.employee_name) return;
+    const saved = await saveAppBarberProfessional(agentId, {
+      employee_code: parseInt(newItem.employee_code, 10),
+      employee_name: newItem.employee_name,
+      employee_nickname: newItem.employee_nickname || null,
+    });
+    if (saved) {
+      toast.success('Profissional adicionado');
+      setNewItem({ employee_code: '', employee_name: '', employee_nickname: '' });
+      setShowAdd(false);
+      load();
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    await deleteAppBarberProfessional(agentId, id);
+    toast.success('Profissional removido');
+    load();
+  };
+
+  const handleToggle = async (item: AppBarberProfessional) => {
+    await saveAppBarberProfessional(agentId, {
+      employee_code: item.employee_code,
+      employee_name: item.employee_name,
+      employee_nickname: item.employee_nickname,
+      is_active: !item.is_active,
+    });
+    load();
+  };
+
+  return (
+    <div className="space-y-3 border-t pt-3">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Users className="h-4 w-4 text-primary" />
+          <h4 className="font-medium text-sm">Profissionais Cadastrados</h4>
+          <Badge variant="secondary" className="text-xs">{items.length}</Badge>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={handleSync} disabled={syncing} className="text-xs h-7">
+            <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? 'animate-spin' : ''}`} />
+            Sincronizar da API
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setShowAdd(!showAdd)} className="text-xs h-7">
+            <Plus className="h-3 w-3 mr-1" />
+            Adicionar
+          </Button>
+        </div>
+      </div>
+
+      <p className="text-xs text-muted-foreground">
+        💡 Profissionais são consultados localmente (sem custo de API).
+      </p>
+
+      {showAdd && (
+        <div className="p-3 rounded-lg border bg-muted/30 space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <Label className="text-xs">Código</Label>
+              <Input type="number" value={newItem.employee_code} onChange={(e) => setNewItem(p => ({ ...p, employee_code: e.target.value }))} className="text-sm h-8" placeholder="42" />
+            </div>
+            <div className="col-span-2">
+              <Label className="text-xs">Nome</Label>
+              <Input value={newItem.employee_name} onChange={(e) => setNewItem(p => ({ ...p, employee_name: e.target.value }))} className="text-sm h-8" placeholder="João Silva" />
+            </div>
+            <div className="col-span-3">
+              <Label className="text-xs">Apelido (opcional)</Label>
+              <Input value={newItem.employee_nickname} onChange={(e) => setNewItem(p => ({ ...p, employee_nickname: e.target.value }))} className="text-sm h-8" placeholder="João" />
+            </div>
+          </div>
+          <div className="flex gap-2 justify-end">
+            <Button size="sm" variant="ghost" onClick={() => setShowAdd(false)} className="text-xs h-7">Cancelar</Button>
+            <Button size="sm" onClick={handleAdd} className="text-xs h-7"><Save className="h-3 w-3 mr-1" />Salvar</Button>
+          </div>
+        </div>
+      )}
+
+      {items.length > 0 ? (
+        <div className="space-y-1 max-h-48 overflow-y-auto">
+          {items.map((p) => (
+            <div key={p.id} className="flex items-center justify-between p-2 rounded-lg border text-sm">
+              <div className="flex items-center gap-3 flex-1">
+                <Switch checked={p.is_active} onCheckedChange={() => handleToggle(p)} />
+                <div className="flex-1 min-w-0">
+                  <span className={`font-medium ${!p.is_active ? 'text-muted-foreground line-through' : ''}`}>{p.employee_name}</span>
+                  {p.employee_nickname && <span className="text-xs text-muted-foreground ml-2">({p.employee_nickname})</span>}
+                  <span className="text-xs text-muted-foreground ml-2">cód: {p.employee_code}</span>
+                </div>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => handleDelete(p.id)} className="h-7 w-7 p-0 ml-2">
+                <Trash2 className="h-3 w-3 text-destructive" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="text-center py-4 text-xs text-muted-foreground border rounded-lg">
+          Nenhum profissional cadastrado. Use "Sincronizar da API" para importar.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ==================== APPBARBER PAYMENT TYPES SECTION ====================
+
+function AppBarberPaymentTypesSection({ agentId, formData }: { agentId: string; formData: any }) {
+  const { getAppBarberPaymentTypes, saveAppBarberPaymentType, deleteAppBarberPaymentType, syncAppBarberPaymentTypes } = useAIAgents();
+  const [items, setItems] = useState<AppBarberPaymentType[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [newItem, setNewItem] = useState({ payment_code: '', payment_description: '' });
+
+  const load = useCallback(async () => {
+    const data = await getAppBarberPaymentTypes(agentId);
+    setItems(data);
+  }, [agentId, getAppBarberPaymentTypes]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const result = await syncAppBarberPaymentTypes(agentId, {
+        appbarber_api_key: String(formData.appbarber_api_key || '').trim(),
+        appbarber_establishment_code: String(formData.appbarber_establishment_code || '').trim(),
+      });
+      if (!result?.imported) {
+        toast.warning('Nenhum tipo de pagamento encontrado na API AppBarber.');
+      } else {
+        toast.success(`${result.imported} tipo(s) de pagamento importado(s)`);
+      }
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Erro ao sincronizar tipos de pagamento');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleAdd = async () => {
+    if (!newItem.payment_code || !newItem.payment_description) return;
+    const saved = await saveAppBarberPaymentType(agentId, {
+      payment_code: parseInt(newItem.payment_code, 10),
+      payment_description: newItem.payment_description,
+    });
+    if (saved) {
+      toast.success('Tipo de pagamento adicionado');
+      setNewItem({ payment_code: '', payment_description: '' });
+      setShowAdd(false);
+      load();
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    await deleteAppBarberPaymentType(agentId, id);
+    toast.success('Tipo de pagamento removido');
+    load();
+  };
+
+  const handleToggle = async (item: AppBarberPaymentType) => {
+    await saveAppBarberPaymentType(agentId, {
+      payment_code: item.payment_code,
+      payment_description: item.payment_description,
+      is_active: !item.is_active,
+    });
+    load();
+  };
+
+  return (
+    <div className="space-y-3 border-t pt-3">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <CreditCard className="h-4 w-4 text-primary" />
+          <h4 className="font-medium text-sm">Tipos de Pagamento</h4>
+          <Badge variant="secondary" className="text-xs">{items.length}</Badge>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={handleSync} disabled={syncing} className="text-xs h-7">
+            <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? 'animate-spin' : ''}`} />
+            Sincronizar da API
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setShowAdd(!showAdd)} className="text-xs h-7">
+            <Plus className="h-3 w-3 mr-1" />
+            Adicionar
+          </Button>
+        </div>
+      </div>
+
+      <p className="text-xs text-muted-foreground">
+        💡 Formas de pagamento aceitas pela barbearia (consulta local, sem custo de API).
+      </p>
+
+      {showAdd && (
+        <div className="p-3 rounded-lg border bg-muted/30 space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <Label className="text-xs">Código</Label>
+              <Input type="number" value={newItem.payment_code} onChange={(e) => setNewItem(p => ({ ...p, payment_code: e.target.value }))} className="text-sm h-8" placeholder="1" />
+            </div>
+            <div className="col-span-2">
+              <Label className="text-xs">Descrição</Label>
+              <Input value={newItem.payment_description} onChange={(e) => setNewItem(p => ({ ...p, payment_description: e.target.value }))} className="text-sm h-8" placeholder="PIX" />
+            </div>
+          </div>
+          <div className="flex gap-2 justify-end">
+            <Button size="sm" variant="ghost" onClick={() => setShowAdd(false)} className="text-xs h-7">Cancelar</Button>
+            <Button size="sm" onClick={handleAdd} className="text-xs h-7"><Save className="h-3 w-3 mr-1" />Salvar</Button>
+          </div>
+        </div>
+      )}
+
+      {items.length > 0 ? (
+        <div className="space-y-1 max-h-48 overflow-y-auto">
+          {items.map((p) => (
+            <div key={p.id} className="flex items-center justify-between p-2 rounded-lg border text-sm">
+              <div className="flex items-center gap-3 flex-1">
+                <Switch checked={p.is_active} onCheckedChange={() => handleToggle(p)} />
+                <div className="flex-1 min-w-0">
+                  <span className={`font-medium ${!p.is_active ? 'text-muted-foreground line-through' : ''}`}>{p.payment_description}</span>
+                  <span className="text-xs text-muted-foreground ml-2">cód: {p.payment_code}</span>
+                </div>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => handleDelete(p.id)} className="h-7 w-7 p-0 ml-2">
+                <Trash2 className="h-3 w-3 text-destructive" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="text-center py-4 text-xs text-muted-foreground border rounded-lg">
+          Nenhum tipo de pagamento cadastrado. Use "Sincronizar da API" para importar.
+        </div>
+      )}
+    </div>
   );
 }

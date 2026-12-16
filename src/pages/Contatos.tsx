@@ -1,8 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
 import {
   Table,
   TableBody,
@@ -28,6 +29,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
 import {
   Upload,
   Search,
@@ -42,14 +44,21 @@ import {
   Phone,
   UserPlus,
   RefreshCw,
+  Share2,
+  ShieldCheck,
+  AlertCircle,
 } from "lucide-react";
 import { useContacts, ContactList, Contact } from "@/hooks/use-contacts";
 import { ExcelImportDialog } from "@/components/contatos/ExcelImportDialog";
+import { useConnections } from "@/hooks/use-connections";
 import { evolutionApi } from "@/lib/evolution-api";
+import { whatsappProvider } from "@/lib/whatsapp-provider";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
+import { cn } from "@/lib/utils";
+import { useNumberValidation } from "@/hooks/use-number-validation";
 
 interface SyncConnection {
   id: string;
@@ -73,49 +82,97 @@ const Contatos = () => {
     updateContact,
   } = useContacts();
 
-  const [lists, setLists] = useState<ContactList[]>([]);
+  const [lists, setLists] = useState<(ContactList & { created_by_name?: string })[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [selectedList, setSelectedList] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [filterConnectionId, setFilterConnectionId] = useState<string>("");
   const [isCreateListOpen, setIsCreateListOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [isAddContactOpen, setIsAddContactOpen] = useState(false);
   const [newListName, setNewListName] = useState("");
+  const [newListIsPublic, setNewListIsPublic] = useState(false);
   const [newContactName, setNewContactName] = useState("");
   const [newContactPhone, setNewContactPhone] = useState("");
   const [newContactValidated, setNewContactValidated] = useState<boolean | null>(null);
   const [isValidatingNewContact, setIsValidatingNewContact] = useState(false);
   const [isLoadingContacts, setIsLoadingContacts] = useState(false);
   const [editingContact, setEditingContact] = useState<string | null>(null);
+  const { data: availableConnections = [] } = useConnections();
   const [validatingContact, setValidatingContact] = useState<string | null>(null);
-  const [wapiConnectionId, setWapiConnectionId] = useState<string | null>(null);
+  const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
   const [syncConnections, setSyncConnections] = useState<SyncConnection[]>([]);
   const [selectedSyncConnectionId, setSelectedSyncConnectionId] = useState("");
   const [syncingConnectionId, setSyncingConnectionId] = useState<string | null>(null);
   const [allConnections, setAllConnections] = useState<SyncConnection[]>([]);
+  // UAZAPI native phone-contacts sync
+  const [uazapiConnections, setUazapiConnections] = useState<SyncConnection[]>([]);
+  const [selectedUazapiConnId, setSelectedUazapiConnId] = useState<string>("");
+  const [uazapiSyncing, setUazapiSyncing] = useState(false);
+  const [uazapiTargetListId, setUazapiTargetListId] = useState<string>("");
+  const [isValidatingList, setIsValidatingList] = useState(false);
+  const { status: validationStatus, isValidating: isUazapiValidating, validateList: startUazapiValidation, resetStatus: resetValidationStatus } = useNumberValidation();
+
 
   // Load connected W-API connections
   useEffect(() => {
-    const loadConnections = async () => {
-      try {
-        const connections = await api<SyncConnection[]>('/api/connections');
-        setAllConnections(connections);
-        const connectedWapi = connections.filter(
-          (c) => (c.provider === 'wapi' || !!c.instance_id) && c.status === 'connected'
-        );
+    const loadConnectionsData = () => {
+      const connections = availableConnections;
+      setAllConnections(connections);
+      const connectedWapi = connections.filter(
+        (c) => (c.provider === 'wapi' || !!c.instance_id) && c.status === 'connected'
+      );
 
-        setSyncConnections(connectedWapi);
-        setWapiConnectionId(connectedWapi[0]?.id || null);
-        setSelectedSyncConnectionId((prev) => prev || connectedWapi[0]?.id || "");
-      } catch {
-        setSyncConnections([]);
-        setAllConnections([]);
-      }
+      const anyConnected = connections.find(c => c.status === 'connected');
+
+      setSyncConnections(connectedWapi);
+      setActiveConnectionId(anyConnected?.id || null);
+      setSelectedSyncConnectionId((prev) => prev || connectedWapi[0]?.id || "");
+
+      const uaz = connections.filter(
+        (c) => String(c.provider || '').toLowerCase() === 'uazapi' && c.status === 'connected'
+      );
+      setUazapiConnections(uaz);
+      setSelectedUazapiConnId((prev) => prev || uaz[0]?.id || "");
     };
 
-    loadConnections();
-  }, []);
+    loadConnectionsData();
+  }, [availableConnections]);
+
+  const handleSyncUazapiContacts = async () => {
+    if (!selectedUazapiConnId) {
+      toast.error("Selecione uma conexão UAZAPI");
+      return;
+    }
+    if (!uazapiTargetListId) {
+      toast.error("Selecione a lista de destino");
+      return;
+    }
+    setUazapiSyncing(true);
+    try {
+      const res = await api<{ success: boolean; total?: number; imported?: number; duplicates?: number; error?: string }>(
+        `/api/uazapi/${selectedUazapiConnId}/sync-contacts-to-list`,
+        {
+          method: 'POST',
+          body: { listId: uazapiTargetListId, onlyMyContacts: true },
+        }
+      );
+      if (!res.success) {
+        toast.error(res.error || "Falha ao sincronizar");
+      } else {
+        toast.success(
+          `Sincronização concluída: ${res.imported} novos, ${res.duplicates} já existentes (de ${res.total} contatos da agenda)`
+        );
+        if (selectedList === uazapiTargetListId) loadContacts(uazapiTargetListId);
+        loadLists();
+      }
+    } catch (err) {
+      toast.error("Erro ao sincronizar contatos UAZAPI");
+    } finally {
+      setUazapiSyncing(false);
+    }
+  };
 
   // Load lists on mount and when connection filter changes
   useEffect(() => {
@@ -162,9 +219,10 @@ const Contatos = () => {
       return;
     }
     try {
-      await createList(newListName);
+      await createList(newListName, newListIsPublic);
       toast.success("Lista criada com sucesso!");
       setNewListName("");
+      setNewListIsPublic(false);
       setIsCreateListOpen(false);
       loadLists();
     } catch (err) {
@@ -280,15 +338,20 @@ const Contatos = () => {
   };
 
   const handleValidateWhatsApp = async (contactId: string, phone: string) => {
-    const config = evolutionApi.getConfig();
-    if (!config) {
-      toast.error("Configure a conexão Evolution API primeiro");
+    // Find a connection that can validate
+    const validConn = allConnections?.find(c => 
+      c.status === 'connected' && 
+      (c.provider === 'evolution' || c.provider === 'wapi' || c.provider === 'meta' || c.provider === 'uazapi')
+    );
+
+    if (!validConn) {
+      toast.error("Nenhuma conexão ativa disponível para validar o número");
       return;
     }
 
     setValidatingContact(contactId);
     try {
-      const isValid = await evolutionApi.checkWhatsAppNumber(config, phone);
+      const isValid = await whatsappProvider.checkNumber(validConn as any, phone);
       if (isValid) {
         toast.success("Número é WhatsApp válido!");
         await updateContact(contactId, { is_whatsapp: true });
@@ -301,6 +364,98 @@ const Contatos = () => {
       toast.error("Erro ao validar número");
     } finally {
       setValidatingContact(null);
+    }
+  };
+
+  const handleValidateList = async (forceAll: boolean = false) => {
+    if (!selectedList) return;
+    
+    // Find a connection that can validate
+    const validConn = allConnections?.find(c => 
+      c.status === 'connected' && 
+      (c.provider === 'evolution' || c.provider === 'wapi' || c.provider === 'meta' || c.provider === 'uazapi')
+    );
+
+    if (!validConn) {
+      toast.error("Nenhuma conexão ativa disponível para validar a lista");
+      return;
+    }
+
+    const contactsToValidate = forceAll ? contacts : contacts.filter(c => c.is_whatsapp === null);
+    if (contactsToValidate.length === 0) {
+      toast.info("Não há contatos para validar nesta lista");
+      return;
+    }
+
+    // Se a conexão for UAZAPI, usamos o hook useNumberValidation para mostrar a barra de progresso
+    if (validConn.provider === 'uazapi') {
+      const phones = contactsToValidate.map(c => c.phone);
+      await startUazapiValidation(selectedList, validConn.id, phones);
+      loadContacts(selectedList);
+      return;
+    }
+
+    setIsValidatingList(true);
+    toast.info(`Iniciando validação de ${contactsToValidate.length} contatos...`);
+    
+    try {
+      const phones = contactsToValidate.map(c => c.phone);
+      let results: { phone: string; exists: boolean }[] = [];
+      let serverSideValidated = false;
+      
+      // Tentar validação otimizada pelo servidor (Evolution via Contacts API)
+      try {
+        const res = await api<{ success: boolean; validated: number }>(`/api/contacts/lists/${selectedList}/validate-all`, {
+          method: 'POST',
+          body: { connection_id: validConn.id }
+        });
+        
+        if (res.success) {
+          serverSideValidated = true;
+          toast.success(`Validação concluída: ${res.validated} contatos processados!`);
+          loadContacts(selectedList);
+          return;
+        }
+      } catch (err) {
+        console.warn("Validação otimizada falhou, tentando fallback local:", err);
+      }
+
+      // Fallback 1: Validação por lotes no provedor específico (W-API)
+      if (validConn.provider === 'wapi') {
+        const endpoint = `/api/${validConn.provider}/${validConn.id}/validate-numbers`;
+        try {
+          const res = await api<{ success: boolean; results: { phone: string; exists: boolean }[] }>(endpoint, {
+            method: 'POST',
+            body: { phones }
+          });
+          if (res.success) results = res.results;
+        } catch (err) {
+          console.error(`Erro na validação bulk ${validConn.provider}:`, err);
+        }
+      }
+      
+      // Fallback 2: Validação individual em paralelo se bulk falhar ou não for suportado
+      if (results.length === 0) {
+        results = await validateWhatsAppBulk(phones);
+      }
+
+      if (results.length > 0) {
+        // Atualizar no banco via endpoint de bulk update se validamos localmente
+        await api(`/api/contacts/lists/${selectedList}/validate-bulk`, {
+          method: 'POST',
+          body: { results }
+        });
+
+        toast.success("Validação de lista concluída!");
+        loadContacts(selectedList);
+      } else {
+        toast.error("Nenhum resultado de validação obtido");
+      }
+    } catch (err) {
+      console.error("Erro na validação de lista:", err);
+      toast.error("Erro ao validar lista de contatos");
+    } finally {
+      setIsValidatingList(false);
     }
   };
 
@@ -337,20 +492,55 @@ const Contatos = () => {
   };
 
   const validateWhatsAppNumber = async (phone: string): Promise<boolean> => {
-    const config = evolutionApi.getConfig();
-    if (!config) {
-      throw new Error("Evolution API não configurada");
+    const validConn = allConnections?.find(c => 
+      c.status === 'connected' && 
+      (c.provider === 'evolution' || c.provider === 'wapi' || c.provider === 'meta' || c.provider === 'uazapi')
+    );
+    
+    if (!validConn) {
+      throw new Error("Nenhuma conexão ativa disponível para validação");
     }
-    return evolutionApi.checkWhatsAppNumber(config, phone);
+    
+    return whatsappProvider.checkNumber(validConn as any, phone);
   };
 
   const validateWhatsAppBulk = async (phones: string[]): Promise<{ phone: string; exists: boolean }[]> => {
-    if (!wapiConnectionId) throw new Error("Nenhuma conexão W-API disponível");
-    const result = await api<{ success: boolean; results: { phone: string; exists: boolean }[] }>(
-      `/api/wapi/${wapiConnectionId}/validate-numbers`,
-      { method: 'POST', body: { phones } }
-    );
-    return result.results;
+    const validConn = allConnections?.find(c => c.status === 'connected');
+    
+    if (!validConn) throw new Error("Nenhuma conexão ativa disponível para validação");
+
+    // W-API tem endpoint de bulk real no backend
+    if (validConn.provider === 'wapi') {
+      try {
+        const result = await api<{ success: boolean; results: { phone: string; exists: boolean }[] }>(
+          `/api/wapi/${validConn.id}/validate-numbers`,
+          { method: 'POST', body: { phones } }
+        );
+        if (result.success) return result.results;
+      } catch (err) {
+        console.error("Erro na validação bulk W-API, tentando individual:", err);
+      }
+    }
+    
+    // Fallback para validação individual em paralelo (funciona para Meta, Evolution, Uazapi)
+    // Processamos em lotes pequenos para não sobrecarregar
+    const results: { phone: string; exists: boolean }[] = [];
+    const BATCH_SIZE = 5;
+    
+    for (let i = 0; i < phones.length; i += BATCH_SIZE) {
+      const batch = phones.slice(i, i + BATCH_SIZE);
+      const batchResults = await Promise.all(batch.map(async (phone) => {
+        try {
+          const exists = await validateWhatsAppNumber(phone);
+          return { phone, exists };
+        } catch {
+          return { phone, exists: false };
+        }
+      }));
+      results.push(...batchResults);
+    }
+    
+    return results;
   };
 
   const ensureConnectionReadyForSync = async (connection: SyncConnection): Promise<boolean> => {
@@ -371,6 +561,19 @@ const Contatos = () => {
     } catch (error: any) {
       toast.error(error?.message || 'Erro ao verificar status da conexão');
       return false;
+    }
+  };
+
+  const handleToggleShareList = async (listId: string, isShared: boolean) => {
+    try {
+      await api(`/api/contacts/lists/${listId}`, {
+        method: 'PATCH',
+        body: { is_public: isShared },
+      });
+      toast.success(isShared ? "Lista compartilhada com a equipe" : "Lista privada");
+      loadLists();
+    } catch (err) {
+      toast.error("Erro ao atualizar compartilhamento");
     }
   };
 
@@ -411,11 +614,42 @@ const Contatos = () => {
     }
   };
 
-  const filteredContacts = contacts.filter(
-    (contact) =>
+  const filteredContacts = contacts.filter((contact) => {
+    const matchesSearch =
       contact.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      contact.phone.includes(searchTerm)
-  );
+      contact.phone.includes(searchTerm);
+    
+    const matchesStatus = 
+      statusFilter === "all" ||
+      (statusFilter === "valid" && contact.is_whatsapp === true) ||
+      (statusFilter === "invalid" && contact.is_whatsapp === false) ||
+      (statusFilter === "unverified" && contact.is_whatsapp === null);
+
+    return matchesSearch && matchesStatus;
+  });
+
+  const handleDeleteInvalidContacts = async () => {
+    const invalidContacts = contacts.filter(c => c.is_whatsapp === false);
+    if (invalidContacts.length === 0) {
+      toast.info("Não há contatos inválidos para apagar");
+      return;
+    }
+
+    if (!confirm(`Deseja apagar ${invalidContacts.length} contatos inválidos?`)) return;
+
+    try {
+      setIsValidatingList(true);
+      for (const contact of invalidContacts) {
+        await deleteContact(contact.id);
+      }
+      toast.success(`${invalidContacts.length} contatos removidos!`);
+      if (selectedList) loadContacts(selectedList);
+    } catch (err) {
+      toast.error("Erro ao remover contatos");
+    } finally {
+      setIsValidatingList(false);
+    }
+  };
 
   const totalContacts = lists.reduce((sum, list) => sum + Number(list.contact_count || 0), 0);
 
@@ -452,6 +686,19 @@ const Contatos = () => {
                     placeholder="Ex: Clientes Janeiro"
                     value={newListName}
                     onChange={(e) => setNewListName(e.target.value)}
+                  />
+                </div>
+                <div className="flex items-center justify-between space-x-2">
+                  <div className="space-y-0.5">
+                    <Label htmlFor="listPublic">Compartilhar com a equipe</Label>
+                    <p className="text-xs text-muted-foreground">
+                      Permitir que outros usuários da organização vejam esta lista
+                    </p>
+                  </div>
+                  <Switch
+                    id="listPublic"
+                    checked={newListIsPublic}
+                    onCheckedChange={setNewListIsPublic}
                   />
                 </div>
               </div>
@@ -537,6 +784,75 @@ const Contatos = () => {
           </CardContent>
         </Card>
 
+        {/* UAZAPI: sincronizar contatos da AGENDA do celular */}
+        {uazapiConnections.length > 0 && (
+          <Card className="animate-fade-in border-primary/30">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <RefreshCw className="h-4 w-4 text-primary" />
+                Sincronizar agenda do celular (UAZAPI)
+              </CardTitle>
+              <CardDescription>
+                Importa diretamente os contatos salvos no celular vinculado ao WhatsApp via UAZAPI.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                <Select value={selectedUazapiConnId} onValueChange={setSelectedUazapiConnId}>
+                  <SelectTrigger className="sm:w-[260px]">
+                    <SelectValue placeholder="Conexão UAZAPI" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {uazapiConnections.map((c) => (
+                      <SelectItem key={c.id} value={c.id}>
+                        {c.name}
+                        {c.phone_number ? ` (${c.phone_number})` : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Select value={uazapiTargetListId} onValueChange={setUazapiTargetListId}>
+                  <SelectTrigger className="sm:w-[260px]">
+                    <SelectValue placeholder="Lista de destino" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {lists.length === 0 ? (
+                      <SelectItem value="none" disabled>
+                        Crie uma lista primeiro
+                      </SelectItem>
+                    ) : (
+                      lists.map((l) => (
+                        <SelectItem key={l.id} value={l.id}>
+                          {l.name} ({l.contact_count})
+                        </SelectItem>
+                      ))
+                    )}
+                  </SelectContent>
+                </Select>
+
+                <Button
+                  variant="default"
+                  onClick={handleSyncUazapiContacts}
+                  disabled={!selectedUazapiConnId || !uazapiTargetListId || uazapiSyncing}
+                >
+                  {uazapiSyncing ? (
+                    <>
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      Sincronizando...
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="h-4 w-4 mr-2" />
+                      Importar da agenda
+                    </>
+                  )}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
         {/* Lists Grid */}
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           <Card
@@ -585,9 +901,23 @@ const Contatos = () => {
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Badge variant="secondary">
-                      {format(new Date(list.created_at), "dd/MM/yy", { locale: ptBR })}
-                    </Badge>
+                    <div className="flex items-center gap-1">
+                      <Badge variant="secondary">
+                        {format(new Date(list.created_at), "dd/MM/yy", { locale: ptBR })}
+                      </Badge>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn("h-8 w-8", list.organization_id ? "text-primary" : "text-muted-foreground")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleShareList(list.id, !list.organization_id);
+                        }}
+                        title={list.organization_id ? "Lista compartilhada (clique para tornar privada)" : "Lista privada (clique para compartilhar)"}
+                      >
+                        <Share2 className="h-4 w-4" />
+                      </Button>
+                    </div>
                     <Button
                       variant="ghost"
                       size="icon"
@@ -624,6 +954,51 @@ const Contatos = () => {
                       className="pl-10"
                     />
                   </div>
+                  <div className="flex items-center gap-2">
+                    <Select value={statusFilter} onValueChange={setStatusFilter}>
+                      <SelectTrigger className="w-[150px]">
+                        <SelectValue placeholder="Todos status" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">Todos status</SelectItem>
+                        <SelectItem value="valid">Válidos</SelectItem>
+                        <SelectItem value="invalid">Inválidos</SelectItem>
+                        <SelectItem value="unverified">Não verificados</SelectItem>
+                      </SelectContent>
+                    </Select>
+
+                    <Button 
+                      variant="outline" 
+                      onClick={() => handleValidateList(false)} 
+                      disabled={isValidatingList || isUazapiValidating || contacts.filter(c => c.is_whatsapp === null).length === 0}
+                      className="gap-2"
+                      title="Validar apenas contatos não verificados"
+                    >
+                      {(isValidatingList || isUazapiValidating) ? <Loader2 className="h-4 w-4 animate-spin" /> : <Phone className="h-4 w-4 text-green-500" />}
+                      Validar Pendentes
+                    </Button>
+
+                    <Button 
+                      variant="outline" 
+                      onClick={() => handleValidateList(true)} 
+                      disabled={isValidatingList || isUazapiValidating || contacts.length === 0}
+                      className="gap-2"
+                      title="Validar todos os contatos da lista novamente"
+                    >
+                      <RefreshCw className={cn("h-4 w-4", (isValidatingList || isUazapiValidating) && "animate-spin")} />
+                      Validar Tudo
+                    </Button>
+
+                    <Button 
+                      variant="outline" 
+                      onClick={handleDeleteInvalidContacts} 
+                      disabled={isValidatingList || isUazapiValidating || contacts.filter(c => c.is_whatsapp === false).length === 0}
+                      className="gap-2 text-destructive hover:text-destructive hover:bg-destructive/10"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Apagar Inválidos
+                    </Button>
+                  </div>
                   <Button variant="outline" onClick={() => setIsImportOpen(true)}>
                     <Upload className="h-4 w-4" />
                     Importar Excel
@@ -636,6 +1011,58 @@ const Contatos = () => {
               </div>
             </CardHeader>
             <CardContent>
+              {validationStatus && (
+                <div className="mb-6 p-4 border rounded-lg bg-muted/30 animate-in fade-in slide-in-from-top-2">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="flex items-center gap-2">
+                      {validationStatus.isComplete ? (
+                        <ShieldCheck className="h-5 w-5 text-green-500" />
+                      ) : (
+                        <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                      )}
+                      <span className="font-medium">
+                        {validationStatus.isComplete ? "Validação concluída!" : `Validando: ${validationStatus.currentPhone}`}
+                      </span>
+                    </div>
+                    <span className="text-sm text-muted-foreground">
+                      {validationStatus.processed} de {validationStatus.total}
+                    </span>
+                  </div>
+                  
+                  <Progress value={(validationStatus.processed / validationStatus.total) * 100} className="h-2 mb-4" />
+                  
+                  <div className="grid grid-cols-3 gap-4 text-center">
+                    <div className="p-2 rounded-md bg-green-500/10 border border-green-500/20">
+                      <div className="text-xs text-green-600 font-medium uppercase">Válidos</div>
+                      <div className="text-lg font-bold text-green-700">{validationStatus.valid}</div>
+                    </div>
+                    <div className="p-2 rounded-md bg-red-500/10 border border-red-500/20">
+                      <div className="text-xs text-red-600 font-medium uppercase">Inválidos</div>
+                      <div className="text-lg font-bold text-red-700">{validationStatus.invalid}</div>
+                    </div>
+                    <div className="p-2 rounded-md bg-primary/10 border border-primary/20">
+                      <div className="text-xs text-primary font-medium uppercase">Progresso</div>
+                      <div className="text-lg font-bold text-primary">{Math.round((validationStatus.processed / validationStatus.total) * 100)}%</div>
+                    </div>
+                  </div>
+
+                  {validationStatus.isComplete && (
+                    <div className="mt-4 flex justify-end">
+                      <Button variant="ghost" size="sm" onClick={resetValidationStatus}>
+                        Fechar painel
+                      </Button>
+                    </div>
+                  )}
+
+                  {validationStatus.error && (
+                    <div className="mt-4 p-2 rounded bg-red-50 border border-red-200 flex items-center gap-2 text-sm text-red-600">
+                      <AlertCircle className="h-4 w-4" />
+                      <span>{validationStatus.error}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {isLoadingContacts ? (
                 <div className="flex items-center justify-center p-8">
                   <Loader2 className="h-8 w-8 animate-spin text-primary" />
@@ -743,7 +1170,7 @@ const Contatos = () => {
           onOpenChange={setIsImportOpen}
           onImport={handleImportContacts}
           validateWhatsApp={validateWhatsAppNumber}
-          validateWhatsAppBulk={wapiConnectionId ? validateWhatsAppBulk : undefined}
+          validateWhatsAppBulk={activeConnectionId ? validateWhatsAppBulk : undefined}
         />
 
         {/* Add Contact Dialog */}

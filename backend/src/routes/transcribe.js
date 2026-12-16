@@ -1,6 +1,7 @@
 // Transcription route
 import express from 'express';
 import multer from 'multer';
+// form-data replaced by native FormData
 import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { callAI } from '../lib/ai-caller.js';
@@ -32,7 +33,7 @@ async function getAIConfig(userId) {
 
   return {
     provider: org.ai_provider,
-    model: org.ai_model || (org.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.0-flash'),
+    model: org.ai_model || (org.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-1.5-flash'),
     apiKey: org.ai_api_key,
   };
 }
@@ -81,18 +82,19 @@ router.post('/', authenticate, upload.single('audio'), async (req, res) => {
     let transcript;
 
     if (aiConfig.provider === 'openai') {
-      // OpenAI: use Whisper API for transcription
-      const formData = new FormData();
-      const blob = new Blob([audioFile.buffer], { type: mimeType });
-      // Whisper accepts mp3, mp4, mpeg, mpga, m4a, wav, webm
+      // OpenAI: use Whisper API with native FormData + File
       const ext = mimeType.includes('wav') ? 'wav' : mimeType.includes('webm') ? 'webm' : 'mp3';
-      formData.append('file', blob, `audio.${ext}`);
+      const audioBlob = new File([audioFile.buffer], `audio.${ext}`, { type: mimeType });
+      const formData = new FormData();
+      formData.append('file', audioBlob);
       formData.append('model', 'whisper-1');
       formData.append('language', 'pt');
 
       const whisperRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${aiConfig.apiKey}` },
+        headers: {
+          'Authorization': `Bearer ${aiConfig.apiKey}`,
+        },
         body: formData,
       });
 

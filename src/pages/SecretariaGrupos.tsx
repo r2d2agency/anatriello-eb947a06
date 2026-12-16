@@ -20,14 +20,18 @@ import {
 import { Checkbox } from "@/components/ui/checkbox";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { useGroupSecretary, type SecretaryConfig, type SecretaryMember, type SecretaryLog, type SecretaryStats, type AvailableUser, type MonitoredGroup, type MeetingMinutes } from "@/hooks/use-group-secretary";
+import { useConnections } from "@/hooks/use-connections";
 import { format, formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
+import SecretaryDiagnosticPanel from "@/components/secretaria/SecretaryDiagnosticPanel";
+import SecretaryFollowupsPanel from "@/components/secretaria/SecretaryFollowupsPanel";
 
 export default function SecretariaGrupos() {
   const {
     getConfig, saveConfig, getMembers, addMember, removeMember, getLogs, getAvailableUsers, getGroups, getStats, updateMemberPhone,
-    generateMeetingMinutes, getMeetingMinutes, deleteMeetingMinutes,
+    generateMeetingMinutes, getMeetingMinutes, deleteMeetingMinutes, sendDigestNow,
   } = useGroupSecretary();
+  const { data: orgConnections = [] } = useConnections({ scope: 'organization' });
 
   const [config, setConfig] = useState<SecretaryConfig>({
     is_active: false, connection_ids: null, group_jids: null,
@@ -35,8 +39,9 @@ export default function SecretariaGrupos() {
     ai_provider: null, ai_model: null,
     notify_external_enabled: false, notify_external_phone: '',
     notify_members_whatsapp: false, default_connection_id: null,
+    individual_notifications_enabled: true,
     followup_enabled: false, followup_hours: 4,
-    daily_digest_enabled: false, daily_digest_hour: 8,
+    daily_digest_enabled: false, daily_digest_hour: 8, daily_digest_minute: 0, daily_digest_type: 'detailed',
     auto_reply_enabled: false, auto_reply_message: '',
     excluded_senders: [],
   });
@@ -220,7 +225,20 @@ export default function SecretariaGrupos() {
               <FileText className="h-3.5 w-3.5" />
               Atas
             </TabsTrigger>
+            <TabsTrigger value="followups" className="gap-1">
+              <Timer className="h-3.5 w-3.5" />
+              Follow-ups
+            </TabsTrigger>
+            <TabsTrigger value="diagnostic" className="gap-1">
+              <Shield className="h-3.5 w-3.5" />
+              Auditoria
+            </TabsTrigger>
           </TabsList>
+
+          {/* FOLLOW-UPS TAB */}
+          <TabsContent value="followups" className="space-y-4">
+            <SecretaryFollowupsPanel />
+          </TabsContent>
 
           {/* MEMBERS TAB */}
           <TabsContent value="members" className="space-y-4">
@@ -361,33 +379,55 @@ export default function SecretariaGrupos() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
-                {allGroups.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">Nenhum grupo encontrado nas conexões.</p>
-                ) : (
-                  <>
-                    {(() => {
-                      const connections = [...new Map(allGroups.map(g => [g.connection_id, g.connection_name])).entries()];
-                      const filteredGroups = allGroups
-                        .filter(g => connectionFilter === "all" || g.connection_id === connectionFilter)
-                        .filter(g => !groupFilter || g.group_name?.toLowerCase().includes(groupFilter.toLowerCase()));
-                      return (
+                {(() => {
+                  // Merge connections from groups + org connections list so
+                  // the dropdown shows every connection even if it has no
+                  // groups yet.
+                  const connMap = new Map<string, string>();
+                  orgConnections.forEach((c) => connMap.set(c.id, c.name));
+                  allGroups.forEach((g) => {
+                    if (!connMap.has(g.connection_id)) connMap.set(g.connection_id, g.connection_name);
+                  });
+                  const connections = [...connMap.entries()];
+                  const filteredGroups = allGroups
+                    .filter((g) => connectionFilter === 'all' || g.connection_id === connectionFilter)
+                    .filter((g) => !groupFilter || g.group_name?.toLowerCase().includes(groupFilter.toLowerCase()));
+                  return (
+                    <>
+                      {connections.length > 0 && (
+                        <div className="space-y-1.5 mb-2">
+                          <Label className="text-xs">Conexão</Label>
+                          <Select value={connectionFilter} onValueChange={setConnectionFilter}>
+                            <SelectTrigger>
+                              <SelectValue placeholder="Selecione uma conexão" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="all">Todas as conexões</SelectItem>
+                              {connections.map(([id, name]) => (
+                                <SelectItem key={id} value={id}>{name}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
+
+                      {filteredGroups.length === 0 ? (
+                        <div className="space-y-2">
+                          <Alert>
+                            <AlertTriangle className="h-4 w-4" />
+                            <AlertDescription className="text-xs">
+                              {connectionFilter === 'all'
+                                ? 'Nenhum grupo foi detectado ainda nas suas conexões.'
+                                : `Nenhum grupo detectado nessa conexão (${connMap.get(connectionFilter) || ''}).`}
+                              {' '}Os grupos aparecem aqui após a primeira mensagem ser recebida. Você ainda pode salvar a configuração — ela monitorará automaticamente todos os grupos que aparecerem.
+                            </AlertDescription>
+                          </Alert>
+                          <Button size="sm" variant="outline" onClick={loadAll} disabled={loading}>
+                            <RefreshCw className={`h-3.5 w-3.5 mr-1 ${loading ? 'animate-spin' : ''}`} /> Recarregar grupos
+                          </Button>
+                        </div>
+                      ) : (
                         <>
-                          {connections.length > 1 && (
-                            <div className="space-y-1.5 mb-2">
-                              <Label className="text-xs">Conexão</Label>
-                              <Select value={connectionFilter} onValueChange={setConnectionFilter}>
-                                <SelectTrigger>
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="all">Todas as conexões</SelectItem>
-                                  {connections.map(([id, name]) => (
-                                    <SelectItem key={id} value={id}>{name}</SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          )}
                           <Input
                             placeholder="Filtrar grupos por nome..."
                             value={groupFilter}
@@ -451,15 +491,15 @@ export default function SecretariaGrupos() {
                             </div>
                           </ScrollArea>
                         </>
-                      );
-                    })()}
-                    {config.group_jids && config.group_jids.length > 0 && (
-                      <p className="text-xs text-muted-foreground">
-                        {config.group_jids.length} grupo(s) selecionado(s)
-                      </p>
-                    )}
-                  </>
-                )}
+                      )}
+                      {config.group_jids && config.group_jids.length > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          {config.group_jids.length} grupo(s) selecionado(s)
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
               </CardContent>
             </Card>
 
@@ -525,6 +565,20 @@ export default function SecretariaGrupos() {
                       onCheckedChange={(v) => setConfig((c) => ({ ...c, notify_members_whatsapp: v }))}
                     />
                   </div>
+                  {config.notify_members_whatsapp && (
+                    <div className="flex items-center justify-between pl-6 py-2 border-l-2 border-primary/20 ml-2">
+                      <div>
+                        <Label className="text-sm">Notificações Individuais</Label>
+                        <p className="text-xs text-muted-foreground">
+                          Se desativado, o membro receberá apenas o resumo diário (se habilitado)
+                        </p>
+                      </div>
+                      <Switch
+                        checked={config.individual_notifications_enabled !== false}
+                        onCheckedChange={(v) => setConfig((c) => ({ ...c, individual_notifications_enabled: v }))}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Default connection */}
@@ -543,16 +597,16 @@ export default function SecretariaGrupos() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="auto">Automática (primeira disponível)</SelectItem>
-                        {allGroups
-                          .reduce((acc, g) => {
-                            if (!acc.find(c => c.id === g.connection_id)) {
-                              acc.push({ id: g.connection_id, name: g.connection_name });
-                            }
-                            return acc;
-                          }, [] as { id: string; name: string }[])
-                          .map(conn => (
-                            <SelectItem key={conn.id} value={conn.id}>{conn.name}</SelectItem>
-                          ))}
+                        {(() => {
+                          const merged = new Map<string, string>();
+                          orgConnections.forEach((c) => merged.set(c.id, c.name));
+                          allGroups.forEach((g) => {
+                            if (!merged.has(g.connection_id)) merged.set(g.connection_id, g.connection_name);
+                          });
+                          return [...merged.entries()].map(([id, name]) => (
+                            <SelectItem key={id} value={id}>{name}</SelectItem>
+                          ));
+                        })()}
                       </SelectContent>
                     </Select>
                     <p className="text-xs text-muted-foreground">
@@ -579,6 +633,20 @@ export default function SecretariaGrupos() {
                       onCheckedChange={(v) => setConfig((c) => ({ ...c, notify_external_enabled: v }))}
                     />
                   </div>
+                  {config.notify_external_enabled && (
+                    <div className="flex items-center justify-between pl-6 py-2 border-l-2 border-primary/20 ml-2">
+                      <div>
+                        <Label className="text-sm">Notificações Individuais (Número Fixo)</Label>
+                        <p className="text-xs text-muted-foreground">
+                          Se desativado, este número receberá apenas o resumo diário (se habilitado)
+                        </p>
+                      </div>
+                      <Switch
+                        checked={config.individual_notifications_enabled !== false}
+                        onCheckedChange={(v) => setConfig((c) => ({ ...c, individual_notifications_enabled: v }))}
+                      />
+                    </div>
+                  )}
                   {config.notify_external_enabled && (
                     <div className="space-y-1.5">
                       <Label className="flex items-center gap-1">
@@ -637,7 +705,7 @@ export default function SecretariaGrupos() {
                     <div>
                       <Label>Ativar resumo diário</Label>
                       <p className="text-xs text-muted-foreground">
-                        Envia resumo das detecções para o número externo todo dia
+                        Envia o resumo diário para o número externo e/ou para os responsáveis com WhatsApp cadastrado
                       </p>
                     </div>
                     <Switch
@@ -648,21 +716,85 @@ export default function SecretariaGrupos() {
                   {config.daily_digest_enabled && (
                     <div className="space-y-1.5">
                       <Label>Horário do envio</Label>
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1">
+                          <Select
+                            value={String(config.daily_digest_hour ?? 8)}
+                            onValueChange={(v) => setConfig((c) => ({ ...c, daily_digest_hour: parseInt(v) }))}
+                          >
+                            <SelectTrigger>
+                              <SelectValue placeholder="Hora" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {Array.from({ length: 24 }, (_, i) => (
+                                <SelectItem key={i} value={String(i)}>{String(i).padStart(2, '0')}h</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <span className="text-muted-foreground">:</span>
+                        <div className="flex-1">
+                          <Select
+                            value={String(config.daily_digest_minute ?? 0)}
+                            onValueChange={(v) => setConfig((c) => ({ ...c, daily_digest_minute: parseInt(v) }))}
+                          >
+                            <SelectTrigger>
+                              <SelectValue placeholder="Minuto" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55].map((m) => (
+                                <SelectItem key={m} value={String(m)}>{String(m).padStart(2, '0')}m</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  {config.daily_digest_enabled && (
+                    <div className="space-y-1.5 mt-2">
+                      <Label>Tipo de Resumo</Label>
                       <Select
-                        value={String(config.daily_digest_hour ?? 8)}
-                        onValueChange={(v) => setConfig((c) => ({ ...c, daily_digest_hour: parseInt(v) }))}
+                        value={config.daily_digest_type || 'detailed'}
+                        onValueChange={(v) => setConfig((c) => ({ ...c, daily_digest_type: v as 'detailed' | 'analytical' }))}
                       >
                         <SelectTrigger>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {Array.from({ length: 24 }, (_, i) => (
-                            <SelectItem key={i} value={String(i)}>{String(i).padStart(2, '0')}:00</SelectItem>
-                          ))}
+                          <SelectItem value="detailed">Detalhado (Lista de itens)</SelectItem>
+                          <SelectItem value="analytical">Analítico (Análise de tendências)</SelectItem>
                         </SelectContent>
                       </Select>
+                      <p className="text-xs text-muted-foreground">
+                        {config.daily_digest_type === 'analytical' 
+                          ? "O resumo analítico foca em padrões e volume de solicitações." 
+                          : "O resumo detalhado lista cada solicitação detectada individualmente."}
+                      </p>
                     </div>
                   )}
+                  <div className="pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="w-full"
+                      onClick={async () => {
+                        try {
+                          toast.loading("Gerando relatório...", { id: "manual-digest" });
+                          const result = await sendDigestNow();
+                          toast.success(`Relatório enviado! (${result.sent} envio${result.sent === 1 ? '' : 's'})`, { id: "manual-digest" });
+                        } catch (err: any) {
+                          toast.error(err.message || "Erro ao gerar relatório", { id: "manual-digest" });
+                        }
+                      }}
+                    >
+                      Gerar relatório agora
+                    </Button>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Envia um resumo das últimas 24h imediatamente para os destinatários configurados.
+                    </p>
+                  </div>
                 </div>
 
                 {/* Números excluídos */}
@@ -782,9 +914,9 @@ export default function SecretariaGrupos() {
                         )}
                         {(config.ai_provider === 'gemini' || (!config.ai_provider || config.ai_provider === 'default')) && (
                           <>
-                            <SelectItem value="gemini-2.0-flash">Gemini 2.0 Flash (Recomendado)</SelectItem>
-                            <SelectItem value="gemini-2.5-flash">Gemini 2.5 Flash</SelectItem>
+                            <SelectItem value="gemini-1.5-flash">Gemini 1.5 Flash (Recomendado)</SelectItem>
                             <SelectItem value="gemini-1.5-pro">Gemini 1.5 Pro</SelectItem>
+                            <SelectItem value="gemini-2.0-flash">Gemini 2.0 Flash</SelectItem>
                           </>
                         )}
                       </SelectContent>
@@ -1237,6 +1369,11 @@ export default function SecretariaGrupos() {
                 })}
               </div>
             )}
+          </TabsContent>
+
+          {/* DIAGNOSTIC / AUDIT TAB */}
+          <TabsContent value="diagnostic" className="space-y-4">
+            <SecretaryDiagnosticPanel />
           </TabsContent>
         </Tabs>
 

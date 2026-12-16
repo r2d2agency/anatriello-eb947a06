@@ -46,6 +46,17 @@ window.addEventListener("unhandledrejection", (event) => {
   }
 });
 
+// Aba aberta durante uma publicação: a tela pedida pode apontar para um arquivo da
+// versão anterior que não existe mais. Recarrega uma vez para pegar a versão nova.
+window.addEventListener("vite:preloadError", (event) => {
+  const key = "chunk-reload-at";
+  const last = Number(sessionStorage.getItem(key) || 0);
+  if (Date.now() - last < 60_000) return;
+  sessionStorage.setItem(key, String(Date.now()));
+  event.preventDefault();
+  window.location.reload();
+});
+
 void import("./lib/pwa");
 
 const savedTheme = localStorage.getItem('app-theme') || 'light';

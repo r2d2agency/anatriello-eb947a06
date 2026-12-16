@@ -42,6 +42,7 @@ interface Plan {
   has_projects: boolean;
   has_lead_gleego: boolean;
   has_doc_signatures: boolean;
+  has_supervisor: boolean;
   doc_signatures_limit: number;
   price: number;
   billing_period: string;
@@ -62,6 +63,7 @@ interface Organization {
   plan_price?: number;
   expires_at: string | null;
   member_count?: number;
+  modules_enabled?: Record<string, boolean>;
   created_at: string;
 }
 
@@ -72,6 +74,7 @@ interface OrgMember {
   email: string;
   name: string;
   role: string;
+  permission_template_id?: string | null;
   created_at: string;
 }
 
@@ -134,6 +137,7 @@ export function useSuperadmin() {
     has_projects?: boolean;
     has_lead_gleego?: boolean;
     has_doc_signatures?: boolean;
+    has_supervisor?: boolean;
     doc_signatures_limit?: number;
     price: number;
     billing_period: string;
@@ -395,6 +399,7 @@ export function useSuperadmin() {
     owner_password?: string;
     plan_id?: string;
     expires_at?: string;
+    modules_enabled?: Record<string, boolean>;
   }): Promise<Organization | null> => {
     setLoading(true);
     setError(null);
@@ -425,6 +430,7 @@ export function useSuperadmin() {
     logo_url?: string;
     plan_id?: string;
     expires_at?: string;
+    modules_enabled?: Record<string, boolean>;
   }): Promise<Organization | null> => {
     setLoading(true);
     setError(null);
@@ -529,7 +535,7 @@ export function useSuperadmin() {
     }
   }, []);
 
-  const updateMemberRole = useCallback(async (orgId: string, memberId: string, role: string): Promise<boolean> => {
+  const updateMemberRole = useCallback(async (orgId: string, memberId: string, data: { role?: string; permission_template_id?: string | null }): Promise<boolean> => {
     setLoading(true);
     setError(null);
     
@@ -537,7 +543,7 @@ export function useSuperadmin() {
       const response = await fetch(`${API_URL}/api/admin/organizations/${orgId}/members/${memberId}`, {
         method: 'PATCH',
         headers: getHeaders(),
-        body: JSON.stringify({ role })
+        body: JSON.stringify(data)
       });
       
       if (!response.ok) {

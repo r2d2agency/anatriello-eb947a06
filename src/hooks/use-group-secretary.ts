@@ -16,10 +16,13 @@ export interface SecretaryConfig {
   notify_external_phone?: string;
   notify_members_whatsapp?: boolean;
   default_connection_id?: string | null;
+  individual_notifications_enabled?: boolean;
   followup_enabled?: boolean;
   followup_hours?: number;
   daily_digest_enabled?: boolean;
-  daily_digest_hour?: number;
+    daily_digest_hour?: number;
+    daily_digest_minute?: number;
+    daily_digest_type?: 'detailed' | 'analytical';
   auto_reply_enabled?: boolean;
   auto_reply_message?: string;
   excluded_senders?: string[];
@@ -38,6 +41,22 @@ export interface SecretaryMember {
   departments: string[];
   is_active: boolean;
 }
+
+export interface SecretaryFollowup {
+  id: string;
+  title: string;
+  description: string | null;
+  status: string;
+  priority: string;
+  due_date: string | null;
+  created_at: string;
+  assigned_to: string | null;
+  assigned_to_name: string | null;
+  followup_sent_at: string | null;
+  followup_count: number;
+  followup_disabled: boolean;
+}
+
 
 export interface SecretaryLog {
   id: string;
@@ -123,6 +142,22 @@ export interface MonitoredGroup {
   connection_name: string;
 }
 
+export interface DiagnosticEvent {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  organizationId: string;
+  provider: string;
+  stage: string;
+  messageId?: string | null;
+  conversationId?: string | null;
+  groupName?: string | null;
+  senderName?: string | null;
+  message?: string;
+  details?: Record<string, any>;
+  error?: string;
+}
+
 export const useGroupSecretary = () => {
   const [loading, setLoading] = useState(false);
 
@@ -205,6 +240,48 @@ export const useGroupSecretary = () => {
     await api(`/api/group-secretary/meeting-minutes/${id}`, { method: 'DELETE' });
   }, []);
 
+  const sendDigestNow = useCallback(async (): Promise<{ success: boolean; sent: number }> => {
+    const data = await api<{ success: boolean; sent: number }>('/api/group-secretary/digest/send-now', {
+      method: 'POST',
+      body: {},
+    });
+    return data;
+  }, []);
+
+  const getDiagnosticEvents = useCallback(async (filters: { provider?: string; stage?: string; limit?: number } = {}): Promise<DiagnosticEvent[]> => {
+    const params = new URLSearchParams();
+    if (filters.provider) params.set('provider', filters.provider);
+    if (filters.stage) params.set('stage', filters.stage);
+    if (filters.limit) params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    const data = await api<{ events: DiagnosticEvent[] }>(`/api/group-secretary/diagnostic${qs ? `?${qs}` : ''}`);
+    return data.events || [];
+  }, []);
+
+  const clearDiagnosticEvents = useCallback(async (): Promise<void> => {
+    await api('/api/group-secretary/diagnostic', { method: 'DELETE' });
+  }, []);
+
+  const getFollowups = useCallback(async (): Promise<SecretaryFollowup[]> => {
+    const data = await api<SecretaryFollowup[]>('/api/group-secretary/followups');
+    return Array.isArray(data) ? data : [];
+  }, []);
+
+  const toggleFollowup = useCallback(async (id: string, disabled: boolean): Promise<void> => {
+    await api(`/api/group-secretary/followups/${id}/toggle`, {
+      method: 'POST',
+      body: { disabled },
+    });
+  }, []);
+
+  const stopAllFollowups = useCallback(async (): Promise<number> => {
+    const data = await api<{ stopped: number }>('/api/group-secretary/followups/stop-all', {
+      method: 'POST',
+      body: {},
+    });
+    return data?.stopped || 0;
+  }, []);
+
   return {
     loading,
     setLoading,
@@ -221,5 +298,11 @@ export const useGroupSecretary = () => {
     generateMeetingMinutes,
     getMeetingMinutes,
     deleteMeetingMinutes,
+    sendDigestNow,
+    getDiagnosticEvents,
+    clearDiagnosticEvents,
+    getFollowups,
+    toggleFollowup,
+    stopAllFollowups,
   };
 };

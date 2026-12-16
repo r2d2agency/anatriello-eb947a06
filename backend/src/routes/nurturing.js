@@ -141,8 +141,8 @@ router.post('/', authenticate, async (req, res) => {
           `INSERT INTO nurturing_sequence_steps 
             (sequence_id, step_order, delay_value, delay_unit, channel,
              whatsapp_content, whatsapp_media_url, whatsapp_media_type,
-             email_subject, email_body, email_template_id, conditions, skip_if_replied)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+             email_subject, email_body, email_template_id, conditions, skip_if_replied, meta_template)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
           [
             sequence.id,
             i + 1,
@@ -156,7 +156,8 @@ router.post('/', authenticate, async (req, res) => {
             step.email_body,
             step.email_template_id,
             JSON.stringify(step.conditions || {}),
-            step.skip_if_replied !== false
+            step.skip_if_replied !== false,
+            step.meta_template ? JSON.stringify(step.meta_template) : null
           ]
         );
       }
@@ -290,8 +291,8 @@ router.post('/:id/steps', authenticate, async (req, res) => {
       `INSERT INTO nurturing_sequence_steps 
         (sequence_id, step_order, delay_value, delay_unit, channel,
          whatsapp_content, whatsapp_media_url, whatsapp_media_type,
-         email_subject, email_body, email_template_id, conditions, skip_if_replied)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         email_subject, email_body, email_template_id, conditions, skip_if_replied, meta_template)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING *`,
       [
         id,
@@ -306,7 +307,8 @@ router.post('/:id/steps', authenticate, async (req, res) => {
         step.email_body,
         step.email_template_id,
         JSON.stringify(step.conditions || {}),
-        step.skip_if_replied !== false
+        step.skip_if_replied !== false,
+        step.meta_template ? JSON.stringify(step.meta_template) : null
       ]
     );
 
@@ -345,7 +347,7 @@ router.patch('/steps/:stepId', authenticate, async (req, res) => {
       'delay_value', 'delay_unit', 'channel',
       'whatsapp_content', 'whatsapp_media_url', 'whatsapp_media_type',
       'email_subject', 'email_body', 'email_template_id',
-      'conditions', 'skip_if_replied'
+      'conditions', 'skip_if_replied', 'meta_template'
     ];
 
     const setClauses = [];
@@ -355,7 +357,7 @@ router.patch('/steps/:stepId', authenticate, async (req, res) => {
     for (const field of allowedFields) {
       if (updates[field] !== undefined) {
         setClauses.push(`${field} = $${paramIndex}`);
-        values.push(field === 'conditions' ? JSON.stringify(updates[field]) : updates[field]);
+        values.push(field === 'conditions' || (field === 'meta_template' && updates[field] !== null) ? JSON.stringify(updates[field]) : updates[field]);
         paramIndex++;
       }
     }

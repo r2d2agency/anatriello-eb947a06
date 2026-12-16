@@ -8,7 +8,7 @@ DO $$
 BEGIN
   -- Create enum if it doesn't exist
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'app_role') THEN
-    CREATE TYPE app_role AS ENUM ('owner', 'admin', 'manager', 'agent', 'user');
+    CREATE TYPE app_role AS ENUM ('owner', 'admin', 'manager', 'agent', 'supervisor', 'user');
   ELSE
     -- Ensure all expected values exist (supports older schemas)
     BEGIN
@@ -25,6 +25,10 @@ BEGIN
 
     BEGIN
       ALTER TYPE app_role ADD VALUE IF NOT EXISTS 'agent';
+    EXCEPTION WHEN duplicate_object THEN NULL; END;
+
+    BEGIN
+      ALTER TYPE app_role ADD VALUE IF NOT EXISTS 'supervisor';
     EXCEPTION WHEN duplicate_object THEN NULL; END;
 
     BEGIN
@@ -106,6 +110,7 @@ DO $$ BEGIN
     ALTER TABLE plans ADD COLUMN IF NOT EXISTS has_rh BOOLEAN DEFAULT true;
     ALTER TABLE plans ADD COLUMN IF NOT EXISTS has_doc_signatures BOOLEAN DEFAULT false;
     ALTER TABLE plans ADD COLUMN IF NOT EXISTS doc_signatures_limit INTEGER DEFAULT 0;
+    ALTER TABLE plans ADD COLUMN IF NOT EXISTS has_supervisor BOOLEAN DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS whatsapp_phone VARCHAR(50);
 EXCEPTION
     WHEN duplicate_column THEN null;
@@ -224,12 +229,15 @@ CREATE TABLE IF NOT EXISTS connections (
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
--- Add organization_id column if not exists (for existing databases)
-DO $$ BEGIN
-    ALTER TABLE connections ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
-EXCEPTION
-    WHEN duplicate_column THEN null;
+-- Fix: Check if organization_id exists, if not add it
+DO $$ 
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='connections' AND column_name='organization_id') THEN
+        ALTER TABLE connections ADD COLUMN organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+    END IF;
 END $$;
+
+
 
 -- Add webhook_url column if not exists
 DO $$ BEGIN
@@ -249,6 +257,16 @@ DO $$ BEGIN
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS meta_phone_number_id VARCHAR(255);
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS meta_waba_id VARCHAR(255);
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS meta_webhook_verify_token VARCHAR(255);
+    -- UAZAPI columns
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS uazapi_url TEXT;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS uazapi_token TEXT;
+    -- Business hours automation
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS out_of_office_message_enabled BOOLEAN DEFAULT false;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS out_of_office_message TEXT;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS business_hours_start TIME DEFAULT '08:00';
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS business_hours_end TIME DEFAULT '18:00';
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS business_days INTEGER[] DEFAULT ARRAY[1,2,3,4,5];
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS business_hours JSONB DEFAULT '[]'::jsonb;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -272,6 +290,16 @@ BEGIN
     -- Normalize provider
     UPDATE connections SET provider = 'evolution' WHERE provider IS NULL;
 
+    -- Só mexe nas regras se elas ainda não conhecem os provedores novos. NOT VALID não
+    -- varre a tabela nem falha por causa de conexões antigas com cadastro incompleto.
+    IF (SELECT COUNT(*) FROM pg_constraint
+         WHERE conrelid = 'connections'::regclass
+           AND conname IN ('connections_provider_chk', 'connections_provider_required_fields_chk')
+           AND pg_get_constraintdef(oid) LIKE '%instagram%'
+           AND pg_get_constraintdef(oid) LIKE '%uazapi%') = 2 THEN
+        RETURN;
+    END IF;
+
     -- Drop old constraints to recreate with meta support
     IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'connections_provider_chk') THEN
         ALTER TABLE connections DROP CONSTRAINT connections_provider_chk;
@@ -283,9 +311,9 @@ BEGIN
     -- Provider value constraint (now includes meta)
     ALTER TABLE connections
     ADD CONSTRAINT connections_provider_chk
-    CHECK (provider IN ('evolution', 'wapi', 'meta'));
+    CHECK (provider IN ('evolution', 'wapi', 'meta', 'uazapi', 'messenger', 'instagram')) NOT VALID;
 
-    -- Required fields per provider constraint (now includes meta)
+    -- Required fields per provider constraint (now includes meta + uazapi)
     ALTER TABLE connections
     ADD CONSTRAINT connections_provider_required_fields_chk
     CHECK (
@@ -294,7 +322,12 @@ BEGIN
         (provider = 'evolution' AND api_url IS NOT NULL AND api_key IS NOT NULL AND instance_name IS NOT NULL)
         OR
         (provider = 'meta' AND meta_token IS NOT NULL AND meta_phone_number_id IS NOT NULL AND meta_waba_id IS NOT NULL)
-    );
+        OR
+        (provider = 'uazapi' AND uazapi_url IS NOT NULL AND uazapi_token IS NOT NULL)
+        OR
+        -- Direct do Instagram / Messenger: o acesso fica na Página (meta_pages)
+        (provider IN ('messenger', 'instagram'))
+    ) NOT VALID;
 END $$;
 
 
@@ -306,16 +339,138 @@ CREATE TABLE IF NOT EXISTS connection_members (
     can_view BOOLEAN DEFAULT true,
     can_send BOOLEAN DEFAULT true,
     can_manage BOOLEAN DEFAULT false,
+    is_default BOOLEAN DEFAULT false,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     UNIQUE (connection_id, user_id)
+);
+ALTER TABLE connection_members ADD COLUMN IF NOT EXISTS is_default BOOLEAN DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_connection_members_user_default
+  ON connection_members(user_id) WHERE is_default = true;
+
+-- Access Groups
+CREATE TABLE IF NOT EXISTS access_groups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    description TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Access Group Members
+CREATE TABLE IF NOT EXISTS access_group_members (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    access_group_id UUID REFERENCES access_groups(id) ON DELETE CASCADE NOT NULL,
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE (access_group_id, user_id)
+);
+
+-- Access Group Connections (Which connections this group can see)
+CREATE TABLE IF NOT EXISTS access_group_connections (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    access_group_id UUID REFERENCES access_groups(id) ON DELETE CASCADE NOT NULL,
+    connection_id UUID REFERENCES connections(id) ON DELETE CASCADE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE (access_group_id, connection_id)
 );
 `;
 
 // ============================================
-// STEP 6: CONTACTS & MESSAGES (depends on users, connections)
+// SUPERVISOR IA (usa crm_deals, crm_user_groups e conversations: roda depois do CRM)
+// ============================================
+const stepSupervisor = `
+-- Supervisor IA Settings
+CREATE TABLE IF NOT EXISTS supervisor_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    new_lead_sla_minutes INTEGER DEFAULT 30,
+    no_followup_sla_hours INTEGER DEFAULT 24,
+    no_response_sla_days INTEGER DEFAULT 2,
+    reactivation_days INTEGER DEFAULT 30,
+    proposal_sla_hours INTEGER DEFAULT 4,
+    payment_sla_days INTEGER DEFAULT 3,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(organization_id)
+);
+
+-- Supervisor IA Audits
+CREATE TABLE IF NOT EXISTS supervisor_audits (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE,
+    conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
+    owner_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    analysis_date TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    status_found VARCHAR(50),
+    reason TEXT,
+    suggested_action TEXT,
+    urgency VARCHAR(20),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Supervisor IA Charges
+CREATE TABLE IF NOT EXISTS supervisor_charges (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    target_user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    target_team_id UUID REFERENCES crm_user_groups(id) ON DELETE CASCADE,
+    charged_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    type VARCHAR(20) NOT NULL, -- 'individual' or 'team'
+    notes TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Supervisor IA Monitored Sellers (who the supervisor watches + which connections/funnels to scope)
+CREATE TABLE IF NOT EXISTS supervisor_monitored_sellers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+    connection_ids UUID[] DEFAULT '{}',
+    funnel_ids UUID[] DEFAULT '{}',
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(organization_id, user_id)
+);
+
+-- Add monitoring columns to crm_deals
+DO $$ BEGIN
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS last_seller_message_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS last_customer_message_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS first_seller_message_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS proposal_sent_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS payment_pending_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS next_followup_at TIMESTAMP WITH TIME ZONE;
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Colunas usadas por routes/supervisor.js, supervisor-audit-scheduler.js,
+-- secretary-digest-scheduler.js e group-secretary.js
+DO $$ BEGIN
+    ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_seller_message_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_customer_message_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE conversations ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}';
+END $$;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(50);
+ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_sent_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_count INTEGER DEFAULT 0;
+ALTER TABLE crm_tasks ADD COLUMN IF NOT EXISTS followup_disabled BOOLEAN DEFAULT false;
+
+-- Auditorias podem ser de uma conversa sem negociação
+ALTER TABLE supervisor_audits ADD COLUMN IF NOT EXISTS conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE;
+ALTER TABLE supervisor_audits ALTER COLUMN deal_id DROP NOT NULL;
+
+-- Add monitored_funnels column to supervisor_settings ( legacy fix)
+DO $$ BEGIN
+    ALTER TABLE supervisor_settings ADD COLUMN IF NOT EXISTS monitored_funnels UUID[] DEFAULT '{}';
+    ALTER TABLE supervisor_settings ADD COLUMN IF NOT EXISTS monitored_tags TEXT[] DEFAULT '{}';
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+`;
+
 // ============================================
 const step6ContactsMessages = `
--- Contact Lists
+/* -- Contact Lists */
 CREATE TABLE IF NOT EXISTS contact_lists (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
@@ -328,6 +483,13 @@ CREATE TABLE IF NOT EXISTS contact_lists (
 -- Add connection_id column if not exists (for existing databases)
 DO $$ BEGIN
     ALTER TABLE contact_lists ADD COLUMN IF NOT EXISTS connection_id UUID REFERENCES connections(id) ON DELETE CASCADE;
+EXCEPTION
+    WHEN duplicate_column THEN null;
+END $$;
+
+-- Add organization_id column to contact_lists for sharing
+DO $$ BEGIN
+    ALTER TABLE contact_lists ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -354,6 +516,10 @@ DO $$ BEGIN
     ALTER TABLE contacts ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT false;
     ALTER TABLE contacts ADD COLUMN IF NOT EXISTS email VARCHAR(255);
     ALTER TABLE contacts ADD COLUMN IF NOT EXISTS source VARCHAR(255);
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS city VARCHAR(100);
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS state VARCHAR(50);
+    -- Tenant scope, used for tenant-scoped campaign dispatch log queries
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -377,6 +543,7 @@ const step7Campaigns = `
 CREATE TABLE IF NOT EXISTS campaigns (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
     name VARCHAR(255) NOT NULL,
     connection_id UUID REFERENCES connections(id) ON DELETE SET NULL,
     list_id UUID REFERENCES contact_lists(id) ON DELETE SET NULL,
@@ -408,6 +575,13 @@ DO $$ BEGIN
     ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS pause_duration INTEGER DEFAULT 10;
     ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS random_order BOOLEAN DEFAULT false;
     ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS flow_id UUID;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS meta_template_id UUID;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS meta_template_name TEXT;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS meta_template_language VARCHAR(20);
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS meta_template_components JSONB;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS meta_template_params JSONB DEFAULT '{}'::jsonb;
+    -- Tenant scope, denormalized for tenant-scoped campaign queries and logs
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -427,6 +601,7 @@ END $$;
 
 -- Create index for flow-based campaigns
 CREATE INDEX IF NOT EXISTS idx_campaigns_flow_id ON campaigns(flow_id);
+CREATE INDEX IF NOT EXISTS idx_campaigns_organization_id ON campaigns(organization_id);
 
 -- Campaign Messages Log
 CREATE TABLE IF NOT EXISTS campaign_messages (
@@ -446,9 +621,47 @@ CREATE TABLE IF NOT EXISTS campaign_messages (
 DO $$ BEGIN
     ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS message_id UUID REFERENCES message_templates(id) ON DELETE SET NULL;
     ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMP WITH TIME ZONE;
+    -- Stores the provider's WhatsApp message id (wamid) so async delivery-status
+    -- webhooks (e.g. Meta Cloud API "failed" status) can be matched back to the
+    -- campaign message that generated them.
+    ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS whatsapp_message_id VARCHAR(100);
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
+
+CREATE INDEX IF NOT EXISTS idx_campaign_messages_wamid ON campaign_messages(whatsapp_message_id);
+`;
+
+// ============================================
+// STEP 7b: CAMPAIGN DISPATCH LOGS (append-only audit trail)
+// One row per dispatch attempt, written by the scheduler. Distinct from
+// campaign_messages, which is mutable operational state (retries, pause/resume,
+// duplicate-cancellation all overwrite status there).
+// ============================================
+const step7bCampaignDispatchLogs = `
+CREATE TABLE IF NOT EXISTS campaign_dispatch_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    campaign_id UUID REFERENCES campaigns(id) ON DELETE CASCADE NOT NULL,
+    campaign_message_id UUID REFERENCES campaign_messages(id) ON DELETE SET NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    contact_id UUID REFERENCES contacts(id) ON DELETE SET NULL,
+    phone VARCHAR(50) NOT NULL,
+    channel VARCHAR(20) DEFAULT 'text',
+    provider VARCHAR(30),
+    status VARCHAR(20) NOT NULL,
+    error_message TEXT,
+    whatsapp_message_id VARCHAR(100),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    dispatched_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_campaign_dispatch_logs_campaign
+    ON campaign_dispatch_logs(campaign_id, dispatched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_campaign_dispatch_logs_org
+    ON campaign_dispatch_logs(organization_id, dispatched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_campaign_dispatch_logs_status
+    ON campaign_dispatch_logs(status);
 `;
 
 // ============================================
@@ -671,6 +884,7 @@ DO $$ BEGIN
     -- The foreign key is attached after chat_messages exists.
     ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_message_id UUID;
     ALTER TABLE conversations ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN DEFAULT false;
+    ALTER TABLE conversations ADD COLUMN IF NOT EXISTS is_muted BOOLEAN DEFAULT false;
 EXCEPTION
     WHEN duplicate_column THEN null;
     WHEN others THEN null;
@@ -697,6 +911,10 @@ END $$;
 
 -- Change FK from CASCADE to SET NULL for conversations.connection_id
 DO $$ BEGIN
+    -- Já está como SET NULL: não refazer (a validação varre a tabela inteira com trava)
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'conversations_connection_id_fkey' AND confdeltype = 'n') THEN
+        RETURN;
+    END IF;
     ALTER TABLE conversations DROP CONSTRAINT IF EXISTS conversations_connection_id_fkey;
     ALTER TABLE conversations ADD CONSTRAINT conversations_connection_id_fkey 
         FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE SET NULL;
@@ -710,6 +928,9 @@ EXCEPTION WHEN others THEN null;
 END $$;
 
 DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chat_contacts_connection_id_fkey' AND confdeltype = 'n') THEN
+        RETURN;
+    END IF;
     ALTER TABLE chat_contacts DROP CONSTRAINT IF EXISTS chat_contacts_connection_id_fkey;
     ALTER TABLE chat_contacts ADD CONSTRAINT chat_contacts_connection_id_fkey 
         FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE SET NULL;
@@ -718,6 +939,9 @@ END $$;
 
 -- Change contact_lists FK from CASCADE to SET NULL
 DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'contact_lists_connection_id_fkey' AND confdeltype = 'n') THEN
+        RETURN;
+    END IF;
     ALTER TABLE contact_lists DROP CONSTRAINT IF EXISTS contact_lists_connection_id_fkey;
     ALTER TABLE contact_lists ADD CONSTRAINT contact_lists_connection_id_fkey 
         FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE SET NULL;
@@ -776,6 +1000,17 @@ DO $$ BEGIN
     ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT false;
     ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT false;
     ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS transcript TEXT;
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS link_preview JSONB;
+EXCEPTION
+    WHEN duplicate_column THEN null;
+END $$;
+
+-- Add media_status column to track inbound media processing (pending/ready/converting/failed)
+DO $$ BEGIN
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_status VARCHAR(20);
+    -- Novas tentativas de salvar o anexo no nosso servidor (lib/uazapi-media.js)
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_attempts INTEGER;
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_checked_at TIMESTAMP WITH TIME ZONE;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -843,6 +1078,12 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
+ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS send_text_separate BOOLEAN DEFAULT false;
+ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS template_name VARCHAR(255);
+ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS template_language VARCHAR(20) DEFAULT 'pt_BR';
+ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS template_components JSONB;
+ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS template_params JSONB;
+
 -- Quick Replies (Chat productivity)
 CREATE TABLE IF NOT EXISTS quick_replies (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -895,6 +1136,17 @@ CREATE TABLE IF NOT EXISTS chat_contacts (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     UNIQUE (connection_id, phone)
+);
+
+-- Contact Tag Links (tags aplicadas direto a um contato da agenda, usado
+-- quando o contato ainda não tem uma conversa para guardar a tag em
+-- conversation_tag_links). Reaproveita o catálogo conversation_tags.
+CREATE TABLE IF NOT EXISTS contact_tag_links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    contact_id UUID REFERENCES chat_contacts(id) ON DELETE CASCADE NOT NULL,
+    tag_id UUID REFERENCES conversation_tags(id) ON DELETE CASCADE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE (contact_id, tag_id)
 );
 
 -- Backward-compatible column adds for chat_contacts
@@ -1032,7 +1284,13 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_chat_contacts_conn ON chat_contacts(connection_id);
     CREATE INDEX IF NOT EXISTS idx_chat_contacts_phone ON chat_contacts(phone);
   END IF;
+
+  IF to_regclass('public.conversation_tag_links') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_conv_tag_links_conv ON conversation_tag_links(conversation_id);
+  END IF;
 END $$;
+-- idx_chat_messages_conv_ts (tabela grande) é criado em segundo plano por
+-- createLargeIndexesInBackground(), sem travar o envio/recebimento de mensagens.
 `;
 
 // Step 12: Attendance Status
@@ -1045,6 +1303,9 @@ ALTER TABLE conversations ADD COLUMN IF NOT EXISTS accepted_by UUID REFERENCES u
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_conversations_attendance_status ON conversations(attendance_status);
 CREATE INDEX IF NOT EXISTS idx_conversations_accepted_by ON conversations(accepted_by);
+
+-- Conversas antigas com attendance_status NULL ficam como estão: as consultas já
+-- tratam NULL, e um UPDATE na tabela inteira a cada subida mudaria dados e travaria linhas.
 `;
 
 // Step 13: Chatbots System
@@ -2032,7 +2293,7 @@ CREATE TABLE IF NOT EXISTS crm_stage_automations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     stage_id UUID REFERENCES crm_stages(id) ON DELETE CASCADE NOT NULL UNIQUE,
     flow_id UUID REFERENCES flows(id) ON DELETE SET NULL,
-    wait_hours INTEGER NOT NULL DEFAULT 24,
+    wait_hours NUMERIC(10,4) NOT NULL DEFAULT 24,
     next_stage_id UUID REFERENCES crm_stages(id) ON DELETE SET NULL,
     fallback_funnel_id UUID REFERENCES crm_funnels(id) ON DELETE SET NULL,
     fallback_stage_id UUID REFERENCES crm_stages(id) ON DELETE SET NULL,
@@ -2245,6 +2506,31 @@ DO $$ BEGIN
     ALTER TABLE google_calendar_events ADD COLUMN IF NOT EXISTS event_start TIMESTAMP WITH TIME ZONE;
     ALTER TABLE google_calendar_events ADD COLUMN IF NOT EXISTS event_end TIMESTAMP WITH TIME ZONE;
     ALTER TABLE google_calendar_events ADD COLUMN IF NOT EXISTS meet_link VARCHAR(500);
+    
+    -- Drop old unique constraint if it was crm_task_id only
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'google_calendar_events_user_id_crm_task_id_key') THEN
+        ALTER TABLE google_calendar_events DROP CONSTRAINT google_calendar_events_user_id_crm_task_id_key;
+    END IF;
+
+    -- Add composite unique constraint to allow multiple events per user/task if needed (or just ensure mapping)
+    -- Actually keep user_id + crm_task_id unique for standard tasks
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'google_calendar_events_user_id_crm_task_id_key') THEN
+        ALTER TABLE google_calendar_events ADD CONSTRAINT google_calendar_events_user_id_crm_task_id_key UNIQUE (user_id, crm_task_id);
+    END IF;
+    
+    -- Add unique constraint for google_event_id per user
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'google_calendar_events_user_id_google_event_id_key') THEN
+        ALTER TABLE google_calendar_events ADD CONSTRAINT google_calendar_events_user_id_google_event_id_key UNIQUE (user_id, google_event_id);
+    END IF;
+EXCEPTION
+    WHEN duplicate_column THEN null;
+    WHEN duplicate_object THEN null;
+END $$;
+
+-- Calendar selection / enabled calendars per user
+DO $$ BEGIN
+    ALTER TABLE google_oauth_tokens ADD COLUMN IF NOT EXISTS selected_calendar_id VARCHAR(255);
+    ALTER TABLE google_oauth_tokens ADD COLUMN IF NOT EXISTS enabled_calendars JSONB DEFAULT '[]'::jsonb;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;
@@ -2302,14 +2588,13 @@ DO $$ BEGIN
   );
 EXCEPTION WHEN duplicate_object THEN null; END $$;
 
--- Add new enum values if they don't exist
-DO $$ BEGIN
-  ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'manage_tasks';
-EXCEPTION WHEN duplicate_object THEN null; END $$;
-
-DO $$ BEGIN
-  ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'google_calendar';
-EXCEPTION WHEN duplicate_object THEN null; END $$;
+-- Add new enum values if they don't exist (self-healing for older DBs)
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'manage_tasks'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'google_calendar'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'call_agent'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'transcribe_audio'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'analyze_images'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'appbarber'; EXCEPTION WHEN duplicate_object THEN null; END $$;
 
 -- AI Agents main table
 CREATE TABLE IF NOT EXISTS ai_agents (
@@ -2549,7 +2834,120 @@ DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS inactivity_message TEXT DEFAULT 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊';
 EXCEPTION WHEN duplicate_column THEN null; END $$;
 
--- RAG columns for ai_knowledge_chunks
+-- AppBarber integration columns
+DO $$ BEGIN
+  ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS appbarber_api_key TEXT;
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+DO $$ BEGIN
+  ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS appbarber_establishment_code VARCHAR(50);
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+DO $$ BEGIN
+  ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS appbarber_api_key TEXT;
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+DO $$ BEGIN
+  ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS appbarber_establishment_code VARCHAR(50);
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+
+-- Add appbarber capability to enum
+DO $$ BEGIN
+  ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'appbarber';
+EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+-- AppBarber cached services table
+CREATE TABLE IF NOT EXISTS appbarber_services (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID REFERENCES ai_agents(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    service_code INTEGER NOT NULL,
+    service_description VARCHAR(255) NOT NULL,
+    service_value DECIMAL(10,2) DEFAULT 0,
+    service_interval INTEGER DEFAULT 30,
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(agent_id, service_code)
+);
+CREATE INDEX IF NOT EXISTS idx_appbarber_services_agent ON appbarber_services(agent_id);
+CREATE INDEX IF NOT EXISTS idx_appbarber_services_org ON appbarber_services(organization_id);
+
+-- AppBarber cached professionals table
+CREATE TABLE IF NOT EXISTS appbarber_professionals (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID REFERENCES ai_agents(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    employee_code INTEGER NOT NULL,
+    employee_name VARCHAR(255) NOT NULL,
+    employee_nickname VARCHAR(255),
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(agent_id, employee_code)
+);
+CREATE INDEX IF NOT EXISTS idx_appbarber_professionals_agent ON appbarber_professionals(agent_id);
+CREATE INDEX IF NOT EXISTS idx_appbarber_professionals_org ON appbarber_professionals(organization_id);
+
+-- AppBarber cached payment types table
+CREATE TABLE IF NOT EXISTS appbarber_payment_types (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID REFERENCES ai_agents(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    payment_code INTEGER NOT NULL,
+    payment_description VARCHAR(255) NOT NULL,
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(agent_id, payment_code)
+);
+CREATE INDEX IF NOT EXISTS idx_appbarber_payment_types_agent ON appbarber_payment_types(agent_id);
+
+--- AppBarber for Global Agents
+CREATE TABLE IF NOT EXISTS global_agent_appbarber_payment_types (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    global_agent_id UUID REFERENCES global_ai_agents(id) ON DELETE CASCADE NOT NULL,
+    payment_code INTEGER NOT NULL,
+    payment_description VARCHAR(255) NOT NULL,
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(global_agent_id, payment_code)
+);
+
+CREATE TABLE IF NOT EXISTS global_agent_appbarber_services (
+
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    global_agent_id UUID REFERENCES global_ai_agents(id) ON DELETE CASCADE NOT NULL,
+    service_code INTEGER NOT NULL,
+    service_description VARCHAR(255) NOT NULL,
+    service_value DECIMAL(10,2) DEFAULT 0,
+    service_interval INTEGER DEFAULT 30,
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(global_agent_id, service_code)
+);
+
+CREATE TABLE IF NOT EXISTS global_agent_appbarber_professionals (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    global_agent_id UUID REFERENCES global_ai_agents(id) ON DELETE CASCADE NOT NULL,
+    employee_code INTEGER NOT NULL,
+    employee_name VARCHAR(255) NOT NULL,
+    employee_nickname VARCHAR(255),
+    is_active BOOLEAN DEFAULT true,
+    synced_from_api BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(global_agent_id, employee_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_appbarber_payment_types_org ON appbarber_payment_types(organization_id);
+
 ALTER TABLE ai_knowledge_chunks ADD COLUMN IF NOT EXISTS embedding JSONB;
 ALTER TABLE ai_knowledge_chunks ADD COLUMN IF NOT EXISTS content_hash VARCHAR(64);
 
@@ -2640,7 +3038,8 @@ CREATE TABLE IF NOT EXISTS external_forms (
   is_active BOOLEAN DEFAULT true,
   
   -- Branding
-  logo_url TEXT,
+   logo_url TEXT,
+   logo_size INTEGER DEFAULT 48,
   primary_color VARCHAR(20) DEFAULT '#6366f1',
   background_color VARCHAR(20) DEFAULT '#ffffff',
   text_color VARCHAR(20) DEFAULT '#1f2937',
@@ -2721,11 +3120,61 @@ CREATE TABLE IF NOT EXISTS external_form_submissions (
 CREATE INDEX IF NOT EXISTS idx_external_forms_org ON external_forms(organization_id);
 CREATE INDEX IF NOT EXISTS idx_external_forms_slug ON external_forms(slug);
 CREATE INDEX IF NOT EXISTS idx_external_forms_active ON external_forms(is_active) WHERE is_active = true;
+
+-- Update display_mode default to typeform
+DO $$ BEGIN
+    ALTER TABLE external_forms ALTER COLUMN display_mode SET DEFAULT 'typeform';
+EXCEPTION WHEN others THEN null; END $$;
 CREATE INDEX IF NOT EXISTS idx_external_form_fields_form ON external_form_fields(form_id);
 CREATE INDEX IF NOT EXISTS idx_external_form_submissions_form ON external_form_submissions(form_id);
 CREATE INDEX IF NOT EXISTS idx_external_form_submissions_org ON external_form_submissions(organization_id);
+
+-- Display mode: chat | typeform | standard
+DO $$ BEGIN
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS display_mode VARCHAR(20) DEFAULT 'typeform';
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS logo_size INTEGER DEFAULT 48;
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS transition_type VARCHAR(20) DEFAULT 'slide-right';
+EXCEPTION WHEN duplicate_column THEN null; END $$;
 CREATE INDEX IF NOT EXISTS idx_external_form_submissions_phone ON external_form_submissions(phone);
 CREATE INDEX IF NOT EXISTS idx_external_form_submissions_created ON external_form_submissions(created_at DESC);
+
+-- Referral ("indicação") at the end of a survey: respondent can name friends
+-- to refer, and the app builds ready-to-send WhatsApp messages for them.
+DO $$ BEGIN
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS referral_enabled BOOLEAN DEFAULT false;
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS referral_message TEXT;
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+CREATE TABLE IF NOT EXISTS external_form_referrals (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  submission_id UUID NOT NULL REFERENCES external_form_submissions(id) ON DELETE CASCADE,
+  form_id UUID NOT NULL REFERENCES external_forms(id) ON DELETE CASCADE,
+  name VARCHAR(255) NOT NULL,
+  phone VARCHAR(50) NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_external_form_referrals_submission ON external_form_referrals(submission_id);
+CREATE INDEX IF NOT EXISTS idx_external_form_referrals_form ON external_form_referrals(form_id);
+
+-- Traces each submission back to the CRM deal it created (if any) and keeps
+-- the error when lead routing (CRM deal / prospect) fails, so "Ver Leads"
+-- can show the real outcome per lead without needing server logs.
+DO $$ BEGIN
+    ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS deal_id UUID REFERENCES crm_deals(id) ON DELETE SET NULL;
+    ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS routing_error TEXT;
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Configurable post-submit redirect delay, ad-tracking pixels, and an
+-- optional per-seller welcome flow for the round robin (kept as a separate
+-- JSONB map instead of changing round_robin_user_ids's UUID[] type).
+DO $$ BEGIN
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS redirect_delay_seconds INTEGER DEFAULT 3;
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS fb_pixel_id VARCHAR(50);
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS google_ads_conversion_id VARCHAR(50);
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS google_ads_conversion_label VARCHAR(100);
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS round_robin_user_flows JSONB DEFAULT '{}'::jsonb;
+    ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS deal_title_template VARCHAR(255);
+EXCEPTION WHEN duplicate_column THEN null; END $$;
 `;
 
 // ============================================
@@ -2858,6 +3307,38 @@ BEGIN
         ALTER TABLE crm_deals ADD COLUMN lead_score_label VARCHAR(10) DEFAULT 'cold';
     END IF;
 END $$;
+`;
+
+// Step 30: AppBarber commercial configuration
+const step30AppBarberCommercial = `
+CREATE TABLE IF NOT EXISTS appbarber_freight_types (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  code VARCHAR(100) NOT NULL, name VARCHAR(255) NOT NULL, is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(organization_id, code)
+);
+CREATE TABLE IF NOT EXISTS appbarber_payment_terms (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  code VARCHAR(100) NOT NULL, name VARCHAR(255) NOT NULL, days INTEGER, is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(organization_id, code)
+);
+CREATE TABLE IF NOT EXISTS appbarber_billing_types (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  code VARCHAR(100) NOT NULL, name VARCHAR(255) NOT NULL, is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(organization_id, code)
+);
+CREATE TABLE IF NOT EXISTS appbarber_agent_commercial_config (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), agent_id UUID NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  freight_type_id UUID REFERENCES appbarber_freight_types(id) ON DELETE SET NULL,
+  payment_term_id UUID REFERENCES appbarber_payment_terms(id) ON DELETE SET NULL,
+  billing_type_id UUID REFERENCES appbarber_billing_types(id) ON DELETE SET NULL,
+  billing_mode VARCHAR(30) NOT NULL DEFAULT 'venda', is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_appbarber_freight_types_org ON appbarber_freight_types(organization_id);
+CREATE INDEX IF NOT EXISTS idx_appbarber_payment_terms_org ON appbarber_payment_terms(organization_id);
+CREATE INDEX IF NOT EXISTS idx_appbarber_billing_types_org ON appbarber_billing_types(organization_id);
+CREATE INDEX IF NOT EXISTS idx_appbarber_agent_commercial_org ON appbarber_agent_commercial_config(organization_id);
 `;
 
 // Step 29: Conversation Summaries
@@ -3152,6 +3633,8 @@ DO $$ BEGIN
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS followup_hours INTEGER DEFAULT 4;
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS daily_digest_enabled BOOLEAN DEFAULT false;
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS daily_digest_hour INTEGER DEFAULT 8;
+    ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS daily_digest_minute INTEGER DEFAULT 0;
+    ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS individual_notifications_enabled BOOLEAN DEFAULT true;
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS auto_reply_enabled BOOLEAN DEFAULT false;
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS auto_reply_message TEXT;
     ALTER TABLE group_secretary_config ADD COLUMN IF NOT EXISTS excluded_senders TEXT[] DEFAULT '{}';
@@ -3514,6 +3997,8 @@ CREATE INDEX IF NOT EXISTS idx_global_agent_knowledge_chunks_source ON global_ag
 DO $$ BEGIN ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS fallback_message TEXT DEFAULT 'Desculpe, não consegui entender.'; EXCEPTION WHEN others THEN NULL; END $$;
 DO $$ BEGIN ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS has_knowledge_base BOOLEAN DEFAULT false; EXCEPTION WHEN others THEN NULL; END $$;
 DO $$ BEGIN ALTER TABLE global_agent_activations ADD COLUMN IF NOT EXISTS client_ai_api_key TEXT; EXCEPTION WHEN others THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS appbarber_api_key TEXT; EXCEPTION WHEN others THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE global_ai_agents ADD COLUMN IF NOT EXISTS appbarber_establishment_code VARCHAR(50); EXCEPTION WHEN others THEN NULL; END $$;
 `;
 
 // ============================================
@@ -4625,6 +5110,202 @@ CREATE INDEX IF NOT EXISTS idx_visit_requests_agency ON visit_requests(agency_id
 CREATE INDEX IF NOT EXISTS idx_visit_requests_unit ON visit_requests(supermarket_unit_id);
 CREATE INDEX IF NOT EXISTS idx_visit_requests_status ON visit_requests(status);
 `;
+
+const step42SalesSEO = `
+CREATE TABLE IF NOT EXISTS sales_seo_trackers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    phrase TEXT NOT NULL,
+    connection_ids UUID[] DEFAULT '{}',
+    is_active BOOLEAN DEFAULT true,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sales_seo_leads (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    tracker_id UUID REFERENCES sales_seo_trackers(id) ON DELETE SET NULL,
+    connection_id UUID REFERENCES connections(id) ON DELETE SET NULL,
+    conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
+    entry_message TEXT,
+    evolution_status INTEGER DEFAULT 1, -- 1: just_arrived, 2: engaged, 3: converted, 4: lost
+    ia_analysis JSONB DEFAULT '{}',
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sales_seo_trackers_org ON sales_seo_trackers(organization_id);
+CREATE INDEX IF NOT EXISTS idx_sales_seo_leads_org ON sales_seo_leads(organization_id);
+CREATE INDEX IF NOT EXISTS idx_sales_seo_leads_tracker ON sales_seo_leads(tracker_id);
+CREATE INDEX IF NOT EXISTS idx_sales_seo_leads_created ON sales_seo_leads(created_at DESC);
+`;
+
+const step43CRMCatalog = `
+CREATE TABLE IF NOT EXISTS crm_catalog_categories (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    description TEXT,
+    is_active BOOLEAN DEFAULT true,
+    position INTEGER DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(organization_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS crm_catalog_items (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    category_id UUID REFERENCES crm_catalog_categories(id) ON DELETE SET NULL,
+    type VARCHAR(20) NOT NULL DEFAULT 'product',
+    name VARCHAR(255) NOT NULL,
+    code VARCHAR(100),
+    description TEXT,
+    unit VARCHAR(50) DEFAULT 'un',
+    recurrence VARCHAR(20) DEFAULT 'one_time',
+    unit_price DECIMAL(15, 2) DEFAULT 0,
+    is_active BOOLEAN DEFAULT true,
+    external_id VARCHAR(255),
+    external_source VARCHAR(100),
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS crm_deal_items (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE NOT NULL,
+    catalog_item_id UUID REFERENCES crm_catalog_items(id) ON DELETE SET NULL,
+    category_name VARCHAR(100),
+    item_type VARCHAR(20) NOT NULL DEFAULT 'product',
+    name VARCHAR(255) NOT NULL,
+    code VARCHAR(100),
+    description TEXT,
+    unit VARCHAR(50) DEFAULT 'un',
+    recurrence VARCHAR(20) DEFAULT 'one_time',
+    quantity DECIMAL(12, 2) DEFAULT 1,
+    unit_price DECIMAL(15, 2) DEFAULT 0,
+    discount_percent DECIMAL(5, 2) DEFAULT 0,
+    external_id VARCHAR(255),
+    external_source VARCHAR(100),
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS crm_proposal_templates (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    logo_url TEXT,
+    header_text TEXT,
+    description TEXT,
+    footer_text TEXT,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(organization_id)
+);
+
+CREATE TABLE IF NOT EXISTS crm_proposals (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE NOT NULL,
+    number VARCHAR(50) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    template_logo_url TEXT,
+    template_header_text TEXT,
+    template_description TEXT,
+    template_footer_text TEXT,
+    customer_name VARCHAR(255),
+    customer_document VARCHAR(50),
+    customer_email VARCHAR(255),
+    customer_phone VARCHAR(50),
+    notes TEXT,
+    payment_terms TEXT,
+    validity_days INTEGER DEFAULT 15,
+    discount_percent DECIMAL(5, 2) DEFAULT 0,
+    subtotal DECIMAL(15, 2) DEFAULT 0,
+    discount_amount DECIMAL(15, 2) DEFAULT 0,
+    total DECIMAL(15, 2) DEFAULT 0,
+    status VARCHAR(20) DEFAULT 'draft',
+    public_token VARCHAR(255) NOT NULL,
+    sent_at TIMESTAMP WITH TIME ZONE,
+    decided_at TIMESTAMP WITH TIME ZONE,
+    decision_notes TEXT,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(organization_id, number),
+    UNIQUE(public_token)
+);
+
+CREATE TABLE IF NOT EXISTS crm_proposal_items (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    proposal_id UUID REFERENCES crm_proposals(id) ON DELETE CASCADE NOT NULL,
+    deal_item_id UUID REFERENCES crm_deal_items(id) ON DELETE SET NULL,
+    category_name VARCHAR(100),
+    item_type VARCHAR(20) NOT NULL DEFAULT 'product',
+    name VARCHAR(255) NOT NULL,
+    code VARCHAR(100),
+    description TEXT,
+    unit VARCHAR(50) DEFAULT 'un',
+    recurrence VARCHAR(20) DEFAULT 'one_time',
+    quantity DECIMAL(12, 2) DEFAULT 1,
+    unit_price DECIMAL(15, 2) DEFAULT 0,
+    discount_percent DECIMAL(5, 2) DEFAULT 0,
+    total DECIMAL(15, 2) DEFAULT 0,
+    position INTEGER DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_crm_catalog_categories_org ON crm_catalog_categories(organization_id);
+CREATE INDEX IF NOT EXISTS idx_crm_catalog_items_org ON crm_catalog_items(organization_id);
+CREATE INDEX IF NOT EXISTS idx_crm_catalog_items_category ON crm_catalog_items(category_id);
+CREATE INDEX IF NOT EXISTS idx_crm_deal_items_deal ON crm_deal_items(deal_id);
+CREATE INDEX IF NOT EXISTS idx_crm_deal_items_org ON crm_deal_items(organization_id);
+CREATE INDEX IF NOT EXISTS idx_crm_proposals_deal ON crm_proposals(deal_id);
+CREATE INDEX IF NOT EXISTS idx_crm_proposals_org ON crm_proposals(organization_id);
+CREATE INDEX IF NOT EXISTS idx_crm_proposals_token ON crm_proposals(public_token);
+CREATE INDEX IF NOT EXISTS idx_crm_proposal_items_proposal ON crm_proposal_items(proposal_id);
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS template_logo_url TEXT;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS template_header_text TEXT;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS template_description TEXT;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS template_footer_text TEXT;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS requires_signature BOOLEAN DEFAULT false;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS signature_image TEXT;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS signed_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS opened_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS opened_count INTEGER DEFAULT 0;
+ALTER TABLE crm_proposals ADD COLUMN IF NOT EXISTS payment_method TEXT;
+`;
+
+const step44CallLogs = `
+CREATE TABLE IF NOT EXISTS call_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    contact_name VARCHAR(255),
+    contact_phone VARCHAR(50),
+    call_type VARCHAR(20) DEFAULT 'outgoing',
+    outcome VARCHAR(50) DEFAULT 'answered',
+    duration_seconds INTEGER DEFAULT 0,
+    notes TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_logs_org ON call_logs(organization_id);
+CREATE INDEX IF NOT EXISTS idx_call_logs_created ON call_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_call_logs_user ON call_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_call_logs_conversation ON call_logs(conversation_id);
+ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS deal_id UUID REFERENCES crm_deals(id) ON DELETE CASCADE;
+ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS prospect_id UUID REFERENCES crm_prospects(id) ON DELETE CASCADE;
+ALTER TABLE call_logs ALTER COLUMN conversation_id DROP NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_call_logs_deal ON call_logs(deal_id);
+CREATE INDEX IF NOT EXISTS idx_call_logs_prospect ON call_logs(prospect_id);
+`;
+
 const migrationSteps = [
   { name: 'Enums', sql: step1Enums, critical: true },
   { name: 'Core Tables (users, plans)', sql: step2CoreTables, critical: true },
@@ -4633,6 +5314,7 @@ const migrationSteps = [
   { name: 'Connections', sql: step5Connections, critical: true },
   { name: 'Contacts & Messages', sql: step6ContactsMessages, critical: false },
   { name: 'Campaigns', sql: step7Campaigns, critical: false },
+  { name: 'Campaign Dispatch Logs', sql: step7bCampaignDispatchLogs, critical: false },
   { name: 'Asaas Integration', sql: step8Asaas, critical: false },
   { name: 'Chat System', sql: step9Chat, critical: false },
   { name: 'System Settings', sql: step10Settings, critical: false },
@@ -4677,7 +5359,357 @@ const migrationSteps = [
   { name: 'Agency Billing', sql: step46AgencyBilling, critical: false },
   { name: 'Agency Allowed Units', sql: step45bAgencyAllowedUnits, critical: false },
   { name: 'Visit Requests', sql: step47VisitRequests, critical: false },
+  // Passos que dependem de CRM, prospects, conversas e agentes de IA já criados
+  { name: 'Supervisor IA', sql: stepSupervisor, critical: false },
+  { name: 'CRM Catalog & Proposals', sql: step43CRMCatalog, critical: false },
+  { name: 'Call Logs', sql: step44CallLogs, critical: false },
+  { name: 'AppBarber Commercial Configuration', sql: step30AppBarberCommercial, critical: false },
+  { name: 'Sales & SEO Module', sql: step42SalesSEO, critical: false },
+  { name: 'Meta SaaS + Lead Ads', sql: `
+    CREATE TABLE IF NOT EXISTS meta_oauth_connections (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL CHECK (provider IN ('facebook','instagram','whatsapp')),
+      fb_user_id TEXT,
+      access_token TEXT NOT NULL,
+      token_expires_at TIMESTAMPTZ,
+      scopes TEXT[] DEFAULT '{}',
+      metadata JSONB DEFAULT '{}',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS meta_pages (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      oauth_connection_id UUID REFERENCES meta_oauth_connections(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('facebook_page','instagram_account','whatsapp_number')),
+      external_id TEXT NOT NULL,
+      external_name TEXT,
+      page_access_token TEXT,
+      waba_id TEXT,
+      phone_number TEXT,
+      status TEXT NOT NULL DEFAULT 'active',
+      metadata JSONB DEFAULT '{}',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (organization_id, kind, external_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_meta_pages_external ON meta_pages (kind, external_id);
+
+    CREATE TABLE IF NOT EXISTS meta_lead_forms (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      meta_page_id UUID NOT NULL REFERENCES meta_pages(id) ON DELETE CASCADE,
+      form_id TEXT NOT NULL,
+      form_name TEXT,
+      is_active BOOLEAN NOT NULL DEFAULT true,
+      funnel_id UUID,
+      stage_id UUID,
+      assignee_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+      distribution_rule_id UUID,
+      trigger_flow_id UUID,
+      connection_id UUID REFERENCES connections(id) ON DELETE SET NULL,
+      open_chat BOOLEAN NOT NULL DEFAULT false,
+      field_mapping JSONB NOT NULL DEFAULT '{}',
+      default_tags TEXT[] NOT NULL DEFAULT '{}',
+      metadata JSONB DEFAULT '{}',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (meta_page_id, form_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS meta_lead_events (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      meta_lead_form_id UUID REFERENCES meta_lead_forms(id) ON DELETE SET NULL,
+      leadgen_id TEXT NOT NULL UNIQUE,
+      ad_id TEXT, adset_id TEXT, campaign_id TEXT,
+      raw_payload JSONB NOT NULL DEFAULT '{}',
+      prospect_id UUID REFERENCES crm_prospects(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'received',
+      error TEXT,
+      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      processed_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_meta_lead_events_org_received ON meta_lead_events (organization_id, received_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_meta_lead_events_status ON meta_lead_events (status);
+    -- A mesma Página pode estar em mais de uma empresa: o lead é único por empresa
+    ALTER TABLE meta_lead_events DROP CONSTRAINT IF EXISTS meta_lead_events_leadgen_id_key;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_lead_events_org_leadgen ON meta_lead_events (organization_id, leadgen_id);
+    -- Direct do Instagram / Messenger no chat: a conexão aponta para a Página ou o Instagram
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS meta_page_pk UUID REFERENCES meta_pages(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_connections_meta_page ON connections (meta_page_pk) WHERE meta_page_pk IS NOT NULL;
+  `, critical: false },
+  { name: 'Wait Reply Flow Sessions', sql: `
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS wait_reply_expires_at TIMESTAMPTZ DEFAULT NULL;
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS wait_reply_variable TEXT DEFAULT NULL;
+    CREATE INDEX IF NOT EXISTS idx_flow_sessions_wait_reply ON flow_sessions (wait_reply_expires_at) WHERE is_active = true AND wait_reply_expires_at IS NOT NULL;
+  `, critical: false },
+  { name: 'Flow Sessions Persistent Delay And Log', sql: `
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS resume_at TIMESTAMPTZ DEFAULT NULL;
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS campaign_id UUID DEFAULT NULL;
+    CREATE INDEX IF NOT EXISTS idx_flow_sessions_resume_at ON flow_sessions (resume_at) WHERE is_active = true AND resume_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_flow_sessions_campaign ON flow_sessions (campaign_id) WHERE campaign_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS flow_session_events (
+      id BIGSERIAL PRIMARY KEY,
+      flow_id UUID,
+      conversation_id UUID,
+      type VARCHAR(40) NOT NULL,
+      node_id VARCHAR(100),
+      node_type VARCHAR(40),
+      node_name TEXT,
+      message TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_flow_session_events_conv ON flow_session_events (conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_flow_session_events_flow ON flow_session_events (flow_id, created_at DESC);
+  `, critical: false },
+  { name: 'CRM Carteira SDR', sql: `
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS responsible_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'novo';
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS temperature VARCHAR(10);
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS next_action_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS next_action_note TEXT;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS last_contact_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS last_reply_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS lost_reason TEXT;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMPTZ;
+    UPDATE crm_prospects SET status = 'convertido' WHERE converted_at IS NOT NULL AND status = 'novo';
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_status ON crm_prospects (organization_id, status);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_responsible ON crm_prospects (responsible_user_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_next_action ON crm_prospects (organization_id, next_action_at) WHERE next_action_at IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS crm_prospect_activities (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      prospect_id UUID NOT NULL REFERENCES crm_prospects(id) ON DELETE CASCADE,
+      user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+      type VARCHAR(30) NOT NULL,
+      channel VARCHAR(20),
+      outcome VARCHAR(30),
+      from_value TEXT,
+      to_value TEXT,
+      notes TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_prospect ON crm_prospect_activities (prospect_id, created_at DESC);
+  `, critical: false },
+  { name: 'CRM Carteira Cadencia', sql: `
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS prospect_id UUID REFERENCES crm_prospects(id) ON DELETE CASCADE;
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS connection_id UUID REFERENCES connections(id) ON DELETE SET NULL;
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS enrolled_by UUID REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE nurturing_sequence_steps ADD COLUMN IF NOT EXISTS meta_template JSONB;
+    CREATE INDEX IF NOT EXISTS idx_enrollments_prospect ON nurturing_enrollments (prospect_id) WHERE prospect_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_org_created ON crm_prospect_activities (organization_id, created_at DESC);
+  `, critical: false },
+  { name: 'CRM Reativacao', sql: `
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivate_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivated_at TIMESTAMP WITH TIME ZONE;
+    CREATE INDEX IF NOT EXISTS idx_crm_deals_reactivate ON crm_deals (reactivate_at) WHERE reactivate_at IS NOT NULL AND reactivated_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_sem_resposta ON crm_prospects (status_changed_at) WHERE status = 'sem_resposta';
+  `, critical: false },
+  { name: 'CRM Carteiras', sql: `
+    CREATE TABLE IF NOT EXISTS crm_carteiras (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        description TEXT,
+        color VARCHAR(20) DEFAULT '#6366f1',
+        is_default BOOLEAN DEFAULT false,
+        default_funnel_id UUID REFERENCES crm_funnels(id) ON DELETE SET NULL,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_crm_carteiras_default ON crm_carteiras (organization_id) WHERE is_default;
+    CREATE INDEX IF NOT EXISTS idx_crm_carteiras_org ON crm_carteiras (organization_id);
+    CREATE TABLE IF NOT EXISTS crm_carteira_members (
+        carteira_id UUID REFERENCES crm_carteiras(id) ON DELETE CASCADE NOT NULL,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (carteira_id, user_id)
+    );
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS carteira_id UUID REFERENCES crm_carteiras(id) ON DELETE CASCADE;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS phone_key VARCHAR(30);
+    -- CNPJ do contato e a empresa cadastrada com o mesmo CNPJ (para segmento e histórico)
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS cnpj VARCHAR(20);
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES crm_companies(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_company ON crm_prospects(company_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_cnpj ON crm_prospects(organization_id, cnpj);
+
+    -- Contato sem carteira entra na "Geral" da organização; a chave do telefone acha o mesmo contato em outras carteiras
+    CREATE OR REPLACE FUNCTION crm_prospect_before_write() RETURNS trigger AS $fn$
+    DECLARE cid UUID;
+    BEGIN
+      NEW.phone_key := (CASE WHEN left(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g'), 2) = '55'
+          AND length(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g')) IN (12, 13)
+     THEN substring(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g') from 3 for 2)
+          || right(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g'), 8)
+     ELSE regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g') END);
+      IF NEW.carteira_id IS NULL THEN
+        SELECT id INTO cid FROM crm_carteiras WHERE organization_id = NEW.organization_id AND is_default LIMIT 1;
+        IF cid IS NULL THEN
+          INSERT INTO crm_carteiras (organization_id, name, is_default) VALUES (NEW.organization_id, 'Geral', true)
+          ON CONFLICT DO NOTHING RETURNING id INTO cid;
+          IF cid IS NULL THEN
+            SELECT id INTO cid FROM crm_carteiras WHERE organization_id = NEW.organization_id AND is_default LIMIT 1;
+          END IF;
+        END IF;
+        NEW.carteira_id := cid;
+      END IF;
+      RETURN NEW;
+    END
+    $fn$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS trg_crm_prospect_before_write ON crm_prospects;
+    CREATE TRIGGER trg_crm_prospect_before_write BEFORE INSERT OR UPDATE OF phone, carteira_id ON crm_prospects
+      FOR EACH ROW EXECUTE FUNCTION crm_prospect_before_write();
+
+    INSERT INTO crm_carteiras (organization_id, name, is_default)
+      SELECT DISTINCT p.organization_id, 'Geral', true FROM crm_prospects p
+      WHERE NOT EXISTS (SELECT 1 FROM crm_carteiras c WHERE c.organization_id = p.organization_id AND c.is_default)
+      ON CONFLICT DO NOTHING;
+    UPDATE crm_prospects p SET carteira_id = c.id
+      FROM crm_carteiras c WHERE c.organization_id = p.organization_id AND c.is_default AND p.carteira_id IS NULL;
+    UPDATE crm_prospects SET phone_key = (CASE WHEN left(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 2) = '55'
+          AND length(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g')) IN (12, 13)
+     THEN substring(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') from 3 for 2)
+          || right(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 8)
+     ELSE regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') END) WHERE phone_key IS NULL;
+
+    -- O mesmo telefone pode estar em mais de uma carteira, mas só uma vez em cada
+    DO $drop$
+    DECLARE r RECORD;
+    BEGIN
+      FOR r IN
+        SELECT con.conname FROM pg_constraint con
+        WHERE con.conrelid = 'crm_prospects'::regclass AND con.contype = 'u'
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+               WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)) = ARRAY['organization_id', 'phone']
+      LOOP
+        EXECUTE format('ALTER TABLE crm_prospects DROP CONSTRAINT %I', r.conname);
+      END LOOP;
+    END
+    $drop$;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_crm_prospects_carteira_phone ON crm_prospects (carteira_id, phone);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_phone_key ON crm_prospects (organization_id, phone_key);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_carteira ON crm_prospects (carteira_id);
+  `, critical: false },
+  { name: 'User API Tokens', sql: `
+    CREATE TABLE IF NOT EXISTS user_api_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        token_hash VARCHAR(64) NOT NULL UNIQUE,
+        token_prefix VARCHAR(16) NOT NULL,
+        last_used_at TIMESTAMP WITH TIME ZONE,
+        revoked_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+  `, critical: false },
+  { name: 'Access Groups', sql: `
+    CREATE TABLE IF NOT EXISTS access_groups (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        description TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS access_group_members (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        access_group_id UUID REFERENCES access_groups(id) ON DELETE CASCADE NOT NULL,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        UNIQUE (access_group_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS access_group_connections (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        access_group_id UUID REFERENCES access_groups(id) ON DELETE CASCADE NOT NULL,
+        connection_id UUID REFERENCES connections(id) ON DELETE CASCADE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        UNIQUE (access_group_id, connection_id)
+    );
+  `, critical: false },
 ];
+
+// Cada passo espera no máximo LOCK_TIMEOUT por uma tabela em uso. Sem esse limite, um
+// ALTER TABLE parado atrás de uma consulta longa enfileira todas as outras consultas
+// daquela tabela (login e mensagens inclusive). Se a tabela estiver ocupada, o passo é
+// repetido; a última tentativa roda sem limite, que é o comportamento antigo.
+const LOCK_TIMEOUT = '5s';
+const LOCK_ATTEMPTS = 6;
+const LOCK_RETRY_MS = 3000;
+
+async function runMigrationStep(step) {
+  // Blocos com "WHEN others THEN null" esconderiam a espera esgotada e a coluna nova
+  // ficaria faltando sem aviso: nesse caso o erro sobe e o passo é repetido.
+  const sql = step.sql.replace(
+    /\bWHEN\s+others\s+THEN\b/gi,
+    'WHEN lock_not_available THEN RAISE; WHEN others THEN'
+  );
+  for (let attempt = 1; attempt <= LOCK_ATTEMPTS; attempt++) {
+    const lastAttempt = attempt === LOCK_ATTEMPTS;
+    const client = await pool.connect();
+    let broken;
+    try {
+      await client.query(`SET lock_timeout = '${lastAttempt ? '0' : LOCK_TIMEOUT}'`);
+      await client.query(sql);
+      return;
+    } catch (error) {
+      broken = error;
+      if (error.code !== '55P03' || lastAttempt) throw error;
+      console.warn(`  ⏳ ${step.name} - tabela em uso, nova tentativa (${attempt}/${LOCK_ATTEMPTS})`);
+    } finally {
+      try {
+        await client.query('RESET lock_timeout');
+        client.release();
+      } catch {
+        client.release(broken || true);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+  }
+}
+
+// Índices em tabelas grandes: CONCURRENTLY não bloqueia leitura nem gravação. Roda
+// depois da inicialização, sem segurar a subida do servidor.
+const LARGE_INDEXES = [
+  {
+    name: 'idx_chat_messages_conv_ts',
+    sql: 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_chat_messages_conv_ts ON chat_messages(conversation_id, timestamp DESC)',
+  },
+];
+
+export async function createLargeIndexesInBackground() {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('SET statement_timeout = 0');
+    for (const index of LARGE_INDEXES) {
+      const { rows } = await client.query(
+        `SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass($1)`,
+        [`public.${index.name}`]
+      );
+      if (rows[0]?.indisvalid) continue;
+      if (rows.length > 0) {
+        // Sobra de uma criação interrompida: não serve para consultas e precisa ser refeita
+        await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${index.name}`);
+      }
+      const startedAt = Date.now();
+      // query_timeout do pool é por consulta; aqui a criação pode demorar
+      await client.query({ text: index.sql, query_timeout: 2 ** 31 - 1 });
+      console.log(`  ✅ Índice ${index.name} criado em ${Date.now() - startedAt}ms`);
+    }
+  } catch (error) {
+    console.error('  ⚠️ Índices em segundo plano:', error.message);
+  } finally {
+    // Descarta a conexão: ela ficou com statement_timeout alterado
+    client?.release(true);
+  }
+}
 
 export async function initDatabase() {
   console.log('🔄 Initializing database in steps...');
@@ -4689,7 +5721,7 @@ export async function initDatabase() {
   for (const step of migrationSteps) {
     try {
       console.log(`  → Step: ${step.name}...`);
-      await pool.query(step.sql);
+      await runMigrationStep(step);
       console.log(`  ✅ ${step.name} - OK`);
       successCount++;
     } catch (error) {
@@ -4722,6 +5754,80 @@ export async function initDatabase() {
     console.log('✅ Database initialized successfully!');
   } else {
     console.log('⚠️ Database initialized with warnings (some non-critical steps failed)');
+  }
+
+  // Step 26 (Repeated for self-healing/migration): External Forms
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS external_forms (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        slug VARCHAR(100) NOT NULL,
+        description TEXT,
+        is_active BOOLEAN DEFAULT true,
+        logo_url TEXT,
+        logo_size INTEGER DEFAULT 48,
+        primary_color VARCHAR(20) DEFAULT '#6366f1',
+        background_color VARCHAR(20) DEFAULT '#ffffff',
+        text_color VARCHAR(20) DEFAULT '#1f2937',
+        button_text VARCHAR(100) DEFAULT 'Enviar',
+        welcome_message TEXT DEFAULT 'Olá! Vamos começar?',
+        thank_you_message TEXT DEFAULT 'Obrigado pelo contato! Em breve entraremos em contato.',
+        redirect_url TEXT,
+        trigger_flow_id UUID REFERENCES flows(id) ON DELETE SET NULL,
+        connection_id UUID REFERENCES connections(id) ON DELETE SET NULL,
+        display_mode VARCHAR(20) DEFAULT 'typeform',
+        transition_type VARCHAR(20) DEFAULT 'slide-right',
+        views_count INTEGER DEFAULT 0,
+        submissions_count INTEGER DEFAULT 0,
+        created_by UUID REFERENCES users(id),
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(organization_id, slug)
+      );
+
+      CREATE TABLE IF NOT EXISTS external_form_fields (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        form_id UUID NOT NULL REFERENCES external_forms(id) ON DELETE CASCADE,
+        field_key VARCHAR(100) NOT NULL,
+        field_label VARCHAR(255) NOT NULL,
+        field_type VARCHAR(50) DEFAULT 'text',
+        placeholder TEXT,
+        is_required BOOLEAN DEFAULT false,
+        validation_regex TEXT,
+        options JSONB,
+        position INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(form_id, field_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS external_form_submissions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        form_id UUID NOT NULL REFERENCES external_forms(id) ON DELETE CASCADE,
+        organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        data JSONB NOT NULL DEFAULT '{}',
+        name VARCHAR(255),
+        phone VARCHAR(50),
+        email VARCHAR(255),
+        city VARCHAR(100),
+        state VARCHAR(50),
+        ip_address INET,
+        user_agent TEXT,
+        referrer TEXT,
+        utm_source VARCHAR(100),
+        utm_medium VARCHAR(100),
+        utm_campaign VARCHAR(100),
+        prospect_id UUID REFERENCES crm_prospects(id),
+        contact_id UUID REFERENCES chat_contacts(id),
+        flow_session_id UUID,
+        processed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    console.log('  ✅ External Forms tables verified');
+  } catch (e) {
+    console.error('  ⚠️ Failed External Forms initialization:', e.message);
   }
 
   // Ensure all users have an organization (fix orphaned users)
@@ -5090,6 +6196,301 @@ export async function initDatabase() {
     console.log('  📁 Document library schema ready');
   } catch (e) {
     console.error('  ⚠️ Failed to ensure document library schema:', e.message);
+  }
+
+  // Backfill campaigns.organization_id (tenant scope for dispatch logs / reports)
+  // from the campaign owner's organization or the campaign's connection.
+  try {
+    const backfill = await pool.query(`
+      UPDATE campaigns c
+      SET organization_id = COALESCE(
+        c.organization_id,
+        (SELECT conn.organization_id FROM connections conn WHERE conn.id = c.connection_id),
+        (SELECT om.organization_id FROM organization_members om WHERE om.user_id = c.user_id LIMIT 1)
+      )
+      WHERE c.organization_id IS NULL
+    `);
+    if (backfill.rowCount > 0) {
+      console.log(`  🏢 Backfilled organization_id for ${backfill.rowCount} campaign(s)`);
+    }
+  } catch (e) {
+    console.error('  ⚠️ Failed to backfill campaigns.organization_id:', e.message);
+  }
+
+  // ============================================================
+  // AGENT MODES (Copilot + AutoReply) — self-healing
+  // ============================================================
+  try {
+    await pool.query(`
+      ALTER TABLE ai_agents
+        ADD COLUMN IF NOT EXISTS agent_mode VARCHAR(20) DEFAULT 'standard'
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS ai_agent_actions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        agent_id UUID NOT NULL REFERENCES ai_agents(id) ON DELETE CASCADE,
+        name VARCHAR(80) NOT NULL,
+        icon VARCHAR(40) DEFAULT 'Sparkles',
+        prompt TEXT NOT NULL,
+        order_index INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_agent_actions_agent ON ai_agent_actions(agent_id)`);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS ai_agent_autoreply_config (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        agent_id UUID NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
+        organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        is_active BOOLEAN DEFAULT false,
+        paused_until TIMESTAMPTZ,
+        filter_mode VARCHAR(20) DEFAULT 'all',
+        included_tags TEXT[] DEFAULT '{}',
+        excluded_tags TEXT[] DEFAULT '{}',
+        included_contact_ids UUID[] DEFAULT '{}',
+        excluded_contact_ids UUID[] DEFAULT '{}',
+        included_groups TEXT[] DEFAULT '{}',
+        excluded_groups TEXT[] DEFAULT '{}',
+        schedule_enabled BOOLEAN DEFAULT false,
+        schedule_windows JSONB DEFAULT '[]'::jsonb,
+        response_template TEXT,
+        max_responses_per_contact INTEGER DEFAULT 1,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_agent_autoreply_org ON ai_agent_autoreply_config(organization_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_agent_autoreply_active ON ai_agent_autoreply_config(is_active) WHERE is_active = true`);
+
+    // Self-healing: connection scoping for auto-reply (multi-instance support)
+    await pool.query(`ALTER TABLE ai_agent_autoreply_config ADD COLUMN IF NOT EXISTS connection_ids UUID[] DEFAULT '{}'`);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS ai_agent_autoreply_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        agent_id UUID NOT NULL REFERENCES ai_agents(id) ON DELETE CASCADE,
+        conversation_id UUID,
+        contact_id UUID,
+        message_sent TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_autoreply_log_contact ON ai_agent_autoreply_log(contact_id, agent_id)`);
+
+    // Self-healing seed: para cada ai_agent com agent_mode='autoreply' que NÃO tem
+    // linha em ai_agent_autoreply_config, cria uma linha padrão ativa (filter_mode='all',
+    // connection_ids vazio = todas as conexões da org). Isso evita o cenário em que o
+    // usuário ativa o modo no agente mas o webhook não encontra config e ignora.
+    try {
+      const seed = await pool.query(`
+        INSERT INTO ai_agent_autoreply_config (agent_id, organization_id, is_active, filter_mode, connection_ids)
+        SELECT a.id, a.organization_id, COALESCE(a.is_active, true), 'all', '{}'::uuid[]
+          FROM ai_agents a
+          LEFT JOIN ai_agent_autoreply_config c ON c.agent_id = a.id
+         WHERE a.agent_mode = 'autoreply'
+           AND a.organization_id IS NOT NULL
+           AND c.id IS NULL
+        ON CONFLICT (agent_id) DO NOTHING
+        RETURNING agent_id
+      `);
+      if (seed.rowCount > 0) {
+        console.log(`  🌱 Seeded ${seed.rowCount} default autoreply config row(s) for existing agents`);
+      }
+    } catch (seedErr) {
+      console.error('  ⚠️ Failed autoreply seed:', seedErr.message);
+    }
+
+    console.log('  ✅ Agent Modes (Copilot/AutoReply) schema ready');
+  } catch (e) {
+    console.error('  ⚠️ Failed agent-modes schema:', e.message);
+  }
+
+  // ============================================================
+  // CRM Lead Sources (origens de negociação) — self-healing
+  // ============================================================
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS crm_lead_sources (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+        name VARCHAR(120) NOT NULL,
+        color VARCHAR(20) DEFAULT '#6366f1',
+        is_active BOOLEAN DEFAULT true,
+        position INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(organization_id, name)
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_crm_lead_sources_org ON crm_lead_sources(organization_id)`);
+    await pool.query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS lead_source_id UUID REFERENCES crm_lead_sources(id) ON DELETE SET NULL`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_crm_deals_lead_source ON crm_deals(lead_source_id)`);
+    console.log('  ✅ CRM Lead Sources schema ready');
+  } catch (e) {
+    console.error('  ⚠️ Failed crm_lead_sources schema:', e.message);
+  }
+
+  // ============================================================
+  // Meta SaaS — OAuth centralizado (App único Gleego) — self-healing
+  // Roda em todo boot. Nunca derruba nada do fluxo Meta API antigo.
+  // ============================================================
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS meta_oauth_states (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      state_hash TEXT NOT NULL UNIQUE,
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL CHECK (provider IN ('facebook','instagram','whatsapp')),
+      redirect_uri TEXT,
+      expires_at TIMESTAMPTZ NOT NULL,
+      consumed_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_oauth_states_expiry ON meta_oauth_states(expires_at)`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS meta_oauth_connections (
+        id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id   uuid NOT NULL,
+        user_id           uuid NOT NULL,
+        provider          text NOT NULL CHECK (provider IN ('facebook','instagram','whatsapp')),
+        fb_user_id        text,
+        access_token      text NOT NULL,
+        token_expires_at  timestamptz,
+        scopes            text[] DEFAULT '{}'::text[],
+        metadata          jsonb  DEFAULT '{}'::jsonb,
+        created_at        timestamptz NOT NULL DEFAULT now(),
+        updated_at        timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_oauth_org      ON meta_oauth_connections(organization_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_oauth_user     ON meta_oauth_connections(user_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_oauth_provider ON meta_oauth_connections(provider)`);
+
+    // Self-healing colunas (instalações antigas)
+    await pool.query(`ALTER TABLE meta_oauth_connections ADD COLUMN IF NOT EXISTS scopes           text[] DEFAULT '{}'::text[]`);
+    await pool.query(`ALTER TABLE meta_oauth_connections ADD COLUMN IF NOT EXISTS metadata         jsonb  DEFAULT '{}'::jsonb`);
+    await pool.query(`ALTER TABLE meta_oauth_connections ADD COLUMN IF NOT EXISTS token_expires_at timestamptz`);
+    await pool.query(`ALTER TABLE meta_oauth_connections ADD COLUMN IF NOT EXISTS fb_user_id       text`);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS meta_pages (
+        id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id     uuid NOT NULL,
+        oauth_connection_id uuid REFERENCES meta_oauth_connections(id) ON DELETE CASCADE,
+        kind                text NOT NULL CHECK (kind IN ('facebook_page','instagram_account','whatsapp_number')),
+        external_id         text NOT NULL,
+        external_name       text,
+        page_access_token   text,
+        waba_id             text,
+        phone_number        text,
+        status              text NOT NULL DEFAULT 'active',
+        metadata            jsonb DEFAULT '{}'::jsonb,
+        created_at          timestamptz NOT NULL DEFAULT now(),
+        updated_at          timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+
+    // Constraint única (idempotente)
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'meta_pages_org_kind_ext_uniq') THEN
+          ALTER TABLE meta_pages
+            ADD CONSTRAINT meta_pages_org_kind_ext_uniq UNIQUE (organization_id, kind, external_id);
+        END IF;
+      END $$;
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_pages_org    ON meta_pages(organization_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_pages_conn   ON meta_pages(oauth_connection_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_pages_kind   ON meta_pages(kind)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_pages_extid  ON meta_pages(external_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_meta_pages_status ON meta_pages(status)`);
+
+    await pool.query(`ALTER TABLE meta_pages ADD COLUMN IF NOT EXISTS page_access_token text`);
+    await pool.query(`ALTER TABLE meta_pages ADD COLUMN IF NOT EXISTS waba_id           text`);
+    await pool.query(`ALTER TABLE meta_pages ADD COLUMN IF NOT EXISTS phone_number      text`);
+    await pool.query(`ALTER TABLE meta_pages ADD COLUMN IF NOT EXISTS metadata          jsonb DEFAULT '{}'::jsonb`);
+    await pool.query(`ALTER TABLE meta_pages ADD COLUMN IF NOT EXISTS status            text  DEFAULT 'active'`);
+
+    // Trigger updated_at
+    await pool.query(`
+      CREATE OR REPLACE FUNCTION meta_set_updated_at() RETURNS trigger AS $func$
+      BEGIN
+        NEW.updated_at = now();
+        RETURN NEW;
+      END;
+      $func$ LANGUAGE plpgsql;
+    `);
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_meta_oauth_updated_at') THEN
+          CREATE TRIGGER trg_meta_oauth_updated_at
+            BEFORE UPDATE ON meta_oauth_connections
+            FOR EACH ROW EXECUTE FUNCTION meta_set_updated_at();
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_meta_pages_updated_at') THEN
+          CREATE TRIGGER trg_meta_pages_updated_at
+            BEFORE UPDATE ON meta_pages
+            FOR EACH ROW EXECUTE FUNCTION meta_set_updated_at();
+        END IF;
+      END $$;
+    `);
+
+    console.log('  ✅ Meta SaaS (OAuth centralizado) schema ready');
+  } catch (e) {
+    console.error('  ⚠️ Failed meta-saas schema:', e.message);
+  }
+  // ============================================================
+  // Instagram Automation — additive, idempotent schema
+  // ============================================================
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS instagram_comment_automations (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        instagram_account_id UUID REFERENCES meta_pages(id) ON DELETE SET NULL, name TEXT NOT NULL,
+        trigger_type TEXT NOT NULL DEFAULT 'any_comment', trigger_value TEXT, reply_text TEXT, dm_text TEXT,
+        is_active BOOLEAN NOT NULL DEFAULT true, settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_ig_comment_automations_org ON instagram_comment_automations(organization_id);
+      CREATE INDEX IF NOT EXISTS idx_ig_comment_automations_account ON instagram_comment_automations(instagram_account_id);
+      CREATE TABLE IF NOT EXISTS instagram_publications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        automation_id UUID REFERENCES instagram_comment_automations(id) ON DELETE SET NULL, instagram_account_id UUID REFERENCES meta_pages(id) ON DELETE SET NULL,
+        external_media_id TEXT, external_comment_id TEXT, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+        response_payload JSONB NOT NULL DEFAULT '{}'::jsonb, error_message TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ig_publications_idempotency ON instagram_publications(organization_id, external_comment_id, action) WHERE external_comment_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_ig_publications_org ON instagram_publications(organization_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS instagram_webhook_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+        event_key TEXT NOT NULL UNIQUE, external_account_id TEXT, payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        status TEXT NOT NULL DEFAULT 'received', error_message TEXT, received_at TIMESTAMPTZ NOT NULL DEFAULT now(), processed_at TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_ig_webhook_events_org ON instagram_webhook_events(organization_id, received_at DESC);
+      CREATE TABLE IF NOT EXISTS instagram_automation_runs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        automation_id UUID REFERENCES instagram_comment_automations(id) ON DELETE SET NULL, webhook_event_id UUID REFERENCES instagram_webhook_events(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'running', input_payload JSONB NOT NULL DEFAULT '{}'::jsonb, output_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        error_message TEXT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_ig_runs_org ON instagram_automation_runs(organization_id, started_at DESC);
+    `);
+    console.log('  ✅ Instagram Automation schema ready');
+  } catch (e) { console.error('  ⚠️ Failed Instagram Automation schema:', e.message); }
+
+  // Fix missing campaign recovery columns
+  try {
+    await pool.query(`
+      ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();
+    `);
+  } catch (e) {
+    console.error('  ⚠️ Failed recovery schema:', e.message);
   }
 
   return true;

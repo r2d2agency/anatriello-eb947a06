@@ -13,8 +13,9 @@ import { api } from "@/lib/api";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useGoogleCalendarStatus } from "@/hooks/use-google-calendar";
 import { toast } from "sonner";
-import { Video, Users, Calendar, X, Plus, Mail, Loader2, ExternalLink, Bell, MessageSquare } from "lucide-react";
+import { Video, Users, Calendar, X, Plus, Mail, Loader2, ExternalLink, Bell, MessageSquare, Trash2 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
+import { localInputToBrISO, isoToBrLocalInput, dateToBrLocalInput } from "@/lib/timezone";
 
 interface TaskDialogProps {
   task: CRMTask | null;
@@ -95,7 +96,7 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
 
   const { data: members } = useOrgMembers(user?.organization_id || null);
   const { data: googleStatus } = useGoogleCalendarStatus();
-  const { createTask, updateTask } = useCRMTaskMutations();
+  const { createTask, updateTask, deleteTask } = useCRMTaskMutations();
   const createMeeting = useCreateMeetingWithMeet();
 
   const isGoogleConnected = googleStatus?.connected === true;
@@ -106,7 +107,7 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
       setDescription(task.description || "");
       setType(task.type);
       setPriority(task.priority);
-      setDueDate(task.due_date ? task.due_date.slice(0, 16) : "");
+      setDueDate(isoToBrLocalInput(task.due_date));
       setEndTime("");
       setAssignedTo(task.assigned_to || "");
       setAddGoogleMeet(false);
@@ -122,11 +123,11 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
       setPriority("medium");
       // Set default date if provided
       if (defaultDate) {
-        const dateStr = defaultDate.toISOString().slice(0, 16);
+        const dateStr = dateToBrLocalInput(defaultDate);
         setDueDate(dateStr);
         // Default end time = start + 1 hour
         const endDate = new Date(defaultDate.getTime() + 60 * 60 * 1000);
-        setEndTime(endDate.toISOString().slice(0, 16));
+        setEndTime(dateToBrLocalInput(endDate));
       } else {
         setDueDate("");
         setEndTime("");
@@ -156,9 +157,9 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
   // When due date changes, auto-update end time
   useEffect(() => {
     if (dueDate && !endTime) {
-      const start = new Date(dueDate);
+      const start = new Date(localInputToBrISO(dueDate) || dueDate);
       const end = new Date(start.getTime() + 60 * 60 * 1000);
-      setEndTime(end.toISOString().slice(0, 16));
+      setEndTime(dateToBrLocalInput(end));
     }
   }, [dueDate]);
 
@@ -193,20 +194,41 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
         const allAttendees = [...memberEmails, ...externalEmails];
 
         const startDateTime = dueDate.includes("T") ? dueDate : `${dueDate}T09:00`;
-        const endDateTime = endTime || new Date(new Date(startDateTime).getTime() + 60 * 60 * 1000).toISOString().slice(0, 16);
+        const endDateTime = endTime || dateToBrLocalInput(new Date(new Date(localInputToBrISO(startDateTime) || startDateTime).getTime() + 60 * 60 * 1000));
+        const normalizedStartDateTime = localInputToBrISO(startDateTime) || startDateTime;
+        const normalizedEndDateTime = localInputToBrISO(endDateTime) || endDateTime;
 
-        const result = await createMeeting.mutateAsync({
-          title,
-          description,
-          startDateTime: `${startDateTime}:00`,
-          endDateTime: `${endDateTime}:00`,
-          addMeet: true,
-          attendees: allAttendees,
-          dealId,
-        });
+        // If editing existing task that has Google mapping
+        const existingMapping = await api<any[]>(`/api/google-calendar/deal-meetings/${dealId || 'none'}`).then(meetings => 
+          meetings.find(m => m.crm_task_id === task?.id)
+        ).catch(() => null);
 
-        toast.success("Reunião criada com Google Meet!", {
-          description: result.meetLink ? "Link do Meet gerado" : "Evento criado no calendário",
+        let result;
+        if (task && existingMapping) {
+          result = await api<any>(`/api/google-calendar/events/${existingMapping.google_event_id}`, {
+            method: 'PUT',
+            body: {
+              title,
+              description,
+              startDateTime: normalizedStartDateTime,
+              endDateTime: normalizedEndDateTime,
+              attendees: allAttendees,
+            }
+          });
+        } else {
+          result = await createMeeting.mutateAsync({
+            title,
+            description,
+            startDateTime: normalizedStartDateTime,
+            endDateTime: normalizedEndDateTime,
+            addMeet: true,
+            attendees: allAttendees,
+            dealId,
+          });
+        }
+
+        toast.success(task ? "Reunião atualizada!" : "Reunião criada com Google Meet!", {
+          description: result.meetLink ? "Link do Meet gerado" : "Evento sincronizado no calendário",
           action: result.htmlLink
             ? {
                 label: "Abrir",
@@ -218,21 +240,21 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
         onOpenChange(false);
         return;
       } catch (error: any) {
-        toast.error("Erro ao criar reunião", {
+        toast.error("Erro ao processar reunião", {
           description: error.message || "Tente novamente",
         });
         return;
       }
     }
 
-    // Otherwise, create as regular CRM task
+    // Otherwise, create/update as regular CRM task
     const reminderMins = reminderMinutes ? parseInt(reminderMinutes) : undefined;
     const data = {
       title,
       description,
       type: type as CRMTask['type'],
       priority: priority as CRMTask['priority'],
-      due_date: dueDate || undefined,
+      due_date: localInputToBrISO(dueDate),
       assigned_to: assignedTo || undefined,
       deal_id: dealId,
       company_id: companyId,
@@ -242,12 +264,59 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
     };
 
     if (task) {
-      updateTask.mutate({ id: task.id, ...data });
+      await updateTask.mutateAsync({ id: task.id, ...data });
+      
+      // If task was synced to Google, update it there too
+      try {
+        const meetings = await api<any[]>(`/api/google-calendar/deal-meetings/${dealId || 'none'}`);
+        const mapping = meetings.find(m => m.crm_task_id === task.id);
+        
+        if (mapping) {
+          const startDateTime = dueDate.includes("T") ? dueDate : `${dueDate}T09:00`;
+          const endDateTime = endTime || new Date(new Date(startDateTime).getTime() + 60 * 60 * 1000).toISOString().slice(0, 16);
+          
+          await api(`/api/google-calendar/events/${mapping.google_event_id}`, {
+            method: 'PUT',
+            body: {
+              title,
+              description,
+              startDateTime: `${startDateTime}:00`,
+              endDateTime: `${endDateTime}:00`,
+            }
+          });
+          toast.success("Sincronizado com Google Calendar");
+        }
+      } catch (e) {
+        console.error("Error updating Google Calendar event:", e);
+      }
     } else {
       createTask.mutate(data);
     }
 
     onOpenChange(false);
+  };
+
+  const handleDelete = async () => {
+    if (!task) return;
+    if (!confirm("Tem certeza que deseja excluir esta tarefa?")) return;
+
+    try {
+      // Check for Google mapping before deleting
+      const meetings = await api<any[]>(`/api/google-calendar/deal-meetings/${dealId || 'none'}`);
+      const mapping = meetings.find(m => m.crm_task_id === task.id);
+      
+      if (mapping) {
+        if (confirm("Esta tarefa está sincronizada com o Google Calendar. Deseja remover também o evento do Google?")) {
+          await api(`/api/google-calendar/events/${mapping.google_event_id}`, { method: 'DELETE' });
+        }
+      }
+
+      await deleteTask.mutateAsync(task.id);
+      onOpenChange(false);
+    } catch (e) {
+      console.error("Error deleting task:", e);
+      toast.error("Erro ao excluir tarefa");
+    }
   };
 
   const typeOptions = [
@@ -265,7 +334,7 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
     { value: "urgent", label: "Urgente" },
   ];
 
-  const isSaving = createTask.isPending || updateTask.isPending || createMeeting.isPending;
+  const isSaving = createTask.isPending || updateTask.isPending || createMeeting.isPending || deleteTask.isPending;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -531,27 +600,43 @@ export function TaskDialog({ task, dealId, companyId, open, onOpenChange, defaul
           </div>
         </div>
 
-        <DialogFooter className="pt-4 border-t">
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancelar
-          </Button>
-          <Button onClick={handleSave} disabled={!title.trim() || isSaving}>
-            {isSaving ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                Salvando...
-              </>
-            ) : type === "meeting" && addGoogleMeet ? (
-              <>
-                <Video className="h-4 w-4 mr-2" />
-                Criar Reunião
-              </>
-            ) : task ? (
-              "Salvar"
-            ) : (
-              "Criar"
+        <DialogFooter className="pt-4 border-t flex justify-between items-center">
+          <div className="flex-1">
+            {task && (
+              <Button 
+                variant="ghost" 
+                size="sm" 
+                className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                onClick={handleDelete}
+                disabled={isSaving}
+              >
+                <Trash2 className="h-4 w-4 mr-2" />
+                Excluir
+              </Button>
             )}
-          </Button>
+          </div>
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={() => onOpenChange(false)}>
+              Cancelar
+            </Button>
+            <Button onClick={handleSave} disabled={!title.trim() || isSaving}>
+              {isSaving ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                  Salvando...
+                </>
+              ) : type === "meeting" && addGoogleMeet ? (
+                <>
+                  <Video className="h-4 w-4 mr-2" />
+                  {task ? "Atualizar Reunião" : "Criar Reunião"}
+                </>
+              ) : task ? (
+                "Salvar"
+              ) : (
+                "Criar"
+              )}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

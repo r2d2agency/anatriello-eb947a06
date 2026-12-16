@@ -21,7 +21,9 @@ import {
   FolderOpen, Users, X
 } from 'lucide-react';
 import { FlowEditorFullscreen } from '@/components/flows/FlowEditorFullscreen';
+import { HelpInfo } from '@/components/HelpInfo';
 import { FlowExecutionLogs } from '@/components/flows/FlowExecutionLogs';
+import { FlowMonitorDialog } from '@/components/flows/FlowMonitorDialog';
 import { api } from '@/lib/api';
 
 export default function Fluxos() {
@@ -53,11 +55,14 @@ export default function Fluxos() {
     category_id: '' as string
   });
   const [logsExpanded, setLogsExpanded] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [monitorFlow, setMonitorFlow] = useState<{ id: string; name: string } | null>(null);
+  const openMonitor = (flow: { id: string; name: string } | null) => { setMonitorFlow(flow); setMonitorOpen(true); };
 
-  const { user } = useAuth();
+  const { user, isLoading: authLoading } = useAuth();
   const { loading, error, getFlows, createFlow, updateFlow, deleteFlow, toggleFlow, duplicateFlow, getCategories, createCategory, deleteCategory, getFlowMembers, saveFlowMembers } = useFlows();
 
-  const isAdmin = user?.role && ['owner', 'admin', 'manager'].includes(user.role);
+  const canManageFlows = !!user && (user.is_superadmin === true || (!!user.role && ['owner', 'admin', 'manager'].includes(user.role)));
 
   useEffect(() => {
     loadData();
@@ -243,6 +248,16 @@ export default function Fluxos() {
             <h1 className="text-3xl font-bold tracking-tight flex items-center gap-2">
               <GitBranch className="h-8 w-8 text-primary" />
               Fluxos
+              <HelpInfo
+                title="Fluxos (chatbot)"
+                steps={[
+                  "Fluxo é uma conversa automática: o robô manda mensagem, mostra menu, pergunta, e o caminho muda conforme a resposta do contato.",
+                  "Crie um fluxo e abra o editor para montar os blocos: Mensagem, Menu, Condição, Aguardar resposta, IA, Transferir para atendente e Fim.",
+                  "Ligue o gatilho por palavra-chave para o fluxo começar sozinho quando o contato mandar aquela palavra.",
+                  "Teste mandando a palavra-chave de outro número antes de liberar para os clientes.",
+                ]}
+                tip="Fluxo serve para atender quem chega ou responde. Para correr atrás de quem não respondeu, use a Cadência (Sequências)."
+              />
             </h1>
             <p className="text-muted-foreground">Crie fluxos visuais de automação para seus chatbots</p>
           </div>
@@ -251,7 +266,7 @@ export default function Fluxos() {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input placeholder="Buscar fluxos..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="pl-9 w-64" />
             </div>
-            {isAdmin && (
+            {!authLoading && canManageFlows && (
               <>
                 <Button variant="outline" onClick={() => setCategoryDialogOpen(true)}>
                   <FolderOpen className="h-4 w-4 mr-2" />
@@ -340,6 +355,10 @@ export default function Fluxos() {
           <Card><CardContent className="pt-6"><div className="flex items-center gap-4"><div className="p-3 rounded-lg bg-orange-500/10"><Clock className="h-5 w-5 text-orange-500" /></div><div><p className="text-2xl font-bold">{flows.filter(f => f.is_draft).length}</p><p className="text-sm text-muted-foreground">Rascunhos</p></div></div></CardContent></Card>
         </div>
 
+        <Button variant="outline" className="w-full justify-start" onClick={() => openMonitor(null)}>
+          <Clock className="h-4 w-4 mr-2" />Acompanhamento: quem está aguardando, envios agendados e parados
+        </Button>
+
         {/* Execution Logs */}
         <Collapsible open={logsExpanded} onOpenChange={setLogsExpanded}>
           <CollapsibleTrigger asChild>
@@ -360,7 +379,7 @@ export default function Fluxos() {
               <GitBranch className="h-16 w-16 text-muted-foreground/30 mb-4" />
               <h3 className="text-lg font-medium mb-2">{searchQuery ? 'Nenhum fluxo encontrado' : 'Nenhum fluxo criado'}</h3>
               <p className="text-muted-foreground mb-4">{searchQuery ? 'Tente buscar com outros termos' : 'Crie seu primeiro fluxo visual para automatizar atendimentos'}</p>
-              {!searchQuery && isAdmin && (
+              {!searchQuery && canManageFlows && (
                 <Button onClick={() => setCreateDialogOpen(true)}><Plus className="h-4 w-4 mr-2" />Criar Primeiro Fluxo</Button>
               )}
             </CardContent>
@@ -387,7 +406,7 @@ export default function Fluxos() {
                             {flow.description && <CardDescription className="line-clamp-1">{flow.description}</CardDescription>}
                           </div>
                         </div>
-                        <Switch checked={flow.is_active} onCheckedChange={() => handleToggle(flow)} disabled={!isAdmin} />
+                        <Switch checked={flow.is_active} onCheckedChange={() => handleToggle(flow)} disabled={!canManageFlows} />
                       </div>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -413,11 +432,12 @@ export default function Fluxos() {
                           </div>
                         </div>
                       )}
-                      {isAdmin && (
+                      {canManageFlows && (
                         <div className="flex items-center gap-2 pt-2">
                           <Button className="flex-1" onClick={() => handleOpenEditor(flow)}>
                             <Play className="h-4 w-4 mr-2" />Editar Fluxo
                           </Button>
+                          <Button variant="outline" size="icon" onClick={() => openMonitor(flow)} title="Acompanhamento"><Activity className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleOpenEdit(flow)} title="Configurações"><Pencil className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleOpenMembers(flow)} title="Membros"><Users className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleDuplicate(flow)} title="Duplicar"><Copy className="h-4 w-4" /></Button>
@@ -450,6 +470,8 @@ export default function Fluxos() {
           ))
         )}
       </div>
+
+      <FlowMonitorDialog open={monitorOpen} onOpenChange={setMonitorOpen} flow={monitorFlow} canManage={canManageFlows} />
 
       {/* Edit Dialog */}
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>

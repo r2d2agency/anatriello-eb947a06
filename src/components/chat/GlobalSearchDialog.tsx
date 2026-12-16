@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -9,9 +9,10 @@ import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
-import { Search, Loader2, MessageSquare, Clock } from 'lucide-react';
+ import { Search, Loader2, MessageSquare, Clock, Calendar, X, Filter } from 'lucide-react';
+ import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api';
-import { formatDistanceToNow } from 'date-fns';
+ import { formatDistanceToNow, subDays, startOfDay, endOfDay, format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
 
@@ -25,6 +26,7 @@ interface SearchResult {
   content: string;
   timestamp: string;
   is_from_me: boolean;
+  attendance_status: 'waiting' | 'attending' | 'finished';
 }
 
 interface GlobalSearchDialogProps {
@@ -35,42 +37,60 @@ interface GlobalSearchDialogProps {
 
 export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: GlobalSearchDialogProps) {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<SearchResult[]>([]);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [results, setResults] = useState<{ results: SearchResult[], totalCount: number }>({ results: [], totalCount: 0 });
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
 
   // Debounced search
   useEffect(() => {
-    if (!query.trim() || query.length < 2) {
-      setResults([]);
+    const hasValidQuery = query.trim() && query.length >= 2;
+    
+    if (!hasValidQuery) {
+      setResults({ results: [], totalCount: 0 });
       setSearched(false);
       return;
     }
 
-    const timer = setTimeout(async () => {
+    const search = async () => {
+      if (!query.trim() || query.length < 2) {
+        setResults({ results: [], totalCount: 0 });
+        setSearched(false);
+        return;
+      }
+
       setLoading(true);
       setSearched(true);
       try {
-        const data = await api<{ results: SearchResult[] }>(
-          `/api/chat/messages/search?q=${encodeURIComponent(query)}&limit=50`
-        );
-        setResults(data.results || []);
+        let url = `/api/chat/messages/search?q=${encodeURIComponent(query)}&limit=100`;
+        if (startDate) url += `&from_date=${startDate}`;
+        if (endDate) url += `&to_date=${endDate}`;
+        
+        const data = await api<{ results: SearchResult[], totalCount: number }>(url);
+        setResults({ 
+          results: data.results || [], 
+          totalCount: data.totalCount || (data.results?.length || 0) 
+        });
       } catch (error) {
         console.error('Global search error:', error);
-        setResults([]);
+        setResults({ results: [], totalCount: 0 });
       } finally {
         setLoading(false);
       }
-    }, 400);
+    };
 
+    const timer = setTimeout(search, 400);
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, startDate, endDate]);
 
   // Reset on close
   useEffect(() => {
     if (!open) {
       setQuery('');
-      setResults([]);
+      setStartDate('');
+      setEndDate('');
+      setResults({ results: [], totalCount: 0 });
       setSearched(false);
     }
   }, [open]);
@@ -92,7 +112,7 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
     
     return parts.map((part, i) => 
       part.toLowerCase() === searchQuery.toLowerCase() ? (
-        <mark key={i} className="bg-yellow-300 dark:bg-yellow-600 px-0.5 rounded font-medium">
+         <mark key={i} className="bg-primary/20 text-primary px-0.5 rounded font-medium border-b border-primary/30">
           {part}
         </mark>
       ) : part
@@ -116,6 +136,12 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
     return snippet;
   };
 
+  const getStatusLabel = (status: SearchResult['attendance_status']) => {
+    if (status === 'waiting') return 'Aguardando';
+    if (status === 'finished') return 'Finalizada';
+    return 'Atendendo';
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[550px] max-h-[80vh] flex flex-col p-0">
@@ -126,30 +152,123 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
           </DialogTitle>
         </DialogHeader>
 
-        {/* Search Input */}
-        <div className="px-4 pb-2">
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input
-              placeholder="Digite para buscar mensagens..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className="pl-9"
-              autoFocus
-            />
+        <div className="px-4 pb-4 space-y-3">
+          {/* Search Input */}
+          <div className="space-y-1">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+              <Input
+                placeholder="Digite para buscar mensagens..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="pl-9"
+                autoFocus
+              />
+            </div>
+            {query.length > 0 && query.length < 2 && (
+              <p className="text-xs text-muted-foreground">Digite pelo menos 2 caracteres</p>
+            )}
           </div>
-          {query.length > 0 && query.length < 2 && (
-            <p className="text-xs text-muted-foreground mt-1">Digite pelo menos 2 caracteres</p>
-          )}
+
+           {/* Date Filters */}
+           <div className="flex flex-col space-y-2">
+             <div className="flex items-center justify-between border-b pb-1 mb-1">
+               <div className="flex items-center gap-1.5">
+                 <Filter className="h-3 w-3 text-muted-foreground" />
+                 <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">Filtrar por período</span>
+               </div>
+               {(startDate || endDate) && (
+                 <button 
+                   onClick={() => { setStartDate(''); setEndDate(''); }}
+                   className="text-[10px] text-primary hover:underline flex items-center gap-0.5 font-medium"
+                 >
+                   <X className="h-2.5 w-2.5" /> Limpar filtros
+                 </button>
+               )}
+             </div>
+             
+             <div className="flex flex-wrap gap-1.5 mt-1">
+               <Button
+                 variant={startDate === format(new Date(), 'yyyy-MM-dd') && endDate === format(new Date(), 'yyyy-MM-dd') ? "default" : "outline"}
+                 size="sm"
+                 className="h-7 text-[10px] px-2.5 rounded-full"
+                 onClick={() => {
+                   const d = format(new Date(), 'yyyy-MM-dd');
+                   setStartDate(d);
+                   setEndDate(d);
+                 }}
+               >
+                 Hoje
+               </Button>
+               <Button
+                 variant={startDate === format(subDays(new Date(), 1), 'yyyy-MM-dd') && endDate === format(subDays(new Date(), 1), 'yyyy-MM-dd') ? "default" : "outline"}
+                 size="sm"
+                 className="h-7 text-[10px] px-2.5 rounded-full"
+                 onClick={() => {
+                   const d = format(subDays(new Date(), 1), 'yyyy-MM-dd');
+                   setStartDate(d);
+                   setEndDate(d);
+                 }}
+               >
+                 Ontem
+               </Button>
+               <Button
+                 variant={startDate === format(subDays(new Date(), 7), 'yyyy-MM-dd') && endDate === format(new Date(), 'yyyy-MM-dd') ? "default" : "outline"}
+                 size="sm"
+                 className="h-7 text-[10px] px-2.5 rounded-full"
+                 onClick={() => {
+                   setStartDate(format(subDays(new Date(), 7), 'yyyy-MM-dd'));
+                   setEndDate(format(new Date(), 'yyyy-MM-dd'));
+                 }}
+               >
+                 Últimos 7 dias
+               </Button>
+               <Button
+                 variant={startDate === format(subDays(new Date(), 30), 'yyyy-MM-dd') && endDate === format(new Date(), 'yyyy-MM-dd') ? "default" : "outline"}
+                 size="sm"
+                 className="h-7 text-[10px] px-2.5 rounded-full"
+                 onClick={() => {
+                   setStartDate(format(subDays(new Date(), 30), 'yyyy-MM-dd'));
+                   setEndDate(format(new Date(), 'yyyy-MM-dd'));
+                 }}
+               >
+                 Últimos 30 dias
+               </Button>
+             </div>
+
+              <p className="text-[10px] text-muted-foreground mt-1">Ou defina um intervalo personalizado:</p>
+              <div className="grid grid-cols-2 gap-2 mt-0.5">
+               <div className="relative">
+                 <Calendar className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                 <Input
+                   type="date"
+                   value={startDate}
+                   onChange={(e) => setStartDate(e.target.value)}
+                   className="pl-8 h-8 text-xs"
+                   title="Data inicial"
+                 />
+               </div>
+               <div className="relative">
+                 <Calendar className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                 <Input
+                   type="date"
+                   value={endDate}
+                   onChange={(e) => setEndDate(e.target.value)}
+                   className="pl-8 h-8 text-xs"
+                   title="Data final"
+                 />
+               </div>
+             </div>
+           </div>
         </div>
 
-        {/* Results */}
-        <ScrollArea className="flex-1 max-h-[400px]">
-          {loading ? (
+         {/* Results */}
+          <div className="flex-1 border-t min-h-0 overflow-y-auto">
+           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-6 w-6 animate-spin text-primary" />
             </div>
-          ) : results.length === 0 ? (
+          ) : results.results.length === 0 ? (
             searched && query.length >= 2 ? (
               <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                 <MessageSquare className="h-10 w-10 mb-2 opacity-50" />
@@ -164,8 +283,8 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
               </div>
             )
           ) : (
-            <div className="divide-y">
-              {results.map((result) => (
+              <div className="divide-y pb-4">
+               {results.results.map((result) => (
                 <button
                   key={result.message_id}
                   className="w-full text-left px-4 py-3 hover:bg-accent/50 transition-colors"
@@ -194,7 +313,7 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
                         </div>
                       </div>
                       
-                      <div className="flex items-center gap-1 mt-0.5">
+                      <div className="flex items-center gap-1 mt-0.5 flex-wrap">
                         {result.is_from_me && (
                           <Badge variant="secondary" className="text-[9px] px-1 py-0 h-4">
                             Você
@@ -205,6 +324,9 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
                             Grupo
                           </Badge>
                         )}
+                        <Badge variant="outline" className="text-[9px] px-1 py-0 h-4">
+                          {getStatusLabel(result.attendance_status)}
+                        </Badge>
                       </div>
                       
                       <p className="text-sm text-muted-foreground mt-1 line-clamp-2">
@@ -216,12 +338,26 @@ export function GlobalSearchDialog({ open, onOpenChange, onSelectResult }: Globa
               ))}
             </div>
           )}
-        </ScrollArea>
+          </div>
 
         {/* Footer */}
-        {results.length > 0 && (
-          <div className="px-4 py-2 border-t bg-muted/30 text-xs text-muted-foreground">
-            {results.length} resultado{results.length !== 1 ? 's' : ''} encontrado{results.length !== 1 ? 's' : ''}
+        {searched && (
+          <div className="px-4 py-2 border-t bg-muted/30 text-xs text-muted-foreground flex justify-between items-center shrink-0">
+            <div className="flex flex-col">
+              <span>
+                Mostrando {results.results.length} de {results.totalCount} resultado{results.totalCount !== 1 ? 's' : ''}
+              </span>
+              {results.totalCount > results.results.length && (
+                <span className="text-[9px] opacity-70">
+                  Refine a busca para ver resultados mais antigos
+                </span>
+              )}
+            </div>
+            {(startDate || endDate) && (
+              <span className="text-[10px] bg-primary/10 text-primary px-1.5 py-0.5 rounded font-medium">
+                Período filtrado
+              </span>
+            )}
           </div>
         )}
       </DialogContent>

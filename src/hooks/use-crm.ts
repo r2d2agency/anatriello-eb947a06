@@ -83,6 +83,18 @@ export interface CRMDealContact {
   role?: string;
 }
 
+export interface DealAttachment {
+  id: string;
+  deal_id: string;
+  name: string;
+  url: string;
+  mimetype?: string;
+  size: number;
+  uploaded_by?: string;
+  uploaded_by_name?: string;
+  created_at: string;
+}
+
 export interface CRMDeal {
   id: string;
   funnel_id: string;
@@ -98,6 +110,8 @@ export interface CRMDeal {
   probability: number;
   expected_close_date?: string;
   status: 'open' | 'won' | 'lost' | 'paused';
+  lost_reason?: string;
+  loss_reason_id?: string;
   description?: string;
   tags?: string[];
   stage_name?: string;
@@ -105,17 +119,24 @@ export interface CRMDeal {
   inactivity_hours?: number;
   inactivity_color?: string;
   pending_tasks: number;
+  overdue_tasks?: number | string;
+  next_task_at?: string | null;
+  reactivate_at?: string | null;
+  reactivated_at?: string | null;
   upcoming_meetings?: number;
   scheduled_messages?: number;
   project_count?: number;
+  proposal_count?: number;
   contacts?: CRMDealContact[];
+  attachments?: DealAttachment[];
   last_activity_at: string;
   last_opened_at: string;
   custom_fields?: Record<string, any>;
   source?: string;
-  automation_active?: boolean;
   created_at: string;
+  automation_active?: boolean;
 }
+
 
 export interface CRMTask {
   id: string;
@@ -271,11 +292,11 @@ export function useCRMGroupFunnelMutations() {
 }
 
 // Funnels
-export function useCRMFunnels() {
+export function useCRMFunnels(all: boolean = false) {
   return useQuery({
-    queryKey: ["crm-funnels"],
+    queryKey: ["crm-funnels", all],
     queryFn: async () => {
-      return api<CRMFunnel[]>("/api/crm/funnels");
+      return api<CRMFunnel[]>(`/api/crm/funnels${all ? '?all=true' : ''}`);
     },
   });
 }
@@ -342,6 +363,49 @@ export function useCRMCompanies(search?: string) {
   });
 }
 
+export type CompanyListFilters = {
+  search?: string; segment_id?: string; owner_id?: string; state?: string; sort?: string; page: number; page_size: number;
+};
+export type CompanyPage = { items: CRMCompany[]; total: number; page: number; page_size: number };
+
+const companyQuery = (f: Partial<CompanyListFilters> & { export?: boolean }) => {
+  const q = new URLSearchParams({ paged: "1" });
+  for (const [k, v] of Object.entries(f)) {
+    if (k === "export") { if (v) q.set("export", "1"); continue; }
+    if (v !== undefined && v !== "" && v !== "all") q.set(k, String(v));
+  }
+  return q.toString();
+};
+
+/** Tela de Empresas: uma página por vez, com busca e filtros feitos no servidor */
+export function useCRMCompaniesPage(filters: CompanyListFilters) {
+  return useQuery({
+    queryKey: ["crm-companies", "page", filters],
+    queryFn: () => api<CompanyPage>(`/api/crm/companies?${companyQuery(filters)}`),
+    placeholderData: (prev) => prev,
+    staleTime: 30_000,
+  });
+}
+
+/** Busca todas as empresas do filtro em blocos (para exportar) */
+export async function fetchAllCompanies(filters: Omit<CompanyListFilters, "page" | "page_size">, onProgress?: (done: number, total: number) => void) {
+  const out: CRMCompany[] = [];
+  for (let page = 1; ; page++) {
+    const r = await api<CompanyPage>(`/api/crm/companies?${companyQuery({ ...filters, page, page_size: 5000, export: true })}`);
+    out.push(...r.items);
+    onProgress?.(out.length, r.total);
+    if (out.length >= r.total || !r.items.length) return out;
+  }
+}
+
+export function useCRMCompanyFacets() {
+  return useQuery({
+    queryKey: ["crm-companies", "facets"],
+    queryFn: () => api<{ owners: { id: string; name: string }[]; states: string[]; total: number }>("/api/crm/companies/facets"),
+    staleTime: 60_000,
+  });
+}
+
 export function useCRMCompany(id: string | null) {
   return useQuery({
     queryKey: ["crm-company", id],
@@ -388,12 +452,23 @@ export function useCRMCompanyMutations() {
   });
 
   const importCompanies = useMutation({
-    mutationFn: async (companies: Partial<CRMCompany>[]) => {
-      return api<{ success: boolean; imported: number }>("/api/crm/companies/import", { method: "POST", body: { companies } });
+    mutationFn: async (data: { companies: Partial<CRMCompany>[]; update_existing: boolean }) => {
+      return api<{ success: boolean; imported: number; updated?: number; failed?: number; segments_created?: number }>(
+        "/api/crm/companies/import", { method: "POST", body: data }
+      );
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-companies"] });
-      toast({ title: `${data.imported} empresas importadas` });
+      queryClient.invalidateQueries({ queryKey: ["crm-segments"] });
+      toast({
+        title: `${data.imported} empresas importadas`,
+        description: [
+          data.updated && `${data.updated} já existiam e foram completadas`,
+          data.segments_created && `${data.segments_created} segmentos cadastrados`,
+          data.failed && `${data.failed} não puderam ser importadas`,
+        ].filter(Boolean).join(" · ") || undefined,
+        variant: data.failed ? "destructive" : undefined,
+      });
     },
   });
 
@@ -441,7 +516,7 @@ export function useCRMDeal(id: string | null) {
     queryKey: ["crm-deal", id],
     queryFn: async () => {
       if (!id) return null;
-      return api<CRMDeal & { contacts: any[]; history: any[]; tasks: CRMTask[] }>(`/api/crm/deals/${id}`);
+      return api<CRMDeal & { contacts: any[]; history: any[]; tasks: CRMTask[]; attachments: DealAttachment[] }>(`/api/crm/deals/${id}`);
     },
     enabled: !!id,
   });
@@ -482,6 +557,7 @@ export function useCRMDealMutations() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-deals"] });
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
     },
   });
 
@@ -514,7 +590,25 @@ export function useCRMDealMutations() {
     },
   });
 
-  return { createDeal, updateDeal, moveDeal, addContact, removeContact, bulkAction };
+  const addAttachment = useMutation({
+    mutationFn: async ({ dealId, ...data }: { dealId: string; name: string; url: string; mimetype?: string; size: number }) => {
+      return api<DealAttachment>(`/api/crm/deals/${dealId}/attachments`, { method: "POST", body: data });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+    },
+  });
+
+  const removeAttachment = useMutation({
+    mutationFn: async ({ dealId, attachmentId }: { dealId: string; attachmentId: string }) => {
+      return api<void>(`/api/crm/deals/${dealId}/attachments/${attachmentId}`, { method: "DELETE" });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+    },
+  });
+
+  return { createDeal, updateDeal, moveDeal, addContact, removeContact, bulkAction, addAttachment, removeAttachment };
 }
 
 // Tasks
@@ -561,10 +655,34 @@ export function useCRMTaskMutations() {
     mutationFn: async (data: Partial<CRMTask>) => {
       return api<CRMTask>("/api/crm/tasks", { method: "POST", body: data });
     },
+    onMutate: async (data) => {
+      if (!data.deal_id) return;
+      const key = ["crm-deal", data.deal_id];
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<any>(key);
+      if (previous) {
+        const optimistic: any = {
+          id: `temp-${Date.now()}`,
+          status: "pending",
+          created_at: new Date().toISOString(),
+          ...data,
+        };
+        queryClient.setQueryData(key, {
+          ...previous,
+          tasks: [...(previous.tasks || []), optimistic],
+        });
+      }
+      return { previous, key };
+    },
+    onError: (_err, _vars, ctx: any) => {
+      if (ctx?.previous && ctx?.key) queryClient.setQueryData(ctx.key, ctx.previous);
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-tasks"] });
       queryClient.invalidateQueries({ queryKey: ["crm-task-counts"] });
       queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+      queryClient.invalidateQueries({ queryKey: ["task-cards"] });
+      queryClient.invalidateQueries({ queryKey: ["task-boards"] });
       toast({ title: "Tarefa criada com sucesso" });
     },
   });
@@ -587,6 +705,9 @@ export function useCRMTaskMutations() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-tasks"] });
       queryClient.invalidateQueries({ queryKey: ["crm-task-counts"] });
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+      queryClient.invalidateQueries({ queryKey: ["task-cards"] });
+      queryClient.invalidateQueries({ queryKey: ["task-boards"] });
       toast({ title: "Tarefa concluída" });
     },
   });
@@ -598,6 +719,9 @@ export function useCRMTaskMutations() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["crm-tasks"] });
       queryClient.invalidateQueries({ queryKey: ["crm-task-counts"] });
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+      queryClient.invalidateQueries({ queryKey: ["task-cards"] });
+      queryClient.invalidateQueries({ queryKey: ["task-boards"] });
       toast({ title: "Tarefa excluída" });
     },
   });

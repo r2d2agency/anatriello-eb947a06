@@ -40,9 +40,13 @@ interface NotificationSoundSettings {
   volume: number;
   mutedConnections: string[]; // connection IDs that are muted
   mutedConversations: string[]; // conversation IDs that are muted
+  muteGroups: boolean; // when true, mute all WhatsApp groups by default
+  allowedGroups: string[]; // conversation IDs of groups allowed when muteGroups is true
 }
 
 const SETTINGS_KEY = 'notification-sound-settings';
+const SETTINGS_DB_NAME = 'gleego-notification-settings';
+const SETTINGS_STORE_NAME = 'settings';
 
 const defaultSettings: NotificationSoundSettings = {
   soundEnabled: true,
@@ -54,7 +58,38 @@ const defaultSettings: NotificationSoundSettings = {
   volume: 0.7,
   mutedConnections: [],
   mutedConversations: [],
+  muteGroups: false,
+  allowedGroups: [],
 };
+
+function syncNotificationSettingsForServiceWorker(settings: NotificationSoundSettings) {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) return;
+
+  try {
+    const request = indexedDB.open(SETTINGS_DB_NAME, 1);
+
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(SETTINGS_STORE_NAME)) {
+        db.createObjectStore(SETTINGS_STORE_NAME);
+      }
+    };
+
+    request.onsuccess = () => {
+      const db = request.result;
+      try {
+        const tx = db.transaction(SETTINGS_STORE_NAME, 'readwrite');
+        tx.objectStore(SETTINGS_STORE_NAME).put(settings, SETTINGS_KEY);
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {
+        db.close();
+      }
+    };
+  } catch {
+    // IndexedDB may be unavailable in private mode; localStorage still works for in-app sounds.
+  }
+}
 
 // Detect if current device is mobile
 function isMobileDevice(): boolean {
@@ -90,6 +125,13 @@ export function useNotificationSound() {
 
   const [pushPermission, setPushPermission] = useState<NotificationPermission>('default');
 
+  // Keep a copy of the local notification preferences in IndexedDB so the
+  // service worker can also suppress push sound/vibration for muted groups
+  // when the app is in the background or closed.
+  useEffect(() => {
+    syncNotificationSettingsForServiceWorker(settings);
+  }, [settings]);
+
   // Check push permission on mount
   useEffect(() => {
     if ('Notification' in window) {
@@ -101,6 +143,7 @@ export function useNotificationSound() {
     setSettingsState(prev => {
       const newSettings = { ...prev, ...updates };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(newSettings));
+      syncNotificationSettingsForServiceWorker(newSettings);
       // Notify other hook instances in the same tab
       window.dispatchEvent(new CustomEvent('notification-settings-changed', { detail: newSettings }));
       return newSettings;
@@ -155,6 +198,27 @@ export function useNotificationSound() {
     if (!conversationId) return false;
     return (settings.mutedConversations || []).includes(conversationId);
   }, [settings.mutedConversations]);
+
+  // Returns true when the conversation should be silenced.
+  // When `muteGroups` is on, groups are silenced UNLESS they are in `allowedGroups`
+  // (per-group allow-list). When `muteGroups` is off, only groups in
+  // `mutedConversations` are silenced.
+  const isGroupMuted = useCallback((isGroup?: boolean, conversationId?: string) => {
+    if (!isGroup) return false;
+    if (settings.muteGroups) {
+      if (conversationId && (settings.allowedGroups || []).includes(conversationId)) return false;
+      return true;
+    }
+    return isConversationMuted(conversationId);
+  }, [settings.muteGroups, settings.allowedGroups, isConversationMuted]);
+
+  const toggleGroupAllowed = useCallback((conversationId: string) => {
+    const allowed = settings.allowedGroups || [];
+    const next = allowed.includes(conversationId)
+      ? allowed.filter(id => id !== conversationId)
+      : [...allowed, conversationId];
+    updateSettings({ allowedGroups: next });
+  }, [settings.allowedGroups, updateSettings]);
 
   const toggleConversationMute = useCallback((conversationId: string) => {
     const muted = settings.mutedConversations || [];
@@ -218,14 +282,19 @@ export function useNotificationSound() {
     if (!settings.pushEnabled || pushPermission !== 'granted') return;
     
     try {
+      const notificationData = options?.data as { url?: string } | undefined;
       const notification = new Notification(title, {
         icon: '/icons/icon-192.png',
         badge: '/icons/icon-72.png',
+        tag: `local-${Date.now()}`,
         ...options,
       });
 
       notification.onclick = () => {
         window.focus();
+        if (notificationData?.url) {
+          window.location.assign(notificationData.url);
+        }
         notification.close();
       };
 
@@ -260,7 +329,9 @@ export function useNotificationSound() {
     notify,
     isConnectionMuted,
     isConversationMuted,
+    isGroupMuted,
     toggleConversationMute,
+    toggleGroupAllowed,
     isMobileDevice: isMobileDevice(),
     isPushSupported: typeof window !== 'undefined' && 'Notification' in window,
   };

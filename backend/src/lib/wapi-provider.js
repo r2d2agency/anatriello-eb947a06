@@ -911,7 +911,11 @@ export async function sendImage(instanceId, token, phone, imageUrl, caption = ''
           caption: caption,
         }),
       },
-      { retries: 2, baseDelay: 1000, timeout: 10000, label: 'wapi-sendImage' }
+      // Uploads maiores (fotos de câmera moderna 10-25MB) precisam de mais tempo
+      // pois a W-API baixa a URL antes de encaminhar ao WhatsApp.
+      // NÃO fazer retry em envio de mídia: se a W-API já aceitou mas demorou
+      // para responder, um retry envia o mesmo arquivo duas vezes no WhatsApp.
+      { retries: 0, baseDelay: 1000, timeout: 120000, label: 'wapi-sendImage' }
     );
 
     const { data } = await readJsonResponse(response);
@@ -952,7 +956,7 @@ export async function sendAudio(instanceId, token, phone, audioUrl) {
           ptt: true,
         }),
       },
-      { retries: 2, baseDelay: 1000, timeout: 10000, label: 'wapi-sendAudio' }
+      { retries: 0, baseDelay: 1000, timeout: 120000, label: 'wapi-sendAudio' }
     );
 
     const { data } = await readJsonResponse(response);
@@ -993,7 +997,7 @@ export async function sendVideo(instanceId, token, phone, videoUrl, caption = ''
           caption: caption,
         }),
       },
-      { retries: 2, baseDelay: 1000, timeout: 10000, label: 'wapi-sendVideo' }
+      { retries: 0, baseDelay: 1000, timeout: 180000, label: 'wapi-sendVideo' }
     );
 
     const { data } = await readJsonResponse(response);
@@ -1152,7 +1156,9 @@ export async function sendDocument(instanceId, token, phone, documentUrl, filena
           extension: extension,
         }),
       },
-      { retries: 2, baseDelay: 1000, timeout: 15000, label: 'wapi-sendDocument' }
+      // Documentos podem ter até 200MB (PDFs escaneados). Damos 3min para
+      // a W-API baixar do nosso servidor e encaminhar ao WhatsApp.
+      { retries: 0, baseDelay: 1000, timeout: 180000, label: 'wapi-sendDocument' }
     );
 
     const { data, text } = await readJsonResponse(response);
@@ -1164,8 +1170,14 @@ export async function sendDocument(instanceId, token, phone, documentUrl, filena
       response_preview: text.substring(0, 800),
     });
 
-    if (!response.ok) {
-      const errorMsg = data?.message || data?.error || 'Failed to send document';
+    const providerRejected =
+      data?.success === false ||
+      data?.status === false ||
+      String(data?.status || '').toLowerCase() === 'error' ||
+      String(data?.data?.status || '').toLowerCase() === 'error';
+
+    if (!response.ok || providerRejected) {
+      const errorMsg = data?.message || data?.error || data?.data?.message || data?.raw || 'Failed to send document';
       recordSendAttempt({
         at,
         instanceId,
@@ -1195,14 +1207,16 @@ export async function sendDocument(instanceId, token, phone, documentUrl, filena
       preview: text.slice(0, 800),
     });
 
+    const messageId = data.messageId || data.id || data.key?.id || data?.data?.id || data?.data?.messageId || data?.result?.id;
+
     logInfo('wapi.send_document_success', {
       instance_id: instanceId,
-      message_id: data.messageId || data.id || data.key?.id || null,
+      message_id: messageId || null,
     });
 
     return {
       success: true,
-      messageId: data.messageId || data.id || data.key?.id,
+      messageId,
     };
   } catch (error) {
     recordSendAttempt({
@@ -1863,20 +1877,62 @@ export async function sendLocation(instanceId, token, phone, latitude, longitude
 
 /**
  * Send contact card (vCard)
+ * W-API: tenta múltiplos formatos de payload conhecidos
  */
 export async function sendContact(instanceId, token, phone, contactName, contactPhone) {
   const cleanPhone = phone.includes('@g.us') ? phone : phone.replace(/\D/g, '');
-  try {
-    const response = await fetch(
-      `${W_API_BASE_URL}/message/send-contact?instanceId=${instanceId}`,
-      { method: 'POST', headers: getHeaders(token), body: JSON.stringify({ phone: cleanPhone, contactName, contactPhone: contactPhone.replace(/\D/g, '') }) }
-    );
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) return { success: false, error: data?.message || data?.error || 'Failed to send contact' };
-    return { success: true, messageId: data.messageId || data.id || data.key?.id };
-  } catch (error) {
-    return { success: false, error: error.message };
+  const cleanContact = String(contactPhone).replace(/\D/g, '');
+  const encodedInstanceId = encodeURIComponent(instanceId);
+
+  const candidates = [
+    // Formato 1: contact aninhado (mais comum no W-API novo)
+    {
+      url: `${W_API_BASE_URL}/message/send-contact?instanceId=${encodedInstanceId}`,
+      body: { phone: cleanPhone, contact: { fullName: contactName, phoneNumber: cleanContact } },
+    },
+    // Formato 2: contacts array com displayName/vcard
+    {
+      url: `${W_API_BASE_URL}/message/send-contact?instanceId=${encodedInstanceId}`,
+      body: {
+        phone: cleanPhone,
+        contacts: [{
+          displayName: contactName,
+          vcard: `BEGIN:VCARD\nVERSION:3.0\nN:;${contactName};;;\nFN:${contactName}\nTEL;type=CELL;type=VOICE;waid=${cleanContact}:+${cleanContact}\nEND:VCARD`,
+        }],
+      },
+    },
+    // Formato 3: campos planos
+    {
+      url: `${W_API_BASE_URL}/message/send-contact?instanceId=${encodedInstanceId}`,
+      body: { phone: cleanPhone, contactName, contactPhone: cleanContact },
+    },
+    // Formato 4: fullName/phoneNumber planos
+    {
+      url: `${W_API_BASE_URL}/message/send-contact?instanceId=${encodedInstanceId}`,
+      body: { phone: cleanPhone, fullName: contactName, phoneNumber: cleanContact },
+    },
+  ];
+
+  let lastError = null;
+  for (const cand of candidates) {
+    try {
+      const response = await fetch(cand.url, {
+        method: 'POST',
+        headers: getHeaders(token),
+        body: JSON.stringify(cand.body),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && !data?.error) {
+        console.log('[W-API sendContact] success with payload keys:', Object.keys(cand.body));
+        return { success: true, messageId: data.messageId || data.id || data.key?.id };
+      }
+      lastError = data?.message || data?.error || `HTTP ${response.status}`;
+      console.warn('[W-API sendContact] format failed:', Object.keys(cand.body), lastError);
+    } catch (error) {
+      lastError = error.message;
+    }
   }
+  return { success: false, error: lastError || 'Failed to send contact (all formats)' };
 }
 
 /**

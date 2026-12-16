@@ -10,13 +10,14 @@ import { Loader2, XCircle, AlertTriangle } from "lucide-react";
 interface LossReasonDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (reasonId: string, description: string) => void;
+  onConfirm: (reasonId: string, description: string, reactivateInDays: number | null) => void;
   dealTitle?: string;
 }
 
 export function LossReasonDialog({ open, onOpenChange, onConfirm, dealTitle }: LossReasonDialogProps) {
   const [selectedReasonId, setSelectedReasonId] = useState<string>("");
   const [description, setDescription] = useState("");
+  const [reactivate, setReactivate] = useState("none");
   const { data: lossReasons, isLoading } = useCRMLossReasons();
 
   // Reset form when dialog opens
@@ -24,12 +25,13 @@ export function LossReasonDialog({ open, onOpenChange, onConfirm, dealTitle }: L
     if (open) {
       setSelectedReasonId("");
       setDescription("");
+      setReactivate("none");
     }
   }, [open]);
 
   const handleConfirm = () => {
     if (!selectedReasonId) return;
-    onConfirm(selectedReasonId, description);
+    onConfirm(selectedReasonId, description, reactivate === "none" ? null : Number(reactivate));
     onOpenChange(false);
   };
 
@@ -94,6 +96,23 @@ export function LossReasonDialog({ open, onOpenChange, onConfirm, dealTitle }: L
                   onChange={(e) => setDescription(e.target.value)}
                   rows={3}
                 />
+              </div>
+
+              <div className="space-y-2">
+                <Label>Voltar para a Carteira</Label>
+                <Select value={reactivate} onValueChange={setReactivate}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">Não voltar</SelectItem>
+                    <SelectItem value="30">Daqui a 30 dias</SelectItem>
+                    <SelectItem value="60">Daqui a 60 dias</SelectItem>
+                    <SelectItem value="90">Daqui a 90 dias</SelectItem>
+                    <SelectItem value="180">Daqui a 6 meses</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  Na data, o contato volta para a Carteira do responsável com um lembrete para tentar de novo.
+                </p>
               </div>
             </>
           )}

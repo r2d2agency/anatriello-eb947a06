@@ -21,12 +21,16 @@ import { EmailTemplatesPanel } from "@/components/email/EmailTemplatesPanel";
 import { FeaturesDocumentation } from "@/components/admin/FeaturesDocumentation";
 import { AIConfigPanel } from "@/components/settings/AIConfigPanel";
 import { WorkSchedulePanel } from "@/components/settings/WorkSchedulePanel";
+import { ClaudeAccessPanel } from "@/components/settings/ClaudeAccessPanel";
 import { PushNotificationSettings } from "@/components/settings/PushNotificationSettings";
 import { NotificationConnectionSettings } from "@/components/settings/NotificationConnectionSettings";
 import { ThemeCustomizer } from "@/components/admin/ThemeCustomizer";
 import { GoogleCalendarPanel } from "@/components/crm/GoogleCalendarPanel";
 import { api as apiCall } from "@/lib/api";
 import { PhotoQualityConfigPanel } from "@/components/admin/PhotoQualityConfigPanel";
+import { applyThemeColors, invalidateBranding } from "@/hooks/use-branding";
+import { SystemUpdateCard } from "@/components/settings/SystemUpdateCard";
+import { usePushNotifications } from "@/hooks/use-push-notifications";
 
 const Configuracoes = () => {
   const { user } = useAuth();
@@ -39,6 +43,7 @@ const Configuracoes = () => {
     previewSound,
     isPushSupported,
   } = useNotificationSound();
+  const { isSubscribed: isPushSubscribed, subscribe: subscribePush, permission: pushSubscriptionPermission } = usePushNotifications();
 
   const isAdminOrOwner = user?.role === 'owner' || user?.role === 'admin';
   const [orgThemePreset, setOrgThemePreset] = useState<string | null>(null);
@@ -113,10 +118,15 @@ const Configuracoes = () => {
 
   const handleRequestPush = async () => {
     const granted = await requestPushPermission();
-    if (granted) {
-      toast.success("Notificações push ativadas!");
-    } else {
+    if (!granted) {
       toast.error("Permissão negada. Ative nas configurações do navegador.");
+      return;
+    }
+    const subscribed = await subscribePush();
+    if (subscribed) {
+      toast.success("Notificações push ativadas neste dispositivo!");
+    } else {
+      toast.error("Permissão concedida, mas não foi possível registrar este dispositivo. Verifique o service worker.");
     }
   };
 
@@ -350,6 +360,28 @@ const Configuracoes = () => {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-6">
+                  {isPushSupported && (
+                    <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+                      <div className="space-y-0.5">
+                        <Label className="flex items-center gap-2">
+                          <Bell className="h-4 w-4" />
+                          Notificações no navegador
+                        </Label>
+                        <p className="text-sm text-muted-foreground">
+                          Exibe alertas de novas mensagens no navegador
+                        </p>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={handleRequestPush}
+                        disabled={isPushSubscribed || pushPermission === 'granted' && pushSubscriptionPermission === 'granted'}
+                      >
+                        {isPushSubscribed ? 'Ativadas neste dispositivo' : 'Ativar neste dispositivo'}
+                      </Button>
+                    </div>
+                  )}
+
                   {/* Sound enabled toggle */}
                   <div className="flex items-center justify-between">
                     <div className="space-y-0.5">
@@ -492,6 +524,9 @@ const Configuracoes = () => {
                 </CardContent>
               </Card>
 
+              {/* System and Update */}
+              <SystemUpdateCard />
+
               {/* General Settings */}
               <Card className="animate-fade-in shadow-card">
                 <CardHeader>
@@ -600,6 +635,8 @@ const Configuracoes = () => {
                     });
                     setOrgThemePreset(preset);
                     setOrgThemeCustom(customColors);
+                    applyThemeColors(preset, customColors);
+                    invalidateBranding(String(user.organization_id));
                   }}
                 />
               </div>
@@ -609,6 +646,7 @@ const Configuracoes = () => {
 
           <TabsContent value="ia" className="mt-6 space-y-6">
             <AIConfigPanel />
+            <ClaudeAccessPanel />
             <WorkSchedulePanel />
           </TabsContent>
 

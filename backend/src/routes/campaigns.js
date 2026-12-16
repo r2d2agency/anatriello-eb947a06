@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { getDispatchLogs } from '../lib/campaign-dispatch-log.js';
 
 const router = Router();
 router.use(authenticate);
@@ -55,15 +56,22 @@ router.get('/', async (req, res) => {
       hasTable('flows'),
     ]);
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+    
     let whereClause = 'c.user_id = $1';
     let params = [req.userId];
 
-    if (org) {
-      // Get campaigns from connections in user's organization
+    if (isOwnerOrAdmin) {
+      // Owner/Admin sees EVERYTHING in the organization
       whereClause = `(c.user_id = $1 OR c.connection_id IN (
         SELECT id FROM connections WHERE organization_id = $2
       ))`;
       params = [req.userId, org.organization_id];
+    } else if (org) {
+      // Others see their own OR shared (shared flag to be added if needed, 
+      // for now keeping it to own campaigns since user said "unicas e exclusivas")
+      whereClause = 'c.user_id = $1';
+      params = [req.userId];
     }
 
     const flowSelect = campaignHasFlowId && flowsTableExists
@@ -107,6 +115,8 @@ router.post('/', async (req, res) => {
       message_id,
       message_ids, // Support array of messages
       flow_id, // Support flow-based campaigns
+      meta_template_id, // Support Meta template-based campaigns
+      meta_template_params,
       scheduled_at,
       start_date,
       end_date,
@@ -127,13 +137,22 @@ router.post('/', async (req, res) => {
     
     const finalMessageId = allMessageIds[0] || null;
     const isFlowCampaign = !!flow_id;
+    const isTemplateCampaign = !!meta_template_id;
 
-    // Either messages or flow is required
-    if (!name || !connection_id || !list_id || (!finalMessageId && !isFlowCampaign)) {
-      return res.status(400).json({ 
-        error: 'Nome, conexão, lista e (mensagem ou fluxo) são obrigatórios' 
-      });
+    // Either messages, flow OR meta template is required
+    if (!name) {
+      return res.status(400).json({ error: 'O nome da campanha é obrigatório.' });
     }
+    if (!connection_id) {
+      return res.status(400).json({ error: 'Selecione uma conexão.' });
+    }
+    if (!list_id) {
+      return res.status(400).json({ error: 'Selecione uma lista de contatos.' });
+    }
+    if (!finalMessageId && !isFlowCampaign && !isTemplateCampaign) {
+      return res.status(400).json({ error: 'Selecione o conteúdo (Mensagem, Fluxo ou Template) para envio.' });
+    }
+
 
     const org = await getUserOrganization(req.userId);
 
@@ -148,6 +167,8 @@ router.post('/', async (req, res) => {
       listCheck = await query(
         `SELECT id FROM contact_lists WHERE id = $1 AND (
           user_id = $2 OR 
+          organization_id = $3 OR
+          user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $3) OR
           connection_id IN (SELECT id FROM connections WHERE organization_id = $3)
         )`,
         [list_id, req.userId, org.organization_id]
@@ -171,7 +192,7 @@ router.post('/', async (req, res) => {
     }
 
     // Verify all message IDs (only if not using flow)
-    if (!isFlowCampaign) {
+    if (!isFlowCampaign && !isTemplateCampaign) {
       for (const msgId of allMessageIds) {
         let messageCheck;
         if (org) {
@@ -191,6 +212,30 @@ router.post('/', async (req, res) => {
         if (messageCheck.rows.length === 0) {
           return res.status(400).json({ error: `Mensagem ${msgId} não encontrada ou sem permissão` });
         }
+      }
+    }
+
+    // Verify Meta template
+    let metaTemplate = null;
+    if (isTemplateCampaign) {
+      const connRow = await query(
+        `SELECT id, provider, meta_token, meta_phone_number_id, meta_waba_id FROM connections WHERE id = $1`,
+        [connection_id]
+      );
+      if (connRow.rows[0]?.provider !== 'meta') {
+        return res.status(400).json({ error: 'Templates só podem ser usados em conexões Meta Cloud API' });
+      }
+      const tplRow = await query(
+        `SELECT * FROM meta_message_templates WHERE id = $1 AND connection_id = $2`,
+        [meta_template_id, connection_id]
+      );
+      if (tplRow.rows.length === 0) {
+        return res.status(400).json({ error: 'Template não encontrado para essa conexão' });
+      }
+      metaTemplate = tplRow.rows[0];
+      const status = String(metaTemplate.status || '').toUpperCase();
+      if (status !== 'APPROVED') {
+        return res.status(400).json({ error: `Template "${metaTemplate.name}" não está aprovado (status: ${metaTemplate.status})` });
       }
     }
 
@@ -227,6 +272,18 @@ router.post('/', async (req, res) => {
     }
 
     let contacts = contactsResult.rows;
+
+    // Remove duplicates based on phone number
+    const seenPhones = new Set();
+    const seenContactIds = new Set();
+    contacts = contacts.filter(contact => {
+      const phone = String(contact.phone || '').trim();
+      const contactId = contact.id;
+      if (!phone || seenPhones.has(phone) || seenContactIds.has(contactId)) return false;
+      seenPhones.add(phone);
+      seenContactIds.add(contactId);
+      return true;
+    });
 
     // Shuffle contacts if random_order is enabled
     if (random_order) {
@@ -290,7 +347,9 @@ router.post('/', async (req, res) => {
     } else if (start_time) {
       currentScheduleTime = makeUtcFromSaoPauloLocal(null, start_time);
     } else {
-      currentScheduleTime = new Date();
+      // Use "NOW" from DB to ensure synchronicity with the scheduler
+      const nowDb = await query('SELECT NOW()');
+      currentScheduleTime = new Date(nowDb.rows[0].now);
     }
 
     // Parse time bounds (São Paulo clock)
@@ -299,8 +358,9 @@ router.post('/', async (req, res) => {
     const endTimeHours = end_time ? parseInt(end_time.split(':')[0]) : 23;
     const endTimeMinutes = end_time ? parseInt(end_time.split(':')[1]) : 59;
 
-    // Get current time for comparison (UTC)
-    const now = new Date();
+    // Get current time from DB for comparison
+    const nowDbResult = await query('SELECT NOW()');
+    const now = new Date(nowDbResult.rows[0].now);
 
     // Only adjust if scheduled time is in the past
     if (currentScheduleTime < now) {
@@ -313,7 +373,7 @@ router.post('/', async (req, res) => {
           currentScheduleTime = now;
         }
       } else {
-        currentScheduleTime = now;
+        currentScheduleTime = new Date(nowDb.rows[0].now);
       }
     }
 
@@ -325,7 +385,7 @@ router.post('/', async (req, res) => {
     // Otherwise, schedule for future as 'pending'
     let initialStatus = 'pending';
     
-    const nowSp = toSaoPauloDate(new Date());
+    const nowSp = toSaoPauloDate(now);
     const nowSpHour = nowSp.getUTCHours();
     const nowSpMinute = nowSp.getUTCMinutes();
     const nowSpTotalMinutes = nowSpHour * 60 + nowSpMinute;
@@ -358,18 +418,21 @@ router.post('/', async (req, res) => {
 
     // Create campaign
     const campaignResult = await query(
-      `INSERT INTO campaigns 
-       (user_id, name, connection_id, list_id, message_id, flow_id, status, scheduled_at, 
+      `INSERT INTO campaigns
+       (user_id, organization_id, name, connection_id, list_id, message_id, flow_id, status, scheduled_at,
         start_date, end_date, start_time, end_time,
-        min_delay, max_delay, pause_after_messages, pause_duration, random_order)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) 
+        min_delay, max_delay, pause_after_messages, pause_duration, random_order,
+        meta_template_id, meta_template_name, meta_template_language, meta_template_components, meta_template_params)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
        RETURNING *`,
       [
-        req.userId, 
+        req.userId,
+        org ? org.organization_id : null,
+
         name, 
         connection_id, 
         list_id, 
-        isFlowCampaign ? null : finalMessageId,
+        (isFlowCampaign || isTemplateCampaign) ? null : finalMessageId,
         isFlowCampaign ? flow_id : null,
         initialStatus,
         scheduled_at || null,
@@ -381,7 +444,12 @@ router.post('/', async (req, res) => {
         maxDelayVal,
         pauseAfter,
         pause_duration || 10,
-        random_order || false
+        random_order || false,
+        isTemplateCampaign ? meta_template_id : null,
+        isTemplateCampaign ? metaTemplate.name : null,
+        isTemplateCampaign ? metaTemplate.language : null,
+        isTemplateCampaign ? JSON.stringify(metaTemplate.components || []) : null,
+        isTemplateCampaign ? JSON.stringify(meta_template_params || {}) : null,
       ]
     );
 
@@ -492,14 +560,20 @@ router.patch('/:id/status', async (req, res) => {
 
     const org = await getUserOrganization(req.userId);
 
+    const isOwnerOrAdmin = org && ['owner', 'admin'].includes(org.role);
+    
     let whereClause = 'id = $2 AND user_id = $3';
     let params = [status, id, req.userId];
 
-    if (org) {
+    if (isOwnerOrAdmin) {
       whereClause = `id = $2 AND (user_id = $3 OR connection_id IN (
         SELECT id FROM connections WHERE organization_id = $4
       ))`;
       params = [status, id, req.userId, org.organization_id];
+    } else if (org) {
+      // Not admin, must be creator
+      whereClause = 'id = $2 AND user_id = $3';
+      params = [status, id, req.userId];
     }
 
     // If starting/resuming campaign, recalculate pending message times from now
@@ -650,6 +724,84 @@ router.get('/:id/stats', async (req, res) => {
   } catch (error) {
     console.error('Get campaign stats error:', error);
     res.status(500).json({ error: 'Erro ao buscar estatísticas' });
+  }
+});
+
+// List all dispatch logs visible to the current tenant/user.
+router.get('/logs', async (req, res) => {
+  try {
+    const { campaignId, status, channel, search, limit, offset } = req.query;
+    const org = await getUserOrganization(req.userId);
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+    const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
+    const params = [req.userId];
+    const where = ['(c.user_id = $1 OR ($2::uuid IS NOT NULL AND conn.organization_id = $2))'];
+    params.push(org?.organization_id || null);
+
+    if (campaignId) { params.push(campaignId); where.push(`l.campaign_id = $${params.length}`); }
+    if (status && ['sent', 'failed'].includes(status)) { params.push(status); where.push(`l.status = $${params.length}`); }
+    if (channel && ['text', 'media', 'template', 'flow'].includes(channel)) { params.push(channel); where.push(`l.channel = $${params.length}`); }
+    if (search) { params.push(`%${String(search).slice(0, 100)}%`); where.push(`(l.phone ILIKE $${params.length} OR c.name ILIKE $${params.length})`); }
+
+    const from = `FROM campaign_dispatch_logs l JOIN campaigns c ON c.id = l.campaign_id LEFT JOIN connections conn ON conn.id = c.connection_id WHERE ${where.join(' AND ')}`;
+    const rows = await query(`SELECT l.id, l.campaign_id, c.name AS campaign_name, l.organization_id, l.phone,
+      l.channel, l.provider, l.status, l.error_message AS error, l.whatsapp_message_id,
+      l.metadata, l.dispatched_at AS created_at ${from} ORDER BY l.dispatched_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, safeLimit, safeOffset]);
+    const total = await query(`SELECT COUNT(*)::int AS total ${from}`, params);
+    res.json({ logs: rows.rows, total: total.rows[0]?.total || 0, limit: safeLimit, offset: safeOffset });
+  } catch (error) {
+    console.error('List campaign dispatch logs error:', error);
+    res.status(500).json({ error: 'Erro ao buscar logs de disparo' });
+  }
+});
+
+// Get campaign dispatch logs (durable, append-only audit trail).
+// Tenant-scoped: the caller must have access to the campaign through
+// ownership or the campaign's connection's organization.
+router.get('/:id/logs', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, channel, limit, offset } = req.query;
+
+    const org = await getUserOrganization(req.userId);
+
+    let whereClause = 'id = $1 AND user_id = $2';
+    let params = [id, req.userId];
+
+    if (org) {
+      whereClause = `id = $1 AND (user_id = $2 OR connection_id IN (
+        SELECT id FROM connections WHERE organization_id = $3
+      ))`;
+      params = [id, req.userId, org.organization_id];
+    }
+
+    // Access check first — 404 (not 403) so we don't leak campaign existence
+    const campaign = await query(
+      `SELECT id, organization_id FROM campaigns WHERE ${whereClause}`,
+      params
+    );
+
+    if (campaign.rows.length === 0) {
+      return res.status(404).json({ error: 'Campanha não encontrada' });
+    }
+
+    // Defense in depth: also scope the log rows to the campaign's tenant
+    const campaignRow = campaign.rows[0];
+
+    const { rows, total } = await getDispatchLogs({
+      campaignId: id,
+      organizationId: campaignRow.organization_id,
+      status,
+      channel,
+      limit: limit ? parseInt(limit, 10) : 100,
+      offset: offset ? parseInt(offset, 10) : 0,
+    });
+
+    res.json({ logs: rows, total, limit: limit ? parseInt(limit, 10) : 100, offset: offset ? parseInt(offset, 10) : 0 });
+  } catch (error) {
+    console.error('Get campaign logs error:', error);
+    res.status(500).json({ error: 'Erro ao buscar logs de disparo' });
   }
 });
 
