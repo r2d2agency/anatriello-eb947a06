@@ -252,7 +252,7 @@ export default function EntregadorEntrega() {
           <TabsContent value="navigate">
             <Card>
               <CardContent className="p-4 space-y-3">
-                <Button size="lg" className="w-full h-12" onClick={handleNavigate} disabled={!stop.pdv_lat}>
+                <Button size="lg" className="w-full h-12" onClick={handleNavigate} disabled={!stop.nav_link}>
                   <Navigation className="w-4 h-4 mr-2" /> Abrir navegação
                 </Button>
                 <div className="text-xs text-muted-foreground text-center">

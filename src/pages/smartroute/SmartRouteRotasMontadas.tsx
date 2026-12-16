@@ -63,8 +63,8 @@ export default function RotasMontadas() {
                 <div className="text-muted-foreground">Veículo: <span className="font-medium text-foreground">{t.default_vehicle_plate || "—"}</span></div>
                 <div className="text-muted-foreground flex items-center gap-1"><Warehouse className="w-3 h-3" /> CD: <span className="font-medium text-foreground">{t.depot_name || "padrão"}</span></div>
                 <div className="flex gap-2 pt-2">
-                  <Link to={`/smartroute/rota-do-dia?route=${t.id}`} onClick={(e) => e.stopPropagation()}>
-                    <Button size="sm" variant="outline"><Calendar className="w-3 h-3 mr-1" /> Rota do dia</Button>
+                  <Link to="/smartroute/rotas-do-dia" onClick={(e) => e.stopPropagation()}>
+                    <Button size="sm" variant="outline"><Calendar className="w-3 h-3 mr-1" /> Rotas do dia</Button>
                   </Link>
                 </div>
               </CardContent>

@@ -10,6 +10,8 @@ import { toast } from "sonner";
 import { useSRPrompts, useSRSavePrompt, type SRAIPrompt } from "@/hooks/use-smartroute-ai";
 
 const EXAMPLES: Record<string, string> = {
+  route_review:
+    "Ex.: Evite o centro entre 11h e 13h. Prefira fazer primeiro a cidade mais longe e voltar entregando.",
   advisor:
     "Ex.: Priorize sempre reduzir custo de combustível. Considere que motoristas novatos (< 3 meses) precisam de rotas menores. Alertar quando um PDV rejeitar 2x na mesma semana.",
   post_route:

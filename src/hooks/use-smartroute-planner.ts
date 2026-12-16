@@ -27,15 +27,3 @@ export function useSRCommitPlan() {
     },
   });
 }
-
-export function useSRReoptimize() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (routeId: string) =>
-      api(`${BASE}/routes/${routeId}/reoptimize`, { method: 'POST', body: {} }) as Promise<any>,
-    onSuccess: (_, id) => {
-      qc.invalidateQueries({ queryKey: ['sr-route', id] });
-      qc.invalidateQueries({ queryKey: ['sr-routes'] });
-    },
-  });
-}

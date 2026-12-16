@@ -191,6 +191,7 @@ export default function SmartRouteMotoristas() {
               <div className="col-span-2"><Label>Nome completo*</Label><Input value={form.full_name || ""} onChange={(e) => setForm({ ...form, full_name: e.target.value })} /></div>
               <div><Label>CPF</Label><Input value={form.cpf || ""} onChange={(e) => setForm({ ...form, cpf: e.target.value })} /></div>
               <div><Label>Telefone</Label><Input value={form.phone || ""} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></div>
+              <div className="col-span-2"><Label>Nome no romaneio</Label><Input placeholder="Como aparece em “Entregador” no PDF. Ex.: JOAO" value={form.romaneio_name || ""} onChange={(e) => setForm({ ...form, romaneio_name: e.target.value })} /></div>
               <div className="col-span-2"><Label>Email</Label><Input type="email" value={form.email || ""} onChange={(e) => setForm({ ...form, email: e.target.value })} /></div>
               <div><Label>CNH nº</Label><Input value={form.license_number || ""} onChange={(e) => setForm({ ...form, license_number: e.target.value })} /></div>
               <div><Label>Categoria</Label><Input value={form.license_category || ""} onChange={(e) => setForm({ ...form, license_category: e.target.value })} /></div>

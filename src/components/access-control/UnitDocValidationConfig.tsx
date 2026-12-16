@@ -35,7 +35,7 @@ export function UnitDocValidationConfig({ unitId }: { unitId: string }) {
           </p>
           {networkId && (
             <Link
-              to={`/access-control?tab=networks`}
+              to="/controle-acesso?tab=networks"
               className="inline-flex items-center gap-1 text-primary text-sm hover:underline"
             >
               Abrir configuração da rede <ExternalLink className="h-3 w-3" />

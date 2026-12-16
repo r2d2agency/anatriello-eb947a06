@@ -87,7 +87,7 @@ export default function SmartRouteDashboard() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle className="text-base flex items-center gap-2"><MapPin className="w-4 h-4" /> Motoristas em campo</CardTitle>
-            <Link to="/smartroute/mapa" className="text-xs text-primary hover:underline">Abrir mapa →</Link>
+            <Link to="/smartroute/monitoramento" className="text-xs text-primary hover:underline">Abrir mapa →</Link>
           </CardHeader>
           <CardContent>
             {(!live?.drivers || live.drivers.length === 0) && <p className="text-sm text-muted-foreground">Nenhum motorista logado no momento.</p>}

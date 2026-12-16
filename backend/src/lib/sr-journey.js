@@ -46,6 +46,7 @@ export async function getOperationSettings(organizationId) {
     require_invoice_photo: true,
     require_receiver_document: false,
     receiver_document_type: 'cpf',
+    route_start_time: '08:00',
   };
 }
 
@@ -57,8 +58,8 @@ export async function upsertOperationSettings(organizationId, patch) {
        organization_id, max_checkin_distance_m, require_facade_photo,
        require_vehicle_checklist, preferred_nav_app,
        allow_checkout_with_occurrence, require_signature, require_invoice_photo,
-       require_receiver_document, receiver_document_type
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       require_receiver_document, receiver_document_type, route_start_time
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      ON CONFLICT (organization_id) DO UPDATE SET
        max_checkin_distance_m = EXCLUDED.max_checkin_distance_m,
        require_facade_photo = EXCLUDED.require_facade_photo,
@@ -69,6 +70,7 @@ export async function upsertOperationSettings(organizationId, patch) {
        require_invoice_photo = EXCLUDED.require_invoice_photo,
        require_receiver_document = EXCLUDED.require_receiver_document,
        receiver_document_type = EXCLUDED.receiver_document_type,
+       route_start_time = EXCLUDED.route_start_time,
        updated_at = NOW()
      RETURNING *`,
     [
@@ -82,6 +84,7 @@ export async function upsertOperationSettings(organizationId, patch) {
       merged.require_invoice_photo,
       !!merged.require_receiver_document,
       merged.receiver_document_type || 'cpf',
+      merged.route_start_time || '08:00',
     ]
   );
   return r.rows[0];
@@ -154,7 +157,12 @@ export async function logEvent({ organizationId, driverId, routeId, stopId, even
   } catch { /* silent */ }
 }
 
-export function buildNavLink({ lat, lng, preferred = 'ask' }) {
+// `address` é usado quando a localização no mapa é só aproximada
+export function buildNavLink({ lat, lng, preferred = 'ask', address = null }) {
+  if (address) {
+    const q = encodeURIComponent(address);
+    return { google: `https://www.google.com/maps/dir/?api=1&destination=${q}&travelmode=driving`, waze: `https://waze.com/ul?q=${q}&navigate=yes`, preferred };
+  }
   if (lat == null || lng == null) return null;
   const google = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
   const waze = `https://waze.com/ul?ll=${lat},${lng}&navigate=yes`;

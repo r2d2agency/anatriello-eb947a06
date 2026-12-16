@@ -6,6 +6,10 @@ import pdfParse from 'pdf-parse';
 import { query, pool } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logError } from '../logger.js';
+import {
+  PlanError, changeRoute, logRouteChange, organizeDay, organizeRoute, prepareAfterImport, refreshPlan, reorderRoute,
+  normalize, routeDateFor, spDate, spMinutes,
+} from '../lib/sr-route-plan.js';
 
 const router = express.Router();
 
@@ -490,6 +494,18 @@ export async function ensureSmartRouteTables() {
     ALTER TABLE smartroute_route_days ADD COLUMN IF NOT EXISTS stops_summary JSONB DEFAULT '{}'::jsonb;
     ALTER TABLE smartroute_route_days ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
 
+    -- Rotas de romaneio: ordem automática, posições fixadas, liberação para o motorista e análise da IA
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS optimized_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS plan_alerts JSONB DEFAULT '[]'::jsonb;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS ai_review JSONB;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS romaneio_driver TEXT;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS locked BOOLEAN DEFAULT false;
+    ALTER TABLE smartroute_drivers ADD COLUMN IF NOT EXISTS romaneio_name TEXT;
+    ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS geocode_precision TEXT;
+    ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS geocode_tried_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_org_operation_settings ADD COLUMN IF NOT EXISTS route_start_time TIME DEFAULT '08:00';
+
     CREATE INDEX IF NOT EXISTS idx_sr_rday ON smartroute_route_days(route_id, date);
     CREATE INDEX IF NOT EXISTS idx_sr_orders_route_date ON smartroute_orders(route_id, delivery_date, sequence);
   `);
@@ -752,9 +768,9 @@ router.post('/drivers', async (req, res) => {
     const employeeId = await upsertRhEmployeeForDriver(org, b);
 
     const r = await query(
-      `INSERT INTO smartroute_drivers (organization_id, employee_id, full_name, cpf, phone, email, license_number, license_category, license_expires_at, vehicle_id, password_hash, active)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,true)) RETURNING *`,
-      [org, employeeId, b.full_name, cpf, b.phone, b.email, b.license_number, b.license_category, b.license_expires_at || null, b.vehicle_id || null, hash, b.active]
+      `INSERT INTO smartroute_drivers (organization_id, employee_id, full_name, cpf, phone, email, license_number, license_category, license_expires_at, vehicle_id, password_hash, active, romaneio_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,true),$13) RETURNING *`,
+      [org, employeeId, b.full_name, cpf, b.phone, b.email, b.license_number, b.license_category, b.license_expires_at || null, b.vehicle_id || null, hash, b.active, b.romaneio_name || null]
     );
     const { password_hash, ...safe } = r.rows[0];
     res.json({ ...safe, generated_password: b.password ? undefined : password, rh_synced: !!employeeId });
@@ -777,9 +793,10 @@ router.put('/drivers/:id', async (req, res) => {
         license_expires_at=COALESCE($9,license_expires_at), vehicle_id=$10, active=COALESCE($11,active),
         password_hash=COALESCE($12,password_hash),
         employee_id=COALESCE(employee_id, $13),
+        romaneio_name=CASE WHEN $14::text IS NULL THEN romaneio_name ELSE NULLIF($14,'') END,
         updated_at=NOW()
        WHERE id=$1 AND organization_id=$2 RETURNING *`,
-      [req.params.id, org, b.full_name, (b.cpf || '').replace(/\D/g, '') || null, b.phone, b.email, b.license_number, b.license_category, b.license_expires_at || null, b.vehicle_id || null, b.active, hash, employeeId]
+      [req.params.id, org, b.full_name, (b.cpf || '').replace(/\D/g, '') || null, b.phone, b.email, b.license_number, b.license_category, b.license_expires_at || null, b.vehicle_id || null, b.active, hash, employeeId, b.romaneio_name ?? null]
     );
     const { password_hash, ...safe } = r.rows[0] || {};
     res.json({ ...safe, rh_synced: !!employeeId });
@@ -891,7 +908,8 @@ router.put('/pdvs/:id', async (req, res) => {
         delivery_window_start=$13, delivery_window_end=$14, notes=COALESCE($15,notes), active=COALESCE($16,active),
         delivery_window=COALESCE($17,delivery_window), allowed_weekdays=COALESCE($18,allowed_weekdays),
         service_time_min=COALESCE($19,service_time_min), checklist_template_id=$20, route_template_id=$21,
-        contacts=COALESCE($22::jsonb, contacts), updated_at=NOW()
+        contacts=COALESCE($22::jsonb, contacts), updated_at=NOW(), geocode_tried_at=NULL,
+        geocode_precision=CASE WHEN lat IS DISTINCT FROM $9 OR lng IS DISTINCT FROM $10 THEN 'manual' ELSE geocode_precision END
        WHERE id=$1 AND organization_id=$2 RETURNING *`,
       [req.params.id, orgId(req), b.name, b.cnpj, b.address, b.city, b.state, b.zip, b.lat, b.lng, b.contact_name, b.contact_phone, b.delivery_window_start, b.delivery_window_end, b.notes, b.active, b.delivery_window, b.allowed_weekdays, b.service_time_min, b.checklist_template_id, b.route_template_id || null, b.contacts ? JSON.stringify(b.contacts) : null]
     );
@@ -1065,29 +1083,113 @@ router.delete('/routes/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Simple nearest-neighbor optimizer
+const planFail = (res, e, label) => {
+  if (e instanceof PlanError) return res.status(e.status).json({ error: e.message });
+  logError(label, e);
+  return res.status(500).json({ error: e.message });
+};
+
+// Rotas do Dia: todas as rotas da data, com as paradas
+router.get('/day-board', async (req, res) => {
+  try {
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : spDate(1);
+    const routes = (await query(
+      `SELECT r.id, r.code, r.planned_date::text AS planned_date, r.status, r.driver_id, r.vehicle_id, r.romaneio_number, r.romaneio_driver, r.total_stops,
+              r.completed_stops, r.total_distance_km, r.estimated_duration_min, r.estimated_cost_brl, r.optimized_at, r.released_at, r.plan_alerts,
+              r.ai_review, r.created_at, d.full_name AS driver_name, v.plate AS vehicle_plate
+         FROM smartroute_routes r LEFT JOIN smartroute_drivers d ON d.id=r.driver_id LEFT JOIN smartroute_vehicles v ON v.id=r.vehicle_id
+        WHERE r.organization_id=$1 AND r.planned_date=$2 AND COALESCE(r.is_template,false)=false AND r.status<>'cancelada'
+        ORDER BY d.full_name NULLS FIRST, r.created_at`, [orgId(req), date])).rows;
+    const stops = (await query(
+      `SELECT s.id, s.route_id, s.sequence, s.status, s.eta_min, s.locked, p.id AS pdv_id, p.name, p.address, p.city, p.lat, p.lng, p.geocode_precision,
+              p.delivery_window, p.delivery_window_start, p.delivery_window_end, o.order_number, o.value_cents, o.priority
+         FROM smartroute_route_stops s LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id LEFT JOIN smartroute_orders o ON o.id=s.order_id
+        WHERE s.route_id = ANY($1::uuid[]) ORDER BY s.sequence`, [routes.map((r) => r.id)])).rows;
+    res.json({ date, today: spDate(), past_rule: spMinutes() >= 20 * 60, routes: routes.map((r) => ({ ...r, stops: stops.filter((s) => s.route_id === r.id) })) });
+  } catch (e) { planFail(res, e, 'smartroute.dayBoard'); }
+});
+
+// Organiza pela melhor ordem, respeitando regras dos clientes e posições fixadas. release libera para o motorista.
 router.post('/routes/:id/optimize', async (req, res) => {
   try {
+    const release = req.body?.release === true;
+    const r = await organizeRoute(req.params.id, orgId(req), { user: req.user, release, reason: release ? 'Organizou e liberou a rota' : 'Organizou a rota' });
+    res.json({ ok: true, ...r });
+  } catch (e) { planFail(res, e, 'smartroute.optimize'); }
+});
+
+// Motorista, veículo, data e liberação — só muda o que vier no corpo
+router.put('/routes/:id/plan', async (req, res) => {
+  try {
     const org = orgId(req);
-    const r = await query(`SELECT * FROM smartroute_routes WHERE id=$1 AND organization_id=$2`, [req.params.id, org]);
-    if (!r.rows[0]) return res.status(404).json({ error: 'not found' });
-    const route = r.rows[0];
-    const stops = await query(
-      `SELECT s.id, s.pdv_id, p.lat, p.lng FROM smartroute_route_stops s
-       LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id WHERE s.route_id=$1`, [req.params.id]);
-    const pts = stops.rows.filter((s) => s.lat != null && s.lng != null);
-    const d = (a, b) => { const dx = a.lat - b.lat, dy = a.lng - b.lng; return Math.sqrt(dx * dx + dy * dy); };
-    let cur = { lat: route.depot_lat ?? pts[0]?.lat, lng: route.depot_lng ?? pts[0]?.lng };
-    const remaining = [...pts]; const order = [];
-    while (remaining.length) {
-      remaining.sort((a, b) => d(cur, a) - d(cur, b));
-      const next = remaining.shift(); order.push(next); cur = next;
-    }
-    for (let i = 0; i < order.length; i++) {
-      await query(`UPDATE smartroute_route_stops SET sequence=$2, updated_at=NOW() WHERE id=$1`, [order[i].id, i + 1]);
-    }
-    res.json({ ok: true, sequenced: order.length });
-  } catch (e) { logError('smartroute.optimize', e); res.status(500).json({ error: e.message }); }
+    const b = req.body || {};
+    await changeRoute(req.params.id, org, async (client, route) => {
+      const log = (action, detail) => logRouteChange(client, { org, routeId: route.id, user: req.user, action, detail });
+      if (b.driver_id !== undefined) {
+        const names = (await client.query(`SELECT id, full_name FROM smartroute_drivers WHERE organization_id=$1 AND id = ANY($2::uuid[])`,
+          [org, [b.driver_id, route.driver_id].filter(Boolean)])).rows;
+        const name = (id) => names.find((d) => d.id === id)?.full_name;
+        if (b.driver_id && !name(b.driver_id)) throw new PlanError('Motorista não encontrado');
+        await client.query(`UPDATE smartroute_routes SET driver_id=$2 WHERE id=$1`, [route.id, b.driver_id || null]);
+        await log('Trocou o motorista', `${name(route.driver_id) || 'sem motorista'} para ${name(b.driver_id) || 'sem motorista'}`);
+      }
+      if (b.vehicle_id !== undefined) {
+        const v = b.vehicle_id ? (await client.query(`SELECT plate FROM smartroute_vehicles WHERE organization_id=$1 AND id=$2`, [org, b.vehicle_id])).rows[0] : null;
+        if (b.vehicle_id && !v) throw new PlanError('Veículo não encontrado');
+        await client.query(`UPDATE smartroute_routes SET vehicle_id=$2 WHERE id=$1`, [route.id, b.vehicle_id || null]);
+        await log('Trocou o veículo', v?.plate || 'sem veículo');
+      }
+      if (b.planned_date) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(b.planned_date)) throw new PlanError('Data inválida');
+        if (route.status !== 'planejada') throw new PlanError('A rota já começou: não dá para mudar a data.');
+        await client.query(`UPDATE smartroute_routes SET planned_date=$2 WHERE id=$1`, [route.id, b.planned_date]);
+        await client.query(`UPDATE smartroute_orders SET delivery_date=$2 WHERE id IN (SELECT order_id FROM smartroute_route_stops WHERE route_id=$1)`, [route.id, b.planned_date]);
+        await log('Mudou a data', b.planned_date.split('-').reverse().join('/'));
+      }
+      if (typeof b.released === 'boolean') {
+        if (!b.released && route.status !== 'planejada') throw new PlanError('A rota já começou: não dá para tirar do motorista.');
+        await client.query(`UPDATE smartroute_routes SET released_at=CASE WHEN $2 THEN COALESCE(released_at,NOW()) END WHERE id=$1`, [route.id, b.released]);
+        await log(b.released ? 'Liberou para o motorista' : 'Voltou para ajuste');
+      }
+      await refreshPlan(client, route.id, org);
+    });
+    res.json({ ok: true });
+  } catch (e) { planFail(res, e, 'smartroute.routePlan'); }
+});
+
+// Fixa a posição (a regra das 20h não mexe) ou marca prioridade numa parada
+router.put('/routes/:id/stops/:stopId/rule', async (req, res) => {
+  try {
+    const org = orgId(req);
+    const { locked, urgent } = req.body || {};
+    await changeRoute(req.params.id, org, async (client, route) => {
+      const s = (await client.query(
+        `SELECT s.id, s.order_id, p.name FROM smartroute_route_stops s LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id WHERE s.id=$1 AND s.route_id=$2`,
+        [req.params.stopId, route.id])).rows[0];
+      if (!s) throw new PlanError('Parada não encontrada', 404);
+      const log = (action) => logRouteChange(client, { org, routeId: route.id, user: req.user, action, detail: s.name });
+      if (typeof locked === 'boolean') {
+        await client.query(`UPDATE smartroute_route_stops SET locked=$2 WHERE id=$1`, [s.id, locked]);
+        await log(locked ? 'Fixou a posição' : 'Soltou a posição');
+      }
+      if (typeof urgent === 'boolean') {
+        await client.query(`UPDATE smartroute_orders SET priority=$2 WHERE id=$1`, [s.order_id, urgent ? 9 : 5]);
+        await log(urgent ? 'Marcou como prioridade' : 'Tirou a prioridade');
+      }
+    });
+    res.json({ ok: true });
+  } catch (e) { planFail(res, e, 'smartroute.stopRule'); }
+});
+
+// Quem mudou o quê
+router.get('/routes/:id/history', async (req, res) => {
+  try {
+    const r = await query(
+      `SELECT id, created_at, event_data->>'acao' AS acao, event_data->>'quem' AS quem, event_data->>'detalhe' AS detalhe
+         FROM smartroute_events WHERE organization_id=$1 AND route_id=$2 AND event_type='route_edited' ORDER BY created_at DESC LIMIT 100`,
+      [orgId(req), req.params.id]);
+    res.json(r.rows);
+  } catch (e) { planFail(res, e, 'smartroute.routeHistory'); }
 });
 
 // Adiciona pedidos pendentes como novas paradas ao final de uma rota já criada
@@ -1096,65 +1198,53 @@ router.post('/routes/:id/stops', async (req, res) => {
     const org = orgId(req);
     const { order_ids } = req.body || {};
     if (!Array.isArray(order_ids) || !order_ids.length) return res.status(400).json({ error: 'Informe order_ids' });
-
-    const route = await query(`SELECT id FROM smartroute_routes WHERE id=$1 AND organization_id=$2`, [req.params.id, org]);
-    if (!route.rows[0]) return res.status(404).json({ error: 'Rota não encontrada' });
-
-    const maxSeq = await query(`SELECT COALESCE(MAX(sequence), 0) AS max FROM smartroute_route_stops WHERE route_id=$1`, [req.params.id]);
-    let seq = maxSeq.rows[0].max;
-
-    const ords = await query(`SELECT id, pdv_id FROM smartroute_orders WHERE organization_id=$1 AND id = ANY($2::uuid[]) AND status='pendente'`, [org, order_ids]);
-    if (!ords.rows.length) return res.status(400).json({ error: 'Nenhum pedido pendente encontrado para esses IDs' });
-
-    for (const o of ords.rows) {
-      seq++;
-      const st = await query(`INSERT INTO smartroute_route_stops (route_id, order_id, pdv_id, sequence) VALUES ($1,$2,$3,$4) RETURNING id`, [req.params.id, o.id, o.pdv_id, seq]);
-      await query(`UPDATE smartroute_orders SET status='em_rota', route_stop_id=$2, updated_at=NOW() WHERE id=$1`, [o.id, st.rows[0].id]);
-    }
-    await query(`UPDATE smartroute_routes SET total_stops=(SELECT COUNT(*) FROM smartroute_route_stops WHERE route_id=$1) WHERE id=$1`, [req.params.id]);
-
-    res.json({ ok: true, added: ords.rows.length });
-  } catch (e) { logError('smartroute.addStops', e); res.status(500).json({ error: e.message }); }
+    const added = await changeRoute(req.params.id, org, async (client, route) => {
+      const ords = (await client.query(
+        `SELECT id, pdv_id FROM smartroute_orders WHERE organization_id=$1 AND id = ANY($2::uuid[]) AND status='pendente' FOR UPDATE`, [org, order_ids])).rows;
+      if (!ords.length) throw new PlanError('Nenhum pedido pendente encontrado para esses IDs');
+      let seq = (await client.query(`SELECT COALESCE(MAX(sequence), 0) AS max FROM smartroute_route_stops WHERE route_id=$1`, [route.id])).rows[0].max;
+      for (const o of ords) {
+        seq++;
+        const st = await client.query(`INSERT INTO smartroute_route_stops (route_id, order_id, pdv_id, sequence) VALUES ($1,$2,$3,$4) RETURNING id`, [route.id, o.id, o.pdv_id, seq]);
+        await client.query(`UPDATE smartroute_orders SET status='em_rota', route_stop_id=$2, delivery_date=$3, updated_at=NOW() WHERE id=$1`, [o.id, st.rows[0].id, route.planned_date]);
+      }
+      await refreshPlan(client, route.id, org);
+      await logRouteChange(client, { org, routeId: route.id, user: req.user, action: 'Adicionou entregas', detail: String(ords.length) });
+      return ords.length;
+    });
+    res.json({ ok: true, added });
+  } catch (e) { planFail(res, e, 'smartroute.addStops'); }
 });
 
-// Reordena manualmente as paradas de uma rota (prioridade) — body: { stop_ids: [ordem desejada] }
+// Reordena manualmente — body: { stop_ids: [ordem desejada], moved_id?: parada movida (fica fixada), from_ai? }
 router.put('/routes/:id/stops/reorder', async (req, res) => {
   try {
-    const org = orgId(req);
-    const { stop_ids } = req.body || {};
+    const { stop_ids, moved_id, from_ai } = req.body || {};
     if (!Array.isArray(stop_ids) || !stop_ids.length) return res.status(400).json({ error: 'Informe stop_ids' });
-
-    const route = await query(`SELECT id FROM smartroute_routes WHERE id=$1 AND organization_id=$2`, [req.params.id, org]);
-    if (!route.rows[0]) return res.status(404).json({ error: 'Rota não encontrada' });
-
-    for (let i = 0; i < stop_ids.length; i++) {
-      await query(`UPDATE smartroute_route_stops SET sequence=$2, updated_at=NOW() WHERE id=$1 AND route_id=$3`, [stop_ids[i], i + 1, req.params.id]);
-    }
-    res.json({ ok: true, reordered: stop_ids.length });
-  } catch (e) { logError('smartroute.reorderStops', e); res.status(500).json({ error: e.message }); }
+    const r = await reorderRoute(req.params.id, orgId(req), {
+      stopIds: stop_ids, movedId: moved_id || null, user: req.user, action: from_ai ? 'Aceitou a ordem sugerida' : 'Mudou a ordem',
+    });
+    res.json({ ok: true, ...r });
+  } catch (e) { planFail(res, e, 'smartroute.reorderStops'); }
 });
 
 // Remove uma parada da rota — o pedido volta para 'pendente' e pode ser realocado depois
 router.delete('/routes/:id/stops/:stopId', async (req, res) => {
   try {
     const org = orgId(req);
-    const route = await query(`SELECT id FROM smartroute_routes WHERE id=$1 AND organization_id=$2`, [req.params.id, org]);
-    if (!route.rows[0]) return res.status(404).json({ error: 'Rota não encontrada' });
-
-    const stop = await query(`SELECT order_id FROM smartroute_route_stops WHERE id=$1 AND route_id=$2`, [req.params.stopId, req.params.id]);
-    if (!stop.rows[0]) return res.status(404).json({ error: 'Parada não encontrada' });
-
-    await query(`UPDATE smartroute_orders SET status='pendente', route_stop_id=NULL, updated_at=NOW() WHERE id=$1`, [stop.rows[0].order_id]);
-    await query(`DELETE FROM smartroute_route_stops WHERE id=$1`, [req.params.stopId]);
-
-    const rest = await query(`SELECT id FROM smartroute_route_stops WHERE route_id=$1 ORDER BY sequence`, [req.params.id]);
-    for (let i = 0; i < rest.rows.length; i++) {
-      await query(`UPDATE smartroute_route_stops SET sequence=$2 WHERE id=$1`, [rest.rows[i].id, i + 1]);
-    }
-    await query(`UPDATE smartroute_routes SET total_stops=$2 WHERE id=$1`, [req.params.id, rest.rows.length]);
-
+    await changeRoute(req.params.id, org, async (client, route) => {
+      const s = (await client.query(
+        `SELECT s.order_id, s.status, p.name FROM smartroute_route_stops s LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id WHERE s.id=$1 AND s.route_id=$2`,
+        [req.params.stopId, route.id])).rows[0];
+      if (!s) throw new PlanError('Parada não encontrada', 404);
+      if (s.status !== 'pendente') throw new PlanError('Esta entrega já foi atendida e não pode sair da rota.');
+      await client.query(`UPDATE smartroute_orders SET status='pendente', route_stop_id=NULL, updated_at=NOW() WHERE id=$1`, [s.order_id]);
+      await client.query(`DELETE FROM smartroute_route_stops WHERE id=$1`, [req.params.stopId]);
+      await refreshPlan(client, route.id, org);
+      await logRouteChange(client, { org, routeId: route.id, user: req.user, action: 'Tirou uma entrega da rota', detail: s.name });
+    });
     res.json({ ok: true });
-  } catch (e) { logError('smartroute.removeStop', e); res.status(500).json({ error: e.message }); }
+  } catch (e) { planFail(res, e, 'smartroute.removeStop'); }
 });
 
 // Traçado real (ruas) da rota, ponto a ponto, pra pré-visualizar antes de sair pra entrega
@@ -2587,9 +2677,16 @@ router.delete('/pdv-checklists/:id', async (req, res) => {
 // Nightly optimizer - roda para todas as orgs, para D+1
 // Chamado pelo cron em index.js (20h America/Sao_Paulo)
 // =====================================================================
+async function reviewNightRoute(route) {
+  const { reviewRoute } = await import('./smartroute-ai.js');
+  await reviewRoute(route.id, route.organization_id);
+}
+
 export async function runNightlyOptimizer() {
   await ensureSmartRouteTables();
-  const tomorrow = new Date(Date.now() + 24*60*60*1000).toISOString().slice(0,10);
+  const tomorrow = spDate(1);
+  const romaneios = await organizeDay(tomorrow, 'Regra das 20h organizou e liberou', reviewNightRoute);
+  console.log(`🌙 [SmartRoute] Romaneios de ${tomorrow}: ${romaneios.ok} rotas organizadas e liberadas, ${romaneios.err} erros`);
   const targets = await query(
     `SELECT DISTINCT o.organization_id, o.route_id
        FROM smartroute_orders o
@@ -2602,7 +2699,7 @@ export async function runNightlyOptimizer() {
     catch (e) { err++; console.error('[smartroute-nightly] falhou rota', t.route_id, e.message); }
   }
   console.log(`🌙 [SmartRoute IA] Otimização noturna para ${tomorrow}: ${ok} rotas OK, ${err} erros`);
-  return { date: tomorrow, ok, err };
+  return { date: tomorrow, ok, err, romaneios };
 }
 
 // =====================================================================
@@ -2612,6 +2709,12 @@ export async function runNightlyOptimizer() {
 // =====================================================================
 export async function runCatchupOptimizer() {
   await ensureSmartRouteTables();
+  // Só durante a noite: de dia a rota já pode estar em uso ou ainda em ajuste
+  const minute = spMinutes();
+  if (minute >= 20 * 60 || minute < 6 * 60) {
+    const r = await organizeDay(spDate(minute >= 20 * 60 ? 1 : 0), 'Regra das 20h (atrasada) organizou e liberou', reviewNightRoute);
+    if (r.ok || r.err) console.log(`🔁 [SmartRoute] Romaneios que a regra das 20h perdeu: ${r.ok} organizados, ${r.err} erros`);
+  }
   const now = new Date();
   const today = new Date(now.getTime() - 3*60*60*1000).toISOString().slice(0,10); // GMT-3
   const tomorrow = new Date(now.getTime() + 24*60*60*1000 - 3*60*60*1000).toISOString().slice(0,10);
@@ -2824,11 +2927,11 @@ router.post('/romaneio/parse', romaneioUpload.single('file'), async (req, res) =
 
     let matched_driver = null;
     if (parsed.deliverer_name) {
-      const d = await query(
-        `SELECT id, full_name FROM smartroute_drivers WHERE organization_id=$1 AND active=true AND full_name ILIKE $2 LIMIT 1`,
-        [org, `%${parsed.deliverer_name}%`]
-      );
-      matched_driver = d.rows[0] || null;
+      // Primeiro o apelido aprendido numa importação anterior; depois o nome, só se apontar para uma única pessoa
+      const name = normalize(parsed.deliverer_name);
+      const all = (await query(`SELECT id, full_name, romaneio_name, vehicle_id FROM smartroute_drivers WHERE organization_id=$1 AND active=true`, [org])).rows;
+      const byName = all.filter((d) => ` ${normalize(d.full_name)} `.includes(` ${name} `));
+      matched_driver = all.find((d) => normalize(d.romaneio_name) === name) || (byName.length === 1 ? byName[0] : null);
     }
 
     let matched_vehicle = null;
@@ -2838,6 +2941,9 @@ router.post('/romaneio/parse', romaneioUpload.single('file'), async (req, res) =
         [org, parsed.plate.toUpperCase().replace(/-/g, '')]
       );
       matched_vehicle = v.rows[0] || null;
+    }
+    if (!matched_vehicle && matched_driver?.vehicle_id) {
+      matched_vehicle = (await query(`SELECT id, plate FROM smartroute_vehicles WHERE organization_id=$1 AND id=$2`, [org, matched_driver.vehicle_id])).rows[0] || null;
     }
 
     let existing_route = null;
@@ -2855,7 +2961,8 @@ router.post('/romaneio/parse', romaneioUpload.single('file'), async (req, res) =
       );
       pdvByCode = new Map(p.rows.map((row) => [row.erp_code, row]));
     }
-    const allPdvs = await query(`SELECT id, name FROM smartroute_pdvs WHERE organization_id=$1 AND active=true`, [org]);
+    // Palpite por nome só para cliente ainda sem código, e com o nome inteiro igual: nomes parecidos são lojas diferentes
+    const noCode = await query(`SELECT id, name FROM smartroute_pdvs WHERE organization_id=$1 AND active=true AND COALESCE(erp_code,'')=''`, [org]);
 
     // Um mesmo código de cliente pode se repetir em mais de uma parada do próprio
     // romaneio (ex: duas compras no mesmo dia). Sinaliza a repetição pra não parecer
@@ -2865,8 +2972,8 @@ router.post('/romaneio/parse', romaneioUpload.single('file'), async (req, res) =
       const byCode = pdvByCode.get(stop.client_code);
       if (byCode) return { ...stop, matched_pdv_id: byCode.id, matched_pdv_name: byCode.name, match_type: 'code' };
 
-      const nameKey = stop.client_name.toLowerCase().slice(0, 12);
-      const byName = nameKey ? allPdvs.rows.find((p) => p.name && p.name.toLowerCase().includes(nameKey)) : null;
+      const names = [stop.fantasy_name, stop.client_name].map(normalize).filter(Boolean);
+      const byName = noCode.rows.find((p) => names.includes(normalize(p.name)));
       if (byName) return { ...stop, matched_pdv_id: byName.id, matched_pdv_name: byName.name, match_type: 'name_guess' };
 
       if (stop.client_code && seenNewCodeAtSeq.has(stop.client_code)) {
@@ -2878,7 +2985,7 @@ router.post('/romaneio/parse', romaneioUpload.single('file'), async (req, res) =
 
     const debug_raw_text = parsed.stops.length === 0 ? String(pdfData.text || '').slice(0, 4000) : undefined;
 
-    res.json({ ...parsed, stops: stopsWithMatch, matched_driver, matched_vehicle, existing_route, debug_raw_text });
+    res.json({ ...parsed, route_date: routeDateFor(parsed.romaneio_date), stops: stopsWithMatch, matched_driver, matched_vehicle, existing_route, debug_raw_text });
   } catch (e) {
     logError('smartroute.romaneio.parse', e);
     res.status(500).json({ error: e.message || 'Falha ao processar o PDF' });
@@ -2897,6 +3004,7 @@ router.post('/romaneio/commit', async (req, res) => {
     }
 
     await client.query('BEGIN');
+    const routeDate = /^\d{4}-\d{2}-\d{2}$/.test(b.romaneio_date || '') ? b.romaneio_date : spDate(1);
 
     if (b.romaneio_number && !b.force) {
       const ex = await client.query(`SELECT id FROM smartroute_routes WHERE organization_id=$1 AND romaneio_number=$2`, [org, b.romaneio_number]);
@@ -2919,11 +3027,20 @@ router.post('/romaneio/commit', async (req, res) => {
     const code = b.romaneio_number ? `ROM-${b.romaneio_number}` : `R-${Date.now().toString(36).toUpperCase()}`;
     const notes = `Importado do romaneio ${b.romaneio_number || ''}`.trim();
     const routeRes = await client.query(
-      `INSERT INTO smartroute_routes (organization_id, code, driver_id, vehicle_id, planned_date, status, depot_lat, depot_lng, depot_id, notes, romaneio_number)
-       VALUES ($1,$2,$3,$4,COALESCE($5,CURRENT_DATE),'planejada',$6,$7,$8,$9,$10) RETURNING *`,
-      [org, code, b.driver_id || null, b.vehicle_id || null, b.romaneio_date || null, depotLat, depotLng, depotId, notes, b.romaneio_number || null]
+      `INSERT INTO smartroute_routes (organization_id, code, driver_id, vehicle_id, planned_date, status, depot_lat, depot_lng, depot_id, notes, romaneio_number, romaneio_driver)
+       VALUES ($1,$2,$3,$4,$5,'planejada',$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [org, code, b.driver_id || null, b.vehicle_id || null, routeDate, depotLat, depotLng, depotId, notes, b.romaneio_number || null, b.deliverer_name || null]
     );
     const route = routeRes.rows[0];
+
+    // Aprende o apelido do romaneio só na primeira vez; depois, escolher outra pessoa é troca daquele dia
+    if (b.driver_id && b.deliverer_name) {
+      await client.query(
+        `UPDATE smartroute_drivers SET romaneio_name=$3 WHERE id=$2 AND organization_id=$1 AND COALESCE(romaneio_name,'')=''
+            AND $4::boolean AND NOT EXISTS (SELECT 1 FROM smartroute_drivers WHERE organization_id=$1 AND LOWER(romaneio_name)=LOWER($3))`,
+        [org, b.driver_id, b.deliverer_name, b.learn_driver === true]
+      );
+    }
 
     const sortedStops = [...b.stops].sort((a, c) => (a.seq || 0) - (c.seq || 0));
     let stopCount = 0;
@@ -2940,30 +3057,22 @@ router.post('/romaneio/commit', async (req, res) => {
         pdvId = newPdvIdByCode.get(stop.client_code);
       }
 
-      if (!pdvId) {
-        let lat = null, lng = null;
-        try {
-          const g = await geocodeNominatim({ address: stop.address_raw, city: stop.city, state: stop.state });
-          if (g) { lat = g.lat; lng = g.lng; }
-        } catch {}
-
-        try {
-          const pdvRes = await client.query(
-            `INSERT INTO smartroute_pdvs (organization_id, name, address, city, state, lat, lng, contact_phone, erp_code, active)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true) RETURNING id`,
-            [org, stop.fantasy_name || stop.client_name, stop.address_raw || null, stop.city || null, stop.state || null, lat, lng, stop.phone || null, stop.client_code || null]
-          );
-          pdvId = pdvRes.rows[0].id;
-        } catch (err) {
-          // Corrida com outra importação/aba criando o mesmo código ao mesmo tempo.
-          if (err.code === '23505' && stop.client_code) {
-            const existing = await client.query(`SELECT id FROM smartroute_pdvs WHERE organization_id=$1 AND erp_code=$2`, [org, stop.client_code]);
-            if (!existing.rows[0]) throw err;
-            pdvId = existing.rows[0].id;
-          } else {
-            throw err;
-          }
-        }
+      if (pdvId) {
+        // Cliente ligado à mão ou pelo nome: guarda o código para reconhecer sozinho na próxima
+        const own = await client.query(
+          `UPDATE smartroute_pdvs p SET erp_code=CASE WHEN COALESCE(p.erp_code,'')='' AND $3::text IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM smartroute_pdvs x WHERE x.organization_id=$1 AND x.erp_code=$3) THEN $3 ELSE p.erp_code END
+            WHERE p.id=$2 AND p.organization_id=$1 RETURNING p.id`, [org, pdvId, stop.client_code || null]);
+        if (!own.rows[0]) throw new PlanError(`Cliente da parada ${stop.seq} não encontrado`);
+      } else {
+        // A localização no mapa é buscada depois de gravar, para a importação não ficar esperando
+        const pdvRes = await client.query(
+          `INSERT INTO smartroute_pdvs (organization_id, name, address, city, state, contact_phone, erp_code, active)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,true)
+           ON CONFLICT (organization_id, erp_code) WHERE erp_code IS NOT NULL DO UPDATE SET updated_at=NOW() RETURNING id`,
+          [org, stop.fantasy_name || stop.client_name || 'Cliente sem nome', stop.address_raw || null, stop.city || null, stop.state || null, stop.phone || null, stop.client_code || null]
+        );
+        pdvId = pdvRes.rows[0].id;
         if (stop.client_code) newPdvIdByCode.set(stop.client_code, pdvId);
       }
 
@@ -2975,7 +3084,7 @@ router.post('/romaneio/commit', async (req, res) => {
           org, pdvId, stop.venda_number || null, stop.weight_total || 0,
           Math.round((stop.value_total || 0) * 100),
           JSON.stringify(stop.products || []),
-          stop.delivery_date || b.romaneio_date || null,
+          routeDate, // a data impressa em cada parada é a da venda, não a da entrega
           orderNotes,
           req.user?.id || null,
         ]
@@ -2992,6 +3101,7 @@ router.post('/romaneio/commit', async (req, res) => {
 
     await client.query(`UPDATE smartroute_routes SET total_stops=$2 WHERE id=$1`, [route.id, stopCount]);
     await client.query('COMMIT');
+    prepareAfterImport(route.id, org, routeDate);
 
     const full = await query(
       `SELECT r.*, d.full_name AS driver_name, v.plate AS vehicle_plate FROM smartroute_routes r
@@ -3002,6 +3112,7 @@ router.post('/romaneio/commit', async (req, res) => {
     res.json({ route: full.rows[0], stops_created: stopCount });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
+    if (e instanceof PlanError) return res.status(e.status).json({ error: e.message });
     logError('smartroute.romaneio.commit', e);
     res.status(500).json({ error: e.message || 'Falha ao importar romaneio' });
   } finally {

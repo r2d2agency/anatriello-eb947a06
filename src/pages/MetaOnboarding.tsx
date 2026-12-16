@@ -280,7 +280,7 @@ export default function MetaOnboarding() {
             <CardContent className="grid sm:grid-cols-2 gap-2">
               <Button variant="outline" onClick={() => navigate("/chat")}>Ir para o Chat</Button>
               <Button variant="outline" onClick={() => navigate("/meta-lead-ads")}>Ver Lead Ads</Button>
-              <Button variant="outline" onClick={() => navigate("/crm-prospects")}>Abrir CRM</Button>
+              <Button variant="outline" onClick={() => navigate("/crm/prospects")}>Abrir CRM</Button>
               <Button onClick={() => { sessionStorage.removeItem(STORAGE_KEY); setStepIndex(0); }}>
                 Reiniciar assistente
               </Button>

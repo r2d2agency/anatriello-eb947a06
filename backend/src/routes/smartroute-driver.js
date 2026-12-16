@@ -10,9 +10,17 @@ import {
   logEvent, buildNavLink, effectivePodDocument,
 } from '../lib/sr-journey.js';
 import { resolveTemplatesForStop, ocrProductImage } from '../lib/sr-checklists.js';
+import { spDate } from '../lib/sr-route-plan.js';
 import { generatePodReceiptPDF } from '../lib/sr-pod-receipt.js';
 
 const router = express.Router();
+
+// Quando o mapa só achou a rua (ou nada), navega pelo endereço escrito
+const stopNavLink = (s, settings) => buildNavLink({
+  lat: s.pdv_lat, lng: s.pdv_lng, preferred: settings.preferred_nav_app,
+  address: s.pdv_lat == null || s.geocode_precision === 'rua' ? [s.pdv_address, s.pdv_city].filter(Boolean).join(', ') : null,
+});
+
 router.use(async (req, res, next) => { try { await ensureSmartRouteTables(); next(); } catch (e) { next(e); } });
 
 const authDriver = async (req, res, next) => {
@@ -63,12 +71,13 @@ router.get('/me', async (req, res) => {
 
 router.get('/my-routes', async (req, res) => {
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    // Hoje, e amanhã depois que a rota foi liberada (regra das 20h ou pelo supervisor)
     const r = await query(
-      `SELECT r.*, v.plate AS vehicle_plate
+      `SELECT r.*, r.planned_date::text AS planned_date, r.planned_date > $2::date AS is_tomorrow, v.plate AS vehicle_plate
        FROM smartroute_routes r
        LEFT JOIN smartroute_vehicles v ON v.id=r.vehicle_id
-       WHERE r.driver_id=$1 AND r.planned_date=$2 ORDER BY r.created_at`, [req.driverId, today]);
+       WHERE r.driver_id=$1 AND (r.planned_date=$2 OR (r.planned_date=$3 AND r.released_at IS NOT NULL)) AND r.status<>'cancelada'
+       ORDER BY r.planned_date, r.created_at`, [req.driverId, spDate(), spDate(1)]);
     res.json(r.rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -76,12 +85,13 @@ router.get('/my-routes', async (req, res) => {
 router.get('/routes/:id', async (req, res) => {
   try {
     const r = await query(
-      `SELECT r.* FROM smartroute_routes r WHERE r.id=$1 AND r.driver_id=$2`,
-      [req.params.id, req.driverId]);
+      `SELECT r.*, r.planned_date > $3::date AS is_tomorrow FROM smartroute_routes r
+        WHERE r.id=$1 AND r.driver_id=$2 AND (r.planned_date <= $3 OR r.released_at IS NOT NULL)`,
+      [req.params.id, req.driverId, spDate()]);
     if (!r.rows[0]) return res.status(404).json({ error: 'not found' });
     const stops = await query(
       `SELECT s.*, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city,
-              p.lat AS pdv_lat, p.lng AS pdv_lng, p.contact_name, p.contact_phone,
+              p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision, p.contact_name, p.contact_phone,
               o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
@@ -93,9 +103,10 @@ router.get('/routes/:id', async (req, res) => {
 
 router.post('/routes/:id/start', async (req, res) => {
   try {
-    await query(
+    const started = await query(
       `UPDATE smartroute_routes SET status='em_andamento', started_at=COALESCE(started_at,NOW()), updated_at=NOW()
-       WHERE id=$1 AND driver_id=$2`, [req.params.id, req.driverId]);
+       WHERE id=$1 AND driver_id=$2 AND planned_date <= $3 RETURNING id`, [req.params.id, req.driverId, spDate()]);
+    if (!started.rows[0]) return res.status(409).json({ error: 'Esta rota ainda não pode ser iniciada. Confira a data.' });
     await query(`UPDATE smartroute_drivers SET current_status='em_rota' WHERE id=$1`, [req.driverId]);
     await query(
       `INSERT INTO smartroute_events (organization_id, route_id, driver_id, event_type, event_data, lat, lng)
@@ -108,7 +119,7 @@ router.post('/routes/:id/start', async (req, res) => {
 // ============ JORNADA (Onda 1) ============
 router.get('/journey/today', async (req, res) => {
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = spDate();
     const r = await query(
       `SELECT r.id, r.code, r.status, r.total_stops, r.completed_stops,
               r.total_distance_km, r.estimated_duration_min, r.started_at, r.ended_at,
@@ -132,7 +143,7 @@ router.post('/journey/start', async (req, res) => {
       await query(
         `UPDATE smartroute_routes SET status='em_andamento',
            started_at=COALESCE(started_at,NOW()), updated_at=NOW()
-         WHERE id=$1 AND driver_id=$2`, [route_id, req.driverId]);
+         WHERE id=$1 AND driver_id=$2 AND planned_date <= $3`, [route_id, req.driverId, spDate()]);
     }
     await query(`UPDATE smartroute_drivers SET current_status='em_rota' WHERE id=$1`, [req.driverId]);
     await logEvent({
@@ -147,7 +158,7 @@ router.post('/stops/:id/navigate', async (req, res) => {
   try {
     const { lat, lng } = req.body || {};
     const r = await query(
-      `SELECT s.id, s.route_id, s.state, p.lat AS pdv_lat, p.lng AS pdv_lng, p.name AS pdv_name
+      `SELECT s.id, s.route_id, s.state, p.lat AS pdv_lat, p.lng AS pdv_lng, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city, p.geocode_precision
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
        WHERE s.id=$1`, [req.params.id]);
@@ -157,7 +168,7 @@ router.post('/stops/:id/navigate', async (req, res) => {
       await query(`UPDATE smartroute_route_stops SET state='NAVIGATING', updated_at=NOW() WHERE id=$1`, [s.id]);
     }
     const settings = await getOperationSettings(req.organizationId);
-    const link = buildNavLink({ lat: s.pdv_lat, lng: s.pdv_lng, preferred: settings.preferred_nav_app });
+    const link = stopNavLink(s, settings);
     await logEvent({
       organizationId: req.organizationId, driverId: req.driverId, routeId: s.route_id, stopId: s.id,
       eventType: 'stop_navigate', payload: { preferred: settings.preferred_nav_app }, lat, lng,
@@ -170,7 +181,7 @@ router.post('/stops/:id/checkin', async (req, res) => {
   try {
     const { lat, lng, photo } = req.body || {};
     const r = await query(
-      `SELECT s.id, s.route_id, s.state, p.lat AS pdv_lat, p.lng AS pdv_lng
+      `SELECT s.id, s.route_id, s.pdv_id, s.state, p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
        WHERE s.id=$1`, [req.params.id]);
@@ -181,7 +192,11 @@ router.post('/stops/:id/checkin', async (req, res) => {
     // Validação de distância
     let distance = null;
     let distanceOk = true;
-    if (s.pdv_lat != null && s.pdv_lng != null && lat != null && lng != null) {
+    // Se o mapa só achou a rua (ou nada), a distância não prova que o motorista está no lugar errado
+    const roughPlace = s.pdv_lat == null || s.geocode_precision === 'rua';
+    if (roughPlace) {
+      distanceOk = true;
+    } else if (s.pdv_lat != null && s.pdv_lng != null && lat != null && lng != null) {
       distance = distanceMeters({ lat, lng }, { lat: s.pdv_lat, lng: s.pdv_lng });
       distanceOk = distance != null && distance <= (settings.max_checkin_distance_m || 30);
     } else if (s.pdv_lat != null && (lat == null || lng == null)) {
@@ -211,6 +226,11 @@ router.post('/stops/:id/checkin', async (req, res) => {
              checkin_lat=$2, checkin_lng=$3, checkin_photo=$4,
              checkin_distance_m=$5, distance_ok=$6, updated_at=NOW()
        WHERE id=$1`, [s.id, lat, lng, photo || null, distance, distanceOk]);
+
+    // A primeira visita ensina onde o cliente fica de verdade
+    if (roughPlace && lat != null && lng != null) {
+      await query(`UPDATE smartroute_pdvs SET lat=$2, lng=$3, geocode_precision='visita' WHERE id=$1`, [s.pdv_id, lat, lng]);
+    }
 
     if (photo) {
       await query(
@@ -316,7 +336,7 @@ router.get('/stops/:id/next', async (req, res) => {
     if (!c) return res.status(404).json({ error: 'not found' });
     const nxt = await query(
       `SELECT s.id, s.sequence, p.name AS pdv_name, p.address AS pdv_address,
-              p.lat AS pdv_lat, p.lng AS pdv_lng
+              p.city AS pdv_city, p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision
        FROM smartroute_route_stops s
        LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
        WHERE s.route_id=$1 AND s.status='pendente' AND s.sequence > $2
@@ -327,7 +347,7 @@ router.get('/stops/:id/next', async (req, res) => {
     res.json({
       done: false,
       stop: s,
-      link: buildNavLink({ lat: s.pdv_lat, lng: s.pdv_lng, preferred: settings.preferred_nav_app }),
+      link: stopNavLink(s, settings),
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -497,7 +517,7 @@ router.get('/stops/:id', async (req, res) => {
   try {
     const r = await query(
       `SELECT s.*, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city,
-              p.lat AS pdv_lat, p.lng AS pdv_lng, p.contact_name, p.contact_phone,
+              p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision, p.contact_name, p.contact_phone,
               o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes,
               r.code AS route_code, r.status AS route_status,
               r.pod_require_document AS route_pod_require_document
@@ -525,7 +545,7 @@ router.get('/stops/:id', async (req, res) => {
       occurrences: occ.rows,
       operation: settings,
       pod,
-      nav_link: buildNavLink({ lat: s.pdv_lat, lng: s.pdv_lng, preferred: settings.preferred_nav_app }),
+      nav_link: stopNavLink(s, settings),
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });

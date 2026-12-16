@@ -76,14 +76,6 @@ export function useSRShelfAnalysis() {
 }
 
 // ============ FASE 3 ============
-export function useSROptimizeAdvanced() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (routeId: string) => api(`/api/smartroute/ai/routes/${routeId}/optimize-advanced`, { method: 'POST', body: {} }),
-    onSuccess: (_, id) => { qc.invalidateQueries({ queryKey: ['sr-route', id] }); qc.invalidateQueries({ queryKey: ['sr-routes'] }); },
-  });
-}
-
 export function useSRAdvisorHistory() {
   return useQuery<any[]>({ queryKey: ['sr-advisor'], queryFn: () => api(`${BASE}/advisor/history`) });
 }

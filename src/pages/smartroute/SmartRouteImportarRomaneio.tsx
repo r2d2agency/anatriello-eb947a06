@@ -67,7 +67,7 @@ export default function SmartRouteImportarRomaneio() {
       const result = await parseMut.mutateAsync(file);
       setPreview(result);
       setStops(result.stops || []);
-      setPlannedDate(result.romaneio_date || new Date().toISOString().slice(0, 10));
+      setPlannedDate(result.route_date || "");
       setDriverId(result.matched_driver?.id || "");
       setVehicleId(result.matched_vehicle?.id || "");
       const def = depots.find((d: any) => d.is_default) || depots[0];
@@ -102,12 +102,15 @@ export default function SmartRouteImportarRomaneio() {
 
   const handleCommit = async () => {
     if (!stops.length) return;
+    if (!plannedDate) { toast.error("Informe a data da rota"); return; }
     try {
       const result = await commitMut.mutateAsync({
         romaneio_number: preview.romaneio_number,
         romaneio_date: plannedDate,
         driver_id: driverId || null,
         vehicle_id: vehicleId || null,
+        deliverer_name: preview.deliverer_name,
+        learn_driver: !preview.matched_driver,
         depot_id: depotId || null,
         force: forceReimport,
         stops: stops.map((s) => ({
@@ -127,7 +130,7 @@ export default function SmartRouteImportarRomaneio() {
         })),
       });
       toast.success(`Rota criada com ${result.stops_created} parada(s)!`);
-      navigate("/smartroute/rotas");
+      navigate(`/smartroute/rotas-do-dia?data=${plannedDate}`);
     } catch (e: any) {
       if (e?.response?.route_id) {
         toast.error("Este romaneio já foi importado. Marque para reimportar se realmente deseja duplicar.");
@@ -224,6 +227,11 @@ export default function SmartRouteImportarRomaneio() {
                 <div>
                   <Label className="text-xs">Data da rota</Label>
                   <Input type="date" value={plannedDate} onChange={(e) => setPlannedDate(e.target.value)} />
+                  {preview.romaneio_date && (
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      Romaneio de {preview.romaneio_date.split("-").reverse().join("/")}: a rota sai no dia seguinte.
+                    </p>
+                  )}
                 </div>
                 <div>
                   <Label className="text-xs flex items-center gap-1">
@@ -233,9 +241,14 @@ export default function SmartRouteImportarRomaneio() {
                   <Select value={driverId} onValueChange={setDriverId}>
                     <SelectTrigger><SelectValue placeholder="Selecionar..." /></SelectTrigger>
                     <SelectContent>
-                      {drivers.map((d: any) => <SelectItem key={d.id} value={d.id}>{d.full_name}</SelectItem>)}
+                      {drivers.filter((d: any) => d.active !== false).map((d: any) => <SelectItem key={d.id} value={d.id}>{d.full_name}</SelectItem>)}
                     </SelectContent>
                   </Select>
+                  <p className="text-[11px] text-muted-foreground mt-1">
+                    {preview.matched_driver
+                      ? `No romaneio: ${preview.deliverer_name}. Outra pessoa vai fazer a rota? É só trocar aqui.`
+                      : preview.deliverer_name ? `Escolha quem é ${preview.deliverer_name}. O sistema vai lembrar nas próximas.` : "O romaneio não traz o entregador."}
+                  </p>
                 </div>
                 <div>
                   <Label className="text-xs flex items-center gap-1">

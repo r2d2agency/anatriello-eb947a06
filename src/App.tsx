@@ -154,10 +154,9 @@ import PromoterAppHistory from "./pages/promoter-app/PromoterAppHistory";
 import SmartRouteDashboard from "./pages/smartroute/SmartRouteDashboard";
 import SmartRouteMapa from "./pages/smartroute/SmartRouteMapa";
 import SmartRouteRotas from "./pages/smartroute/SmartRouteRotas";
+import SmartRouteRotasDoDia from "./pages/smartroute/SmartRouteRotasDoDia";
 import SmartRouteImportarRomaneio from "./pages/smartroute/SmartRouteImportarRomaneio";
 import SmartRouteRotasMontadas from "./pages/smartroute/SmartRouteRotasMontadas";
-import SmartRouteRotaDoDia from "./pages/smartroute/SmartRouteRotaDoDia";
-import SmartRouteSimulador from "./pages/smartroute/SmartRouteSimulador";
 import SmartRoutePDVs from "./pages/smartroute/SmartRoutePDVs";
 import SmartRouteFrota from "./pages/smartroute/SmartRouteFrota";
 import SmartRouteMotoristas from "./pages/smartroute/SmartRouteMotoristas";
@@ -563,6 +562,7 @@ const App = () => (
             {/* SmartRoute AI - Admin */}
             <Route path="/smartroute" element={<ProtectedRoute><SmartRouteDashboard /></ProtectedRoute>} />
             <Route path="/smartroute/mapa" element={<ProtectedRoute><SmartRouteMapa /></ProtectedRoute>} />
+            <Route path="/smartroute/rotas-do-dia" element={<ProtectedRoute><SmartRouteRotasDoDia /></ProtectedRoute>} />
             <Route path="/smartroute/rotas" element={<ProtectedRoute><SmartRouteRotas /></ProtectedRoute>} />
             <Route path="/smartroute/importar-romaneio" element={<ProtectedRoute><SmartRouteImportarRomaneio /></ProtectedRoute>} />
             <Route path="/smartroute/rotas-montadas" element={<ProtectedRoute><SmartRouteRotasMontadas /></ProtectedRoute>} />

@@ -248,7 +248,7 @@ export default function AccessControlDashboard() {
       </Tabs>
 
       <div className="text-xs text-muted-foreground text-center pt-4">
-        <Link to="/admin/access-control" className="hover:underline">→ Voltar para Controle de Acesso</Link>
+        <Link to="/controle-acesso" className="hover:underline">→ Voltar para Controle de Acesso</Link>
       </div>
     </div>
   );

@@ -2,7 +2,6 @@
 // Endpoints:
 //   POST /api/smartroute/planner/auto-plan  → gera preview (não persiste)
 //   POST /api/smartroute/planner/commit     → persiste plano como rotas
-//   POST /api/smartroute/planner/routes/:id/reoptimize → re-otimiza mantendo paradas concluídas
 
 import express from 'express';
 import { query } from '../db.js';
@@ -11,6 +10,7 @@ import { logError } from '../logger.js';
 
 const router = express.Router();
 router.use(authenticate);
+router.use((req, _res, next) => { req.organizationId = req.user?.organization_id; next(); });
 
 // ---------- utils ----------
 const R_KM = 6371;
@@ -158,7 +158,7 @@ router.post('/auto-plan', async (req, res) => {
     const vs = await query(
       `SELECT id, plate, model, capacity_kg, capacity_m3, km_per_liter, fuel_price_per_liter
          FROM smartroute_vehicles
-        WHERE organization_id=$1 AND is_active=true
+        WHERE organization_id=$1 AND status='ativo'
           ${vehicle_ids?.length ? `AND id = ANY($2::uuid[])` : ''}
         ORDER BY capacity_kg DESC NULLS LAST`,
       vehicle_ids?.length ? [org, vehicle_ids] : [org]
@@ -167,7 +167,7 @@ router.post('/auto-plan', async (req, res) => {
 
     const drs = await query(
       `SELECT id, full_name FROM smartroute_drivers
-        WHERE organization_id=$1 AND is_active=true
+        WHERE organization_id=$1 AND active=true
           ${driver_ids?.length ? `AND id = ANY($2::uuid[])` : ''}`,
       driver_ids?.length ? [org, driver_ids] : [org]
     );
@@ -262,57 +262,6 @@ router.post('/commit', async (req, res) => {
     }
     res.json({ ok: true, created });
   } catch (e) { logError('planner.commit', e); res.status(500).json({ error: e.message }); }
-});
-
-// ---------- RE-OTIMIZAÇÃO em tempo real ----------
-// Mantém paradas concluídas fixas, re-sequencia apenas as pendentes considerando posição atual.
-router.post('/routes/:id/reoptimize', async (req, res) => {
-  try {
-    const org = req.organizationId;
-    const r = await query(`SELECT * FROM smartroute_routes WHERE id=$1 AND organization_id=$2`, [req.params.id, org]);
-    if (!r.rows[0]) return res.status(404).json({ error: 'Rota não encontrada' });
-    const route = r.rows[0];
-
-    const stops = await query(
-      `SELECT s.id, s.sequence, s.state, s.pdv_id, p.lat, p.lng, p.name AS pdv_name,
-              o.weight_kg, o.volume_m3, o.priority, o.time_window_start, o.time_window_end, o.service_time_min
-         FROM smartroute_route_stops s
-         LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id
-         LEFT JOIN smartroute_orders o ON o.id=s.order_id
-        WHERE s.route_id=$1 ORDER BY s.sequence`, [req.params.id]);
-
-    const done = stops.rows.filter((s) => ['DONE', 'DONE_CONF', 'FAILED'].includes(s.state));
-    const pending = stops.rows.filter((s) => !['DONE', 'DONE_CONF', 'FAILED'].includes(s.state) && s.lat != null && s.lng != null);
-    if (!pending.length) return res.json({ ok: true, message: 'Sem paradas pendentes para re-otimizar.', kept: done.length });
-
-    // ponto atual: última parada concluída ou depósito
-    const anchor = done.length
-      ? done[done.length - 1]
-      : { lat: route.depot_lat, lng: route.depot_lng };
-    if (anchor.lat == null) return res.status(400).json({ error: 'Sem ponto de partida (depósito ou parada concluída) para re-otimizar.' });
-
-    const now = new Date();
-    const startClock = now.getHours() * 60 + now.getMinutes();
-    const { seq, totalKm, warnings } = sequence(anchor, pending, startClock);
-
-    let sequenceCounter = done.length;
-    for (const s of seq) {
-      sequenceCounter++;
-      await query(`UPDATE smartroute_route_stops SET sequence=$2, eta_min=$3, updated_at=NOW() WHERE id=$1`,
-        [s.id, sequenceCounter, s.eta_min]);
-    }
-    const kmRounded = Math.round(totalKm * 10) / 10;
-    await query(`UPDATE smartroute_routes SET total_distance_km = COALESCE(total_distance_km,0) + 0, updated_at=NOW() WHERE id=$1`, [route.id]);
-
-    res.json({
-      ok: true,
-      kept_completed: done.length,
-      resequenced: seq.length,
-      remaining_km: kmRounded,
-      warnings,
-      reoptimized_from: done.length ? `parada #${done.length}` : 'depósito',
-    });
-  } catch (e) { logError('planner.reoptimize', e); res.status(500).json({ error: e.message }); }
 });
 
 export default router;

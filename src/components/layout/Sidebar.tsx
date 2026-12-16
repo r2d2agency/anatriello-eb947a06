@@ -103,14 +103,21 @@ interface NavSection {
   adminOnly?: boolean; // Entire section requires admin role
 }
 
-// Funções que já vieram no código mas ainda não foram liberadas: ficam fora do menu
-// para todo mundo. Para liberar, basta tirar o endereço desta lista.
+// Telas fora do menu para todo mundo. Para voltar a mostrar, basta tirar o endereço desta lista.
 const HIDDEN_MENU_HREFS = new Set([
+  // Vieram no código mas ainda não foram liberadas
   "/social-midia",
   "/comentarios",
   "/teleatendimento",
   "/integracoes-meta",
   "/meta-lead-ads",
+  // SmartRoute: a função já está em outra tela
+  "/smartroute/mapa", // Torre de Controle
+  "/smartroute/ia", // alertas na Torre de Controle; o resto é leitura de foto de prateleira
+  "/smartroute/gestor-ia", // Analisar com IA, em Rotas do Dia
+  "/smartroute/planejador", // Rotas do Dia
+  "/smartroute/rotas-montadas", // rotas fixas; hoje a rota nasce do romaneio
+  "/smartroute/integracoes", // envio de pedidos por outro sistema; hoje entra pelo romaneio
 ]);
 
 const getNavSections = (hasConnections: boolean): NavSection[] => [
@@ -214,16 +221,14 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
     icon: RouteIcon,
     items: [
       { name: "Dashboard", href: "/smartroute", icon: LayoutDashboard, pageKey: 'sr_dashboard' },
+      { name: "Importar Romaneio", href: "/smartroute/importar-romaneio", icon: FileUp, pageKey: 'sr_rotas' },
+      { name: "Rotas do Dia", href: "/smartroute/rotas-do-dia", icon: RouteIcon, pageKey: 'sr_rotas' },
+      { name: "Todas as Rotas", href: "/smartroute/rotas", icon: RouteIcon, pageKey: 'sr_rotas' },
       { name: "Mapa ao Vivo", href: "/smartroute/mapa", icon: Map, pageKey: 'sr_mapa' },
       { name: "Torre de Controle", href: "/smartroute/monitoramento", icon: Radio, pageKey: 'sr_mapa' },
       { name: "Ocorrências & SLA", href: "/smartroute/ocorrencias", icon: AlertTriangle, pageKey: 'sr_mapa' },
       { name: "Análise Pós-Rota", href: "/smartroute/pos-analise", icon: Sparkles, pageKey: 'sr_ia' },
-
       { name: "Rotas Montadas", href: "/smartroute/rotas-montadas", icon: RouteIcon, pageKey: 'sr_rotas' },
-      { name: "Rota do Dia", href: "/smartroute/rota-do-dia", icon: RouteIcon, pageKey: 'sr_rotas' },
-      { name: "Simulador", href: "/smartroute/simulador", icon: RouteIcon, pageKey: 'sr_rotas' },
-      { name: "Rotas (Legado)", href: "/smartroute/rotas", icon: RouteIcon, pageKey: 'sr_rotas' },
-      { name: "Importar Romaneio", href: "/smartroute/importar-romaneio", icon: FileUp, pageKey: 'sr_rotas' },
       { name: "Planejador IA", href: "/smartroute/planejador", icon: Sparkles, pageKey: 'sr_rotas' },
       { name: "PDVs / Clientes", href: "/smartroute/pdvs", icon: Store, pageKey: 'sr_pdvs' },
       { name: "Frota", href: "/smartroute/frota", icon: Truck, pageKey: 'sr_frota' },
@@ -231,6 +236,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Motoristas", href: "/smartroute/motoristas", icon: Users2, pageKey: 'sr_motoristas' },
       { name: "IA & Alertas", href: "/smartroute/ia", icon: Sparkles, pageKey: 'sr_ia' },
       { name: "Gestor IA", href: "/smartroute/gestor-ia", icon: Brain, pageKey: 'sr_gestor_ia' },
+      { name: "Instruções da IA", href: "/smartroute/prompts", icon: Brain, pageKey: 'sr_gestor_ia' },
       { name: "Integrações", href: "/smartroute/integracoes", icon: Sparkles, pageKey: 'sr_integracoes' },
       { name: "Relatórios & BI", href: "/smartroute/relatorios", icon: BarChart3, pageKey: 'sr_relatorios' },
       { name: "Configurações", href: "/smartroute/configuracoes", icon: Settings, pageKey: 'sr_configuracoes' },

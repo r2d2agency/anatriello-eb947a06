@@ -52,7 +52,12 @@ export default function EntregadorRota() {
 
 
   const reload = () => id && driverApi(`/api/smartroute/driver/routes/${id}`).then(setRoute).catch((e) => toast.error(e.message));
-  useEffect(() => { reload(); }, [id]);
+  // O supervisor pode mudar a ordem a qualquer momento
+  useEffect(() => {
+    reload();
+    const timer = setInterval(() => id && driverApi(`/api/smartroute/driver/routes/${id}`).then(setRoute).catch(() => {}), 60000);
+    return () => clearInterval(timer);
+  }, [id]);
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
@@ -60,8 +65,11 @@ export default function EntregadorRota() {
 
   const startRoute = async () => {
     const pos = await getPos();
-    await driverApi(`/api/smartroute/driver/routes/${id}/start`, { method: "POST", body: pos });
-    toast.success("Rota iniciada"); reload();
+    try {
+      await driverApi(`/api/smartroute/driver/routes/${id}/start`, { method: "POST", body: pos });
+      toast.success("Rota iniciada");
+    } catch (e: any) { toast.error(e.message); }
+    reload();
   };
 
   const finishRoute = async () => {
@@ -124,7 +132,10 @@ export default function EntregadorRota() {
       </div>
 
       <div className="p-4 space-y-3">
-        {route.status === "planejada" && (
+        {route.status === "planejada" && route.is_tomorrow && (
+          <div className="rounded-lg border bg-white p-3 text-sm text-center">Esta rota é de amanhã. A ordem ainda pode mudar.</div>
+        )}
+        {route.status === "planejada" && !route.is_tomorrow && (
           <Button onClick={startRoute} className="w-full h-12" size="lg"><Play className="w-4 h-4 mr-2" /> Iniciar rota</Button>
         )}
 
@@ -141,15 +152,15 @@ export default function EntregadorRota() {
                   <div className="font-semibold truncate">{s.pdv_name}</div>
                   <div className="text-xs text-muted-foreground truncate flex items-center gap-1"><MapPin className="w-3 h-3" />{s.pdv_address}</div>
                   {s.contact_phone && <div className="text-xs text-muted-foreground flex items-center gap-1 mt-1"><Phone className="w-3 h-3" />{s.contact_phone}</div>}
-                  <div className="mt-1 text-xs">Pedido <span className="font-mono">{s.order_number || "—"}</span> · {s.weight_kg || 0} kg</div>
+                  <div className="mt-1 text-xs">{s.eta_min != null && s.status === "pendente" && <b>Chegada prevista {String(Math.floor(s.eta_min / 60) % 24).padStart(2, "0")}:{String(s.eta_min % 60).padStart(2, "0")} · </b>}Pedido <span className="font-mono">{s.order_number || "—"}</span> · {s.weight_kg || 0} kg</div>
                 </div>
                 <Badge className={statusColor[s.status] || ""}>{s.status}</Badge>
               </div>
 
               {route.status === "em_andamento" && (
                 <div className="mt-3 grid grid-cols-2 gap-2">
-                  {s.pdv_lat && (
-                    <a href={`https://www.google.com/maps/dir/?api=1&destination=${s.pdv_lat},${s.pdv_lng}`} target="_blank" rel="noreferrer">
+                  {(s.pdv_lat || s.pdv_address) && (
+                    <a onClick={(e) => e.stopPropagation()} href={`https://www.google.com/maps/dir/?api=1&destination=${!s.pdv_lat || s.geocode_precision === "rua" ? encodeURIComponent([s.pdv_address, s.pdv_city].filter(Boolean).join(", ")) : `${s.pdv_lat},${s.pdv_lng}`}`} target="_blank" rel="noreferrer">
                       <Button variant="outline" size="sm" className="w-full"><Navigation className="w-4 h-4 mr-1" /> Rotas</Button>
                     </a>
                   )}

@@ -16,7 +16,10 @@ export default function EntregadorHome() {
 
   useEffect(() => {
     if (!driver) return;
-    driverApi<any[]>("/api/smartroute/driver/my-routes").then(setRoutes).catch(() => setRoutes([])).finally(() => setLoadingR(false));
+    const load = () => driverApi<any[]>("/api/smartroute/driver/my-routes").then(setRoutes).catch(() => {}).finally(() => setLoadingR(false));
+    load();
+    const id = setInterval(load, 60000);
+    return () => clearInterval(id);
   }, [driver]);
 
   // Send location every 60s
@@ -58,16 +61,16 @@ export default function EntregadorHome() {
           <CardContent className="p-4">
             <div className="flex items-center gap-2 mb-3">
               <RouteIcon className="w-4 h-4 text-blue-600" />
-              <h2 className="font-semibold">Minhas rotas de hoje</h2>
+              <h2 className="font-semibold">Minhas rotas</h2>
             </div>
             {loadingR && <p className="text-sm text-muted-foreground">Carregando…</p>}
-            {!loadingR && !routes.length && <p className="text-sm text-muted-foreground text-center py-6">Nenhuma rota atribuída hoje.</p>}
+            {!loadingR && !routes.length && <p className="text-sm text-muted-foreground text-center py-6">Nenhuma rota para hoje. A de amanhã aparece aqui depois das 20h.</p>}
             <div className="space-y-2">
               {routes.map((r) => (
                 <Link key={r.id} to={`/entregador/rota/${r.id}`} className="flex items-center gap-3 p-3 border rounded-lg hover:bg-slate-50">
                   <div className="w-10 h-10 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center"><MapPin className="w-5 h-5" /></div>
                   <div className="flex-1 min-w-0">
-                    <div className="font-medium truncate">{r.code}</div>
+                    <div className="font-medium truncate">{r.is_tomorrow ? "Amanhã" : "Hoje"} · {r.code}</div>
                     <div className="text-xs text-muted-foreground">{r.completed_stops}/{r.total_stops} paradas · {r.vehicle_plate || "sem veículo"}</div>
                   </div>
                   <Badge variant="outline">{r.status}</Badge>

@@ -247,6 +247,12 @@ function OperationTab() {
             onChange={(e) => setForm({ ...form, max_checkin_distance_m: +e.target.value })} />
         </div>
         <div>
+          <Label>Horário de saída das rotas</Label>
+          <Input type="time" value={(cur.route_start_time || "08:00").slice(0, 5)}
+            onChange={(e) => e.target.value && setForm({ ...form, route_start_time: e.target.value })} />
+          <p className="text-xs text-muted-foreground mt-1">Usado para calcular a que horas o motorista chega em cada cliente.</p>
+        </div>
+        <div>
           <Label>App de navegação preferido</Label>
           <Select value={cur.preferred_nav_app || "ask"} onValueChange={(v) => setForm({ ...form, preferred_nav_app: v })}>
             <SelectTrigger><SelectValue /></SelectTrigger>

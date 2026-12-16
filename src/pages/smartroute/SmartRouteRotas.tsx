@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Card, CardContent } from "@/components/ui/card";
@@ -10,56 +10,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Plus, Trash2, Route as RouteIcon, Wand2, Eye, Sparkles, FileText, PlayCircle, RefreshCw, Upload, ArrowUp, ArrowDown, PackagePlus, X, Map as MapIcon } from "lucide-react";
+import { Plus, Trash2, Route as RouteIcon, Wand2, Eye, FileText, PlayCircle, Upload, ArrowUp, ArrowDown, PackagePlus, X, Map as MapIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useSRRoutes, useSRSaveRoute, useSRDeleteRoute, useSRDrivers, useSRVehicles, useSROrders, useSROptimizeRoute, useSRRoute, useSRAddStops, useSRReorderStops, useSRRemoveStop, useSRRouteGeometry } from "@/hooks/use-smartroute";
-import { useSROptimizeAdvanced } from "@/hooks/use-smartroute-ai";
-import { useSRReoptimize } from "@/hooks/use-smartroute-planner";
 import { useSRDepots } from "@/hooks/use-smartroute-depots";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { PageAssistant, ASSISTANT_CONTENT } from "@/components/smartroute/PageAssistant";
-import L from "leaflet";
-import "leaflet/dist/leaflet.css";
-
-function RouteMapPreview({ points, legs }: { points: any[]; legs: number[][][] }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<L.Map | null>(null);
-
-  useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
-    const map = L.map(containerRef.current).setView([-23.55, -46.63], 12);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
-    mapRef.current = map;
-    return () => { map.remove(); mapRef.current = null; };
-  }, []);
-
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !points?.length) return;
-    const layer = L.layerGroup().addTo(map);
-    (legs || []).forEach((leg) => {
-      if (Array.isArray(leg) && leg.length) L.polyline(leg as [number, number][], { color: "#2563eb", weight: 4, opacity: 0.75 }).addTo(layer);
-    });
-    points.forEach((p: any) => {
-      const isDepot = !!p.is_depot;
-      const icon = L.divIcon({
-        className: "",
-        html: `<div style="background:${isDepot ? "#16a34a" : "#2563eb"};color:#fff;width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35)">${isDepot ? "CD" : p.sequence}</div>`,
-        iconSize: [26, 26], iconAnchor: [13, 13],
-      });
-      L.marker([p.lat, p.lng], { icon })
-        .bindTooltip(isDepot ? "Centro de Distribuição" : `#${p.sequence} · ${p.pdv_name || ""}`)
-        .addTo(layer);
-    });
-    const bounds = points.map((p: any) => [p.lat, p.lng] as [number, number]);
-    if (bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
-    return () => { layer.remove(); };
-  }, [points, legs]);
-
-  return <div ref={containerRef} className="h-80 w-full rounded border" />;
-}
-
+import { RouteMapPreview } from "@/components/smartroute/RouteMapPreview";
 
 const statusColor: Record<string, string> = { planejada: "bg-slate-200", em_andamento: "bg-blue-200", concluida: "bg-emerald-200", cancelada: "bg-red-200" };
 
@@ -72,8 +30,6 @@ export default function SmartRouteRotas() {
   const save = useSRSaveRoute();
   const del = useSRDeleteRoute();
   const optimize = useSROptimizeRoute();
-  const optimizeAdv = useSROptimizeAdvanced();
-  const reopt = useSRReoptimize();
   const { data: depots = [] } = useSRDepots();
 
   const [open, setOpen] = useState(false);
@@ -96,7 +52,10 @@ export default function SmartRouteRotas() {
     const target = index + dir;
     if (target < 0 || target >= arr.length) return;
     [arr[index], arr[target]] = [arr[target], arr[index]];
-    reorderStops.mutate({ routeId: viewRoute.id, stop_ids: arr.map((s: any) => s.id) });
+    reorderStops.mutate(
+      { routeId: viewRoute.id, stop_ids: arr.map((s: any) => s.id), moved_id: arr[target].id },
+      { onError: (e: any) => toast.error(e.message) },
+    );
   };
 
   const onSave = async () => {
@@ -151,8 +110,8 @@ export default function SmartRouteRotas() {
       <div className="space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Rotas</h1>
-            <p className="text-sm text-muted-foreground">Planejamento e execução de rotas de entrega.</p>
+            <h1 className="text-2xl font-bold flex items-center gap-2"><RouteIcon className="w-6 h-6" /> Todas as Rotas</h1>
+            <p className="text-sm text-muted-foreground">Consulta de qualquer data. Para trocar motorista e ordem, use Rotas do Dia.</p>
           </div>
           <div className="flex gap-2 items-end">
             <div>
@@ -190,9 +149,7 @@ export default function SmartRouteRotas() {
                   <TableCell><Badge className={statusColor[r.status] || ""}>{r.status}</Badge></TableCell>
                   <TableCell className="text-right space-x-1">
                     <Button size="icon" variant="ghost" onClick={() => setViewId(r.id)}><Eye className="w-4 h-4" /></Button>
-                    <Button size="icon" variant="ghost" title="Otimizar (rápido)" onClick={() => optimize.mutate(r.id, { onSuccess: () => toast.success("Sequência otimizada") })}><Wand2 className="w-4 h-4" /></Button>
-                    <Button size="icon" variant="ghost" title="Otimizar IA" onClick={() => optimizeAdv.mutate(r.id, { onSuccess: (d: any) => toast.success(`IA: ${d.sequenced} paradas · ${d.total_km}km${d.estimated_cost_brl ? ` · R$ ${d.estimated_cost_brl}` : ""}`, { description: d.warnings?.length ? d.warnings.join(" | ") : undefined }) })}><Sparkles className="w-4 h-4 text-primary" /></Button>
-                    <Button size="icon" variant="ghost" title="Re-otimizar em tempo real (mantém concluídas)" onClick={() => reopt.mutate(r.id, { onSuccess: (d: any) => toast.success(`Re-otimizada · ${d.resequenced} pendentes${d.warnings?.length ? ` · ${d.warnings.length} avisos` : ""}`, { description: `Mantidas ${d.kept_completed} concluídas` }) })}><RefreshCw className="w-4 h-4" /></Button>
+                    <Button size="icon" variant="ghost" title="Organizar a rota" onClick={() => optimize.mutate(r.id, { onSuccess: () => toast.success("Rota organizada"), onError: (e: any) => toast.error(e.message) })}><Wand2 className="w-4 h-4" /></Button>
                     <Button size="icon" variant="ghost" title="Romaneio PDF" onClick={() => romaneioPDF(r)}><FileText className="w-4 h-4" /></Button>
                     <Button size="icon" variant="ghost" title="Copiar links de rastreio" onClick={() => shareTrackingLinks(r)}>🔗</Button>
                     <Link to={`/smartroute/replay/${r.id}`}><Button size="icon" variant="ghost" title="Replay"><PlayCircle className="w-4 h-4" /></Button></Link>

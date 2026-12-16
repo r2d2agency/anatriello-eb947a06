@@ -162,8 +162,8 @@ export function useSRAddStops() {
 export function useSRReorderStops() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ routeId, stop_ids }: { routeId: string; stop_ids: string[] }) =>
-      api(`${BASE}/routes/${routeId}/stops/reorder`, { method: 'PUT', body: { stop_ids } }),
+    mutationFn: ({ routeId, stop_ids, moved_id }: { routeId: string; stop_ids: string[]; moved_id?: string }) =>
+      api(`${BASE}/routes/${routeId}/stops/reorder`, { method: 'PUT', body: { stop_ids, moved_id } }),
     onSuccess: (_, { routeId }) => qc.invalidateQueries({ queryKey: ['sr-route', routeId] }),
   });
 }
@@ -201,8 +201,8 @@ export function useSRParseRomaneio() {
 export function useSRCommitRomaneio() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: any) => api(`${BASE}/romaneio/commit`, { method: 'POST', body }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['sr-routes'] }); qc.invalidateQueries({ queryKey: ['sr-orders'] }); qc.invalidateQueries({ queryKey: ['sr-pdvs'] }); },
+    mutationFn: (body: any) => api<any>(`${BASE}/romaneio/commit`, { method: 'POST', body }),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['sr-routes'] }); qc.invalidateQueries({ queryKey: ['sr-orders'] }); qc.invalidateQueries({ queryKey: ['sr-pdvs'] }); qc.invalidateQueries({ queryKey: ['sr-day-board'] }); qc.invalidateQueries({ queryKey: ['sr-drivers'] }); },
   });
 }
 

@@ -54,6 +54,19 @@ export const PAGE_PERMISSIONS = [
   { key: 'rh_rastreamento', label: 'Rastreamento', section: 'RH', icon: 'Navigation' },
   { key: 'rh_logs', label: 'Logs & Erros', section: 'RH', icon: 'Code' },
   
+  // SmartRoute
+  { key: 'sr_dashboard', label: 'Dashboard e Documentação', section: 'SmartRoute AI', icon: 'LayoutDashboard' },
+  { key: 'sr_rotas', label: 'Importar Romaneio e Rotas', section: 'SmartRoute AI', icon: 'Route' },
+  { key: 'sr_mapa', label: 'Torre de Controle e Ocorrências', section: 'SmartRoute AI', icon: 'Radio' },
+  { key: 'sr_pdvs', label: 'PDVs / Clientes', section: 'SmartRoute AI', icon: 'Store' },
+  { key: 'sr_frota', label: 'Frota', section: 'SmartRoute AI', icon: 'Truck' },
+  { key: 'sr_cds', label: 'Centros de Distribuição', section: 'SmartRoute AI', icon: 'Store' },
+  { key: 'sr_motoristas', label: 'Motoristas', section: 'SmartRoute AI', icon: 'Users' },
+  { key: 'sr_ia', label: 'Análise Pós-Rota', section: 'SmartRoute AI', icon: 'Sparkles' },
+  { key: 'sr_gestor_ia', label: 'Instruções da IA', section: 'SmartRoute AI', icon: 'Brain' },
+  { key: 'sr_relatorios', label: 'Relatórios & BI', section: 'SmartRoute AI', icon: 'BarChart3' },
+  { key: 'sr_configuracoes', label: 'Configurações', section: 'SmartRoute AI', icon: 'Settings' },
+
   // Disparos
   { key: 'listas', label: 'Listas', section: 'Disparos', icon: 'Users' },
   { key: 'mensagens', label: 'Mensagens', section: 'Disparos', icon: 'MessageSquare' },
