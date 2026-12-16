@@ -5,6 +5,7 @@ import { authenticate } from '../middleware/auth.js';
 import { getUserConnections } from '../lib/user-connections.js';
 import * as wapiProvider from '../lib/wapi-provider.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
+import { isTestMode } from '../lib/test-mode.js';
 
 const router = Router();
 router.use(authenticate);
@@ -110,6 +111,38 @@ router.get('/', async (req, res) => {
   } catch (error) {
     console.error('List connections error:', error);
     res.status(500).json({ error: 'Erro ao listar conexões' });
+  }
+});
+
+// Modo de teste: quais conexões podem falar com o WhatsApp de verdade
+router.get('/modo-teste', async (req, res) => {
+  try {
+    if (!isTestMode) return res.json({ modo_teste: false, liberadas: [] });
+    const org = await getUserOrganization(req.userId);
+    const { rows } = await query('SELECT id FROM connections WHERE organization_id = $1 AND liberada_teste', [org?.organization_id || null]);
+    res.json({ modo_teste: true, pode_mudar: ['owner', 'admin'].includes(org?.role), liberadas: rows.map((r) => r.id) });
+  } catch (error) {
+    console.error('Test mode connections error:', error);
+    res.status(500).json({ error: 'Erro ao consultar o modo de teste' });
+  }
+});
+
+router.put('/:id/liberar-teste', async (req, res) => {
+  try {
+    if (!isTestMode) return res.status(400).json({ error: 'O modo de teste está desligado' });
+    const org = await getUserOrganization(req.userId);
+    if (!['owner', 'admin'].includes(org?.role)) return res.status(403).json({ error: 'Só o dono ou um administrador pode liberar conexões' });
+    if (typeof req.body?.liberada !== 'boolean') return res.status(400).json({ error: 'Informe se a conexão fica liberada' });
+    const { rows } = await query(
+      `UPDATE connections SET liberada_teste = $3 WHERE id = $1 AND organization_id = $2 AND provider = 'uazapi' RETURNING id, name, liberada_teste`,
+      [req.params.id, org.organization_id, req.body.liberada]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Conexão UAZAPI não encontrada' });
+    console.log(`🧪 [MODO TESTE] conexão "${rows[0].name}" ${rows[0].liberada_teste ? 'LIBERADA para envio real' : 'bloqueada'}`);
+    res.json(rows[0]);
+  } catch (error) {
+    console.error('Release connection error:', error);
+    res.status(500).json({ error: 'Erro ao mudar a conexão' });
   }
 });
 

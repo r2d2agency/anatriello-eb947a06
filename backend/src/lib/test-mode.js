@@ -4,12 +4,21 @@
 // Com ele ligado, o processo só abre conexão com o próprio servidor e com o banco da
 // DATABASE_URL; WhatsApp, Meta, e-mail, cobrança, push e IA são recusados na origem.
 // Os agendadores (campanhas, cobranças, lembretes...) também não são iniciados, em index.js.
+// Exceção: conexões da UAZAPI liberadas uma a uma na tela Conexões (connections.liberada_teste).
 //
 // Precisa ser importado logo depois do dotenv, antes de qualquer módulo que use a rede.
 import net from 'net';
 
 const flag = String(process.env.MODO_TESTE || '').trim().toLowerCase();
 export const isTestMode = ['true', '1', 'sim', 'on', 'yes'].includes(flag);
+
+// Servidores da UAZAPI que uma conexão liberada para teste já pode usar (ver uazapi-provider.js,
+// que confere o token da conexão em cada chamada). Vazio enquanto nenhuma conexão for liberada.
+const releasedHosts = new Set();
+export function releaseHostInTestMode(url) {
+  const u = new URL(url);
+  releasedHosts.add(`${u.hostname}:${u.port || (u.protocol === 'http:' ? 80 : 443)}`.toLowerCase());
+}
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
@@ -33,7 +42,9 @@ if (isTestMode) {
     const host = String(options.host || 'localhost').toLowerCase();
     const isDatabase = db && host === db.host && Number(options.port) === db.port;
 
-    if (LOOPBACK.has(host) || isDatabase) return originalConnect.apply(this, args);
+    const isReleased = releasedHosts.has(`${host}:${options.port}`);
+
+    if (LOOPBACK.has(host) || isDatabase || isReleased) return originalConnect.apply(this, args);
 
     if (!alreadyLogged.has(host)) {
       alreadyLogged.add(host);

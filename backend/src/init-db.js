@@ -260,6 +260,8 @@ DO $$ BEGIN
     -- UAZAPI columns
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS uazapi_url TEXT;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS uazapi_token TEXT;
+    -- Com MODO_TESTE ligado, só as conexões marcadas falam com o WhatsApp
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS liberada_teste BOOLEAN NOT NULL DEFAULT false;
     -- Business hours automation
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS out_of_office_message_enabled BOOLEAN DEFAULT false;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS out_of_office_message TEXT;

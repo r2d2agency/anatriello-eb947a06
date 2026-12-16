@@ -9,6 +9,8 @@
 
 import { logError, logInfo, logWarn } from '../logger.js';
 import { fetchWithRetry } from './retry-fetch.js';
+import { query } from '../db.js';
+import { isTestMode, releaseHostInTestMode } from './test-mode.js';
 
 const DEFAULT_TIMEOUT = 15000;
 
@@ -71,6 +73,18 @@ function normalizeBaseUrl(url) {
   return s;
 }
 
+// No modo de teste só fala com a UAZAPI a conexão liberada na tela Conexões. Consulta o banco em toda
+// chamada, para o botão de desligar valer na hora.
+async function blockedByTestMode(baseUrl, token) {
+  if (!isTestMode) return false;
+  const { rows } = token
+    ? await query("SELECT uazapi_url FROM connections WHERE uazapi_token = $1 AND provider = 'uazapi' AND liberada_teste", [token])
+    : { rows: [] };
+  if (!rows.some((c) => normalizeBaseUrl(c.uazapi_url) === baseUrl)) return true;
+  releaseHostInTestMode(baseUrl);
+  return false;
+}
+
 function buildHeaders({ token, admintoken } = {}) {
   const h = { 'Content-Type': 'application/json' };
   if (token) h.token = token;
@@ -87,6 +101,10 @@ async function uazapiFetch(baseUrl, path, { method = 'GET', body, token, adminto
       data: { error: 'URL da UAZAPI não configurada para esta conexão. Acesse Conexões e preencha a URL e o Token da instância UAZAPI.' },
       error: 'UAZAPI base URL ausente',
     };
+  }
+  if (await blockedByTestMode(normalizedBase, token)) {
+    const error = 'Modo de teste: esta conexão não está liberada para enviar. Libere em Conexões.';
+    return { ok: false, status: 0, data: { error }, error };
   }
   const url = `${normalizedBase}${path}`;
   const opts = {
@@ -475,6 +493,7 @@ function normalizePhone(phone) {
  */
 export async function downloadMedia(baseUrl, token, messageId, { asBase64 = false } = {}) {
   const base = normalizeBaseUrl(baseUrl);
+  if (await blockedByTestMode(base, token)) return { success: false, error: 'Modo de teste: conexão não liberada' };
   const headers = buildHeaders({ token });
 
   // 1) POST /message/download { id }

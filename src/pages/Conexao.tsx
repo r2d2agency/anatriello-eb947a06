@@ -54,6 +54,12 @@ interface PlanLimits {
   plan_name: string;
 }
 
+interface ModoTeste {
+  modo_teste: boolean;
+  pode_mudar?: boolean;
+  liberadas: string[];
+}
+
 interface LiveConnectionStatus {
   status: string;
   phoneNumber?: string;
@@ -72,6 +78,8 @@ const Conexao = () => {
   const navigate = useNavigate();
   const { user, isLoading: authLoading } = useAuth();
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [modoTeste, setModoTeste] = useState<ModoTeste | null>(null);
+  const [confirmarLiberacao, setConfirmarLiberacao] = useState<Connection | null>(null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -214,7 +222,27 @@ const Conexao = () => {
 
     loadConnections();
     loadPlanLimits();
+    loadModoTeste();
   }, [authLoading, user?.id, user?.organization_id, filteredConnections]);
+
+  // Modo de teste: só as conexões liberadas falam com o WhatsApp de verdade
+  const loadModoTeste = async () => {
+    try {
+      setModoTeste(await api<ModoTeste>('/api/connections/modo-teste'));
+    } catch (error) {
+      console.error('Error loading test mode:', error);
+    }
+  };
+
+  const mudarLiberacao = async (connection: Connection, liberada: boolean) => {
+    try {
+      await api(`/api/connections/${connection.id}/liberar-teste`, { method: 'PUT', body: { liberada } });
+      toast.success(liberada ? `${connection.name}: envio real ativado` : `${connection.name}: envio bloqueado`);
+    } catch (error: any) {
+      toast.error(error.message || 'Erro ao mudar a conexão');
+    }
+    await loadModoTeste();
+  };
 
   const loadConnections = async () => {
     setLoading(true);
@@ -1373,6 +1401,23 @@ const handleGetQRCode = async (connection: Connection) => {
           </Card>
         ) : (
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            <AlertDialog open={!!confirmarLiberacao} onOpenChange={(open) => !open && setConfirmarLiberacao(null)}>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Ativar envio real de {confirmarLiberacao?.name}?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    As mensagens enviadas por esta conexão vão chegar aos contatos de verdade, inclusive respostas
+                    automáticas e fluxos. Teste só com números seus. As outras conexões continuam bloqueadas.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => confirmarLiberacao && mudarLiberacao(confirmarLiberacao, true)}>
+                    Ativar envio real
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
             {connections.map((connection) => (
               <Card key={connection.id} className="animate-fade-in shadow-card overflow-hidden">
                 <CardHeader className="pb-3">
@@ -1427,6 +1472,26 @@ const handleGetQRCode = async (connection: Connection) => {
                       </code>
                     </div>
                   </div>
+
+                  {modoTeste?.modo_teste && isUazapiConnection(connection) && (
+                    <div className={`flex items-center justify-between gap-3 rounded-lg border p-3 ${modoTeste.liberadas.includes(connection.id) ? 'border-destructive bg-destructive/10' : 'bg-muted/30'}`}>
+                      <div className="flex items-center gap-2">
+                        <Send className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        <div>
+                          <p className="text-sm font-medium">Envio real no modo teste</p>
+                          <p className="text-xs text-muted-foreground">
+                            {modoTeste.liberadas.includes(connection.id) ? 'Ativo: mensagens chegam aos contatos' : 'Desativado: nada é enviado'}
+                          </p>
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={`Envio real de ${connection.name}`}
+                        checked={modoTeste.liberadas.includes(connection.id)}
+                        disabled={!modoTeste.pode_mudar}
+                        onCheckedChange={(checked) => (checked ? setConfirmarLiberacao(connection) : mudarLiberacao(connection, false))}
+                      />
+                    </div>
+                  )}
 
                   {/* Groups Toggle - not for Meta */}
                   {connection.provider !== 'meta' && (
