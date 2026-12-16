@@ -8,7 +8,8 @@
 //
 // RH, ponto, SmartRoute, financeiro e tudo que não está em TABELAS ficam como estão: no fim o programa
 // confere a quantidade de linhas das outras tabelas e, se alguma mudou sem previsão, desfaz tudo.
-// Arquivos (/uploads) não são copiados aqui: as mensagens continuam com o endereço de origem.
+// Arquivos (/uploads) são trazidos depois por scripts/copiar-arquivos.mjs.
+// Campanhas, agendamentos, fluxos e automações em andamento chegam parados: nada é enviado sozinho.
 // Só vêm conexões da UAZAPI, com as conversas delas. Outros provedores e páginas do Facebook/Instagram
 // ficam de fora e aparecem nos avisos (o Gleego cria uma conexão para cada página que a conta administra).
 import pg from 'pg';
@@ -93,13 +94,14 @@ const SO_PARTICIPANTES = /(_members|_permissions)$|^(chatbot_agents|connection_l
 // Fora da cópia, mas só existem presas a uma conexão, agente ou tarefa que está sendo substituída
 const PODE_PERDER = new Set(['global_agent_activations', 'meta_message_templates', 'google_calendar_events',
   'appbarber_agent_commercial_config', 'appbarber_services', 'appbarber_professionals', 'appbarber_payment_types']);
-// O que voltaria a ser enviado quando o modo teste for desligado
+// O que seria enviado sozinho quando o modo teste for desligado: [o que está por executar, como fica, aviso].
+// Chega parado, porque o Gleego pode já ter enviado ou recebido a resposta depois do backup.
 const PENDENTES = {
-  scheduled_messages: "status = 'pending'",
-  campaigns: "status::text IN ('running', 'pending', 'scheduled', 'active')",
-  nurturing_enrollments: "status = 'active'",
-  flow_sessions: 'is_active = true',
-  crm_deal_automations: "status IN ('pending', 'waiting', 'scheduled')",
+  scheduled_messages: ["status IN ('pending', 'processing')", "status = 'cancelled'", 'mensagem(ns) agendada(s) chegaram canceladas. Agende de novo as que ainda valem.'],
+  campaigns: ["status::text IN ('running', 'pending', 'scheduled', 'active')", "status = 'paused'", 'campanha(s) por enviar chegaram pausadas. Retome pela tela só as que ainda valem.'],
+  nurturing_enrollments: ["status = 'active'", "status = 'paused', pause_reason = 'migracao', paused_at = now()", 'sequência(s) de nutrição chegaram pausadas.'],
+  flow_sessions: ['is_active = true', 'is_active = false, ended_at = now(), wait_reply_expires_at = NULL, resume_at = NULL', 'fluxo(s) em andamento chegaram encerrados. O contato não recebe a continuação.'],
+  crm_deal_automations: ["status IN ('pending', 'processing', 'flow_sent', 'waiting', 'scheduled')", "status = 'cancelled'", 'automação(ões) de negócio em andamento chegaram canceladas.'],
 };
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
@@ -375,6 +377,12 @@ async function copiar(ctx) {
     if (r !== copiadas[t]) throw new Parar(`${t}: eram esperadas ${n(copiadas[t])} linhas e há ${n(r)}.`);
   }
 
+  for (const [t, [porExecutar, parado, texto]] of Object.entries(PENDENTES)) {
+    if (!copiadas[t]) continue;
+    const r = await destino.query(`UPDATE ${q(t)} SET ${parado} WHERE (${porExecutar}) AND ${aqui(t)}`);
+    if (r.rowCount) avisar(`${n(r.rowCount)} ${texto}`);
+  }
+
   // 3. Ligações e conferência
   const removidas = await acertarLigacoes(destino, ligacoes.filter((k) => REGRA.has(k.t) || REGRA.has(k.rt)), reserva);
   const depois = await contarTodas(destino, outras);
@@ -396,10 +404,10 @@ async function copiar(ctx) {
       for (const x of rows) avisar(`${t}.${c.c}: ${n(x.c)} linha(s) apontam para itens antigos de ${x.tabela}, que saíram.`);
     }
   }
-  return { apagadas, copiadas, finais, pessoas, aqui };
+  return { apagadas, copiadas, finais, pessoas };
 }
 
-async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas, finais, pessoas, aqui }) {
+async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas, finais, pessoas }) {
   console.log(`${'Tabela'.padEnd(32)}${'saiu'.padStart(10)}${'entrou'.padStart(12)}`);
   for (const [t] of TABELAS) {
     const sai = apagadas[t] || 0;
@@ -424,11 +432,6 @@ async function relatar({ origem, destino, orgO, orgD, eO }, { apagadas, copiadas
     AND NOT EXISTS (SELECT 1 FROM access_group_members g WHERE g.user_id = u.id) ORDER BY 1`, [pessoas.idsMembros])).rows;
   if (semConexao.length) {
     avisar(`Não vão ver conversas até alguém marcar a conexão no cadastro (regra deste sistema): ${semConexao.map((u) => u.email).join(', ')}.`);
-  }
-  for (const [t, condicao] of Object.entries(PENDENTES)) {
-    if (!copiadas[t]) continue;
-    const c = await contar(destino, `${q(t)} WHERE (${condicao}) AND ${aqui(t)}`);
-    if (c) avisar(`${t}: ${n(c)} item(ns) ainda por executar. Revise antes de desligar o modo teste.`);
   }
   const deFora = [];
   for (const t of Object.keys(eO).filter((x) => !REGRA.has(x) && eO[x].organization_id?.tipo === 'uuid' && x !== 'organization_members')) {
