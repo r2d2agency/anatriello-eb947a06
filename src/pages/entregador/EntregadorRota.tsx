@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ArrowLeft, MapPin, Phone, Play, Flag, Clock, ChevronRight, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
+import { useDriverAuth, useDriverSync, driverApi } from "@/contexts/DriverAuthContext";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
-import { getPos, isStopDone, ROUTE_STATUS, STOP_STATUS, windowText } from "@/lib/driver-utils";
+import { getPos, isStopDone, ROUTE_STATUS, stopStatus, windowText } from "@/lib/driver-utils";
 
 const hm = (min: number) => `${String(Math.floor(min / 60) % 24).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 
@@ -18,6 +18,7 @@ export default function EntregadorRota() {
   const [route, setRoute] = useState<any>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const { version } = useDriverSync();
 
   const reload = () => driverApi(`/api/smartroute/driver/routes/${id}`)
     .then((r) => { setRoute(r); setError(""); })
@@ -27,7 +28,7 @@ export default function EntregadorRota() {
     reload();
     const timer = setInterval(reload, 60000);
     return () => clearInterval(timer);
-  }, [id]);
+  }, [id, version]);
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
@@ -88,7 +89,7 @@ export default function EntregadorRota() {
         )}
 
         {stops.map((s) => {
-          const st = STOP_STATUS[s.status] || { label: s.status, color: "" };
+          const st = stopStatus(s);
           const win = windowText(s);
           return (
             <Card key={s.id} className={s.id === nextId ? "border-blue-500 border-2" : isStopDone(s.status) ? "opacity-70" : ""}>
@@ -101,6 +102,7 @@ export default function EntregadorRota() {
                     {win && <div className="text-xs font-medium text-amber-700 flex items-center gap-1 mt-1"><Clock className="w-3 h-3" />{win}</div>}
                     {s.eta_min != null && s.status === "pendente" && <div className="mt-1 text-xs font-bold">Chegada prevista {hm(s.eta_min)}</div>}
                     {s.order_number && <div className="mt-1 text-xs text-muted-foreground">Pedido {s.order_number}</div>}
+                    {s.is_redelivery && <div className="mt-1 text-xs font-medium text-blue-700">Reentrega</div>}
                   </div>
                   <Badge className={`shrink-0 ${st.color}`}>{st.label}</Badge>
                 </div>

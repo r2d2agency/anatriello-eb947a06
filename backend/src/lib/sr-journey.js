@@ -143,14 +143,14 @@ export async function computeCheckoutBlockers(stopId, organizationId) {
   return blockers;
 }
 
-export async function logEvent({ organizationId, driverId, routeId, stopId, eventType, payload, lat, lng }) {
+export async function logEvent({ organizationId, driverId, routeId, stopId, eventType, payload, lat, lng, at }) {
   try {
     await query(
       `INSERT INTO smartroute_journey_events
-         (organization_id, driver_id, route_id, stop_id, event_type, payload, lat, lng)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+         (organization_id, driver_id, route_id, stop_id, event_type, payload, lat, lng, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,COALESCE($9,NOW()))`,
       [organizationId, driverId || null, routeId || null, stopId || null, eventType,
-        JSON.stringify(payload || {}), lat ?? null, lng ?? null]
+        JSON.stringify(payload || {}), lat ?? null, lng ?? null, at || null]
     );
   } catch { /* silent */ }
 }

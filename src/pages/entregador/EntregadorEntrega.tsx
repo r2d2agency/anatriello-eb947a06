@@ -21,7 +21,8 @@ import {
 } from "@/hooks/use-smartroute-journey";
 import { ChecklistRunner } from "@/components/entregador/ChecklistRunner";
 import { OccurrenceDialog, NotDeliveredDialog } from "@/components/entregador/StopProblemDialogs";
-import { getPos, isStopDone, pickPhoto, STOP_STATUS, windowText } from "@/lib/driver-utils";
+import { PartialDelivery, itemName, itemQty, type OrderItem } from "@/components/entregador/PartialDelivery";
+import { getPos, isStopDone, pickPhoto, stopStatus, windowText } from "@/lib/driver-utils";
 
 // Troca a chave quando muda a entrega: nome, assinatura e documento não passam de um cliente para outro
 export default function EntregadorEntrega() {
@@ -34,7 +35,7 @@ function Entrega({ id }: { id: string }) {
   const nav = useNavigate();
   const { data: stop, error } = useStopDetail(id);
   const checklist = useStopChecklist(id);
-  const nextStop = useNextStop(id);
+  const nextStop = useNextStop(id, stop?.route_id);
   const doNavigate = useStopNavigate(id);
   const doCheckin = useStopCheckin(id);
   const doMedia = useStopMedia(id);
@@ -49,6 +50,8 @@ function Entrega({ id }: { id: string }) {
   const [receiver, setReceiver] = useState("");
   const [receiverDoc, setReceiverDoc] = useState("");
   const [notes, setNotes] = useState("");
+  const [short, setShort] = useState<number[] | null>(null); // quantidade entregue de cada produto; null = tudo
+  const [shortReason, setShortReason] = useState("");
   const [nextDialogOpen, setNextDialogOpen] = useState(false);
   const sigRef = useRef<SignatureCanvas>(null);
 
@@ -58,14 +61,14 @@ function Entrega({ id }: { id: string }) {
   const hasChecklist = !!checklist.data?.ask_freezer || !!checklist.data?.items?.length;
   const checklistPending = !!checklist.data?.ask_freezer || !!checklist.data?.items?.some((i: any) => i.required && !i.response);
 
-  // Abre sozinho o próximo passo que falta
+  // Abre sozinho o próximo passo que falta. Do checklist só sai no toque: a pessoa ainda confere lote e validade
   const step = !stop || !checklist.data ? null
     : !stop.checkin_at ? "navigate"
     : checklistPending ? "checklist"
     : settings.require_invoice_photo && !has("invoice") ? "proof"
     : settings.require_signature && !has("signature") ? "sign"
     : "finish";
-  useEffect(() => { if (step) setTab(step); }, [step]);
+  useEffect(() => { if (step) setTab((now) => (now === "checklist" && hasChecklist && step !== "navigate" ? now : step)); }, [step]);
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
@@ -81,8 +84,9 @@ function Entrega({ id }: { id: string }) {
   const docLabel = docType === "other" ? "Documento" : docType.toUpperCase();
   const existingDoc = stop.receiver_document as string | null;
   const done = isStopDone(stop.status);
-  const status = STOP_STATUS[stop.status] || { label: stop.status, color: "" };
-  const items = (Array.isArray(stop.items) ? stop.items : []) as Array<any>;
+  const status = stopStatus(stop);
+  const items = (Array.isArray(stop.items) ? stop.items : []) as OrderItem[];
+  const partial = !!short && short.some((q, i) => q < itemQty(items[i]));
   const win = windowText(stop);
 
   const formatDoc = (v: string) => {
@@ -144,25 +148,31 @@ function Entrega({ id }: { id: string }) {
       setTab("sign");
       throw new Error(`Preencha o ${docLabel} de quem recebeu`);
     }
+    if (partial && short!.every((q) => q === 0)) throw new Error("Nada foi entregue? Use o botão Não entregue.");
+    if (partial && !shortReason) throw new Error("Escolha por que faltou");
+    if (partial && shortReason === "Outro motivo" && !notes.trim()) throw new Error("Escreva na observação por que faltou");
+    let sent: any;
     try {
-      await doCheckout.mutateAsync({
+      sent = await doCheckout.mutateAsync({
         ...(await getPos()),
         receiver_name: receiver.trim() || undefined,
         notes: notes.trim() || undefined,
         receiver_document: receiverDoc.trim() || undefined,
         receiver_document_type: receiverDoc.trim() ? docType : undefined,
+        ...(partial ? { delivered_items: short!, partial_reason: shortReason === "Outro motivo" ? notes.trim() : shortReason } : {}),
       });
     } catch (e: any) {
       const blockers: string[] = e?.data?.blockers || [];
       throw blockers.length ? new Error(`Ainda falta: ${blockers.join(" · ")}`) : e;
     }
-    toast.success("Entrega concluída");
+    toast.success(sent?.queued ? "Entrega guardada no celular" : partial ? "Entrega parcial registrada" : "Entrega concluída");
     await goOn();
   });
 
   const downloadReceipt = () => run(async () => {
     const token = localStorage.getItem("smartroute_driver_token");
-    const r = await fetch(`/api/smartroute/driver/stops/${id}/receipt.pdf`, { headers: { Authorization: `Bearer ${token}` } });
+    const r = await fetch(`/api/smartroute/driver/stops/${id}/receipt.pdf`, { headers: { Authorization: `Bearer ${token}` } })
+      .catch(() => { throw new Error("O comprovante precisa de internet. Baixe quando o sinal voltar."); });
     if (!r.ok) throw new Error("Não consegui gerar o comprovante");
     const url = URL.createObjectURL(await r.blob());
     const a = document.createElement("a");
@@ -174,7 +184,7 @@ function Entrega({ id }: { id: string }) {
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   });
 
-  const photos = media.filter((m) => m.kind !== "signature");
+  const photos = media.filter((m) => m.kind !== "signature" && m.url);
   const photoGrid = photos.length > 0 && (
     <div className="grid grid-cols-3 gap-2">
       {photos.map((m) => <img key={m.id} src={m.url} alt={m.kind === "invoice" ? "Nota fiscal" : m.kind === "facade" ? "Fachada" : "Foto"} className="w-full h-20 object-cover rounded border" />)}
@@ -213,6 +223,7 @@ function Entrega({ id }: { id: string }) {
             )}
             {win && <div className="flex gap-2 text-amber-700 font-medium"><Clock className="w-4 h-4 mt-0.5 shrink-0" />{win}</div>}
             {stop.pdv_notes && <div className="flex gap-2"><Info className="w-4 h-4 mt-0.5 shrink-0 text-blue-600" />{stop.pdv_notes}</div>}
+            {stop.is_redelivery && <div className="text-blue-700 font-medium">Reentrega: confira o que faltou da outra vez.</div>}
             {items.length > 0 && (
               <div className="border-t pt-2">
                 <button type="button" className="flex items-center gap-2 font-medium py-1 w-full text-left" onClick={() => setShowItems(!showItems)} aria-expanded={showItems}>
@@ -223,8 +234,8 @@ function Entrega({ id }: { id: string }) {
                   <ul className="divide-y">
                     {items.map((it, i) => (
                       <li key={i} className="flex gap-3 py-2 text-xs">
-                        <b className="w-12 shrink-0 text-right">{it.qty ?? it.quantity ?? 1} {it.unit || ""}</b>
-                        <span>{it.description || it.name || it.product || "Produto"}</span>
+                        <b className="w-12 shrink-0 text-right">{itemQty(it)} {it.unit || ""}</b>
+                        <span>{itemName(it)}</span>
                       </li>
                     ))}
                   </ul>
@@ -241,6 +252,7 @@ function Entrega({ id }: { id: string }) {
                 {stop.status === "concluida" ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <XCircle className="w-5 h-5 text-red-600" />}
                 {status.label}{stop.checkout_at && ` às ${new Date(stop.checkout_at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`}
               </div>
+              {stop.partial && <div className="text-amber-800">Faltou parte do pedido: {stop.partial_reason}. O supervisor decide a reentrega.</div>}
               {stop.receiver_name && <div>Recebido por {stop.receiver_name}</div>}
               {stop.notes && <div className="text-muted-foreground">{stop.notes}</div>}
               {photoGrid}
@@ -285,7 +297,10 @@ function Entrega({ id }: { id: string }) {
                 </Card>
               </TabsContent>
 
-              {hasChecklist && <TabsContent value="checklist"><ChecklistRunner stopId={id} /></TabsContent>}
+              {hasChecklist && <TabsContent value="checklist" className="space-y-3">
+                <ChecklistRunner stopId={id} />
+                {!checklistPending && <Button className="w-full h-12" onClick={() => step && setTab(step)}>Checklist pronto · Continuar</Button>}
+              </TabsContent>}
 
               <TabsContent value="proof">
                 <Card>
@@ -351,9 +366,12 @@ function Entrega({ id }: { id: string }) {
                       {settings.require_signature && <Requisito ok={has("signature")} label="Assinatura" />}
                       {pod.required && <Requisito ok={!!existingDoc || !!receiverDoc.trim()} label={`${docLabel} de quem recebeu`} />}
                     </ul>
+                    {items.length > 0 && (short
+                      ? <PartialDelivery items={items} qty={short} onQty={setShort} reason={shortReason} onReason={setShortReason} onCancel={() => { setShort(null); setShortReason(""); }} />
+                      : <Button variant="outline" className="w-full h-11" onClick={() => setShort(items.map(itemQty))}><Package className="w-4 h-4 mr-2" /> Faltou produto</Button>)}
                     <Textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Observação (opcional)" />
                     <Button className="w-full h-12" size="lg" onClick={handleCheckout} disabled={busy || step !== "finish"}>
-                      {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <CheckCircle2 className="w-4 h-4 mr-2" />} Concluir entrega
+                      {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <CheckCircle2 className="w-4 h-4 mr-2" />} {partial ? "Concluir entrega parcial" : "Concluir entrega"}
                     </Button>
                   </CardContent>
                 </Card>

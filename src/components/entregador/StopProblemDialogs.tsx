@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { useOccurrenceCatalog, useStopFail, useStopMedia, useStopOccurrence } from "@/hooks/use-smartroute-journey";
+import { useOccurrenceCatalog, useStopFail, useStopOccurrence } from "@/hooks/use-smartroute-journey";
 import { getPos, pickPhoto } from "@/lib/driver-utils";
 
 const FAIL_REASONS = [
@@ -34,7 +34,6 @@ function PhotoField({ photo, onChange, required }: { photo: string | null; onCha
 
 export function OccurrenceDialog({ stopId, open, onOpenChange }: { stopId: string; open: boolean; onOpenChange: (o: boolean) => void }) {
   const { data: types = [] } = useOccurrenceCatalog(open);
-  const media = useStopMedia(stopId);
   const save = useStopOccurrence(stopId);
   const [type, setType] = useState("");
   const [description, setDescription] = useState("");
@@ -48,9 +47,7 @@ export function OccurrenceDialog({ stopId, open, onOpenChange }: { stopId: strin
     if (cat?.require_photo && !photo) return toast.error("Tire uma foto");
     setBusy(true);
     try {
-      const pos = await getPos();
-      const m = photo ? await media.mutateAsync({ kind: "photo", url: photo, ...pos }) : null;
-      await save.mutateAsync({ type, description: description.trim() || undefined, media_ids: m ? [m.id] : [], ...pos });
+      await save.mutateAsync({ type, description: description.trim() || undefined, photo: photo || undefined, ...(await getPos()) });
       toast.success("Ocorrência enviada ao supervisor");
       setType(""); setDescription(""); setPhoto(null); onOpenChange(false);
     } catch (e: any) { toast.error(e.message); }
@@ -105,7 +102,7 @@ export function NotDeliveredDialog({ stopId, open, onOpenChange, onDone }: { sto
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader><DialogTitle>Não foi entregue</DialogTitle></DialogHeader>
         <div className="space-y-3">
-          <p className="text-sm text-muted-foreground">Encerra esta parada e avisa o supervisor. Não dá para desfazer pelo celular.</p>
+          <p className="text-sm text-muted-foreground">Use quando nada foi entregue. O supervisor decide se reentrega ou devolve. Não dá para desfazer pelo celular.</p>
           <Select value={idx} onValueChange={setIdx}>
             <SelectTrigger className="h-11"><SelectValue placeholder="Por quê?" /></SelectTrigger>
             <SelectContent>{FAIL_REASONS.map((r, i) => <SelectItem key={r.label} value={String(i)}>{r.label}</SelectItem>)}</SelectContent>

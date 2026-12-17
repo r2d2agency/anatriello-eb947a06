@@ -70,6 +70,12 @@ export async function generatePodReceiptPDF(stopId) {
     draw(`${Number(s.checkout_lat).toFixed(5)}, ${Number(s.checkout_lng).toFixed(5)}`, 120, y); y -= 14;
   }
   if (s.notes) { draw('Observações:', 40, y, { bold: true }); draw(String(s.notes).slice(0, 80), 120, y); y -= 14; }
+  if (s.partial) {
+    const short = (s.delivered_items || []).filter((l) => l.delivered < l.qty);
+    draw('ENTREGA PARCIAL', 40, y, { bold: true }); draw(String(s.partial_reason || '').slice(0, 70), 150, y); y -= 13;
+    for (const l of short.slice(0, 12)) { draw(`${String(l.description).slice(0, 60)}: entregou ${l.delivered} de ${l.qty} ${l.unit || ''}`, 50, y, { size: 9 }); y -= 12; }
+    if (short.length > 12) { draw(`e mais ${short.length - 12} produto(s)`, 50, y, { size: 9 }); y -= 12; }
+  }
 
   y -= 10;
   page.drawLine({ start: { x: 40, y }, end: { x: 555, y }, thickness: 0.5, color: rgb(0.85, 0.85, 0.85) }); y -= 16;

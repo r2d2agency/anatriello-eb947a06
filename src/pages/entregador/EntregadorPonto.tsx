@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Clock, LogIn, Coffee, LogOut, Play } from "lucide-react";
 import { toast } from "sonner";
-import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
+import { useDriverAuth, useDriverSync, driverApi } from "@/contexts/DriverAuthContext";
 import { getPos } from "@/lib/driver-utils";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
 
@@ -24,8 +24,9 @@ export default function EntregadorPonto() {
   const [punches, setPunches] = useState<Punch[]>([]);
   const [sending, setSending] = useState<string | null>(null);
 
+  const { version } = useDriverSync();
   const reload = () => driverApi<Punch[]>("/api/smartroute/driver/timeclock/today").then(setPunches).catch(() => setPunches([]));
-  useEffect(() => { if (driver) reload(); }, [driver]);
+  useEffect(() => { if (driver) reload(); }, [driver, version]);
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;

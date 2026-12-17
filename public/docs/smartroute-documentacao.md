@@ -49,6 +49,15 @@ O mesmo romaneio não entra duas vezes sem confirmação.
 
 A ordem pode ser mudada mesmo com o motorista na rua. Entrega já atendida não sai do lugar.
 
+### O que não foi entregue
+
+Entrega não feita ou feita em parte aparece no alto de Rotas do Dia, em **Não entregues: o que fazer?**. Para cada uma, escolha:
+
+- **Reentregar** no próximo dia, ou em **Outro dia**. Só o que faltou entra, sozinho, na rota do mesmo motorista. Se ele não tiver rota naquele dia, a regra das 20h cria uma só de reentregas.
+- **Devolver**: encerra o pedido.
+
+Se tirar uma reentrega da rota, ela volta para este quadro.
+
 ---
 
 ## 4. A regra das 20h
@@ -88,9 +97,13 @@ Em **PDVs / Clientes**:
 - Mostra as rotas de **hoje** e, depois de liberadas, as de **amanhã**. Só é possível iniciar no dia.
 - Mostra a ordem e a hora prevista de chegada. Se o supervisor mudar a ordem, a tela se atualiza sozinha.
 - Em cada entrega, na ordem: **Chegar** (mapa e check-in pelo GPS), **Checklist** (quando houver), **Fotos**, **Assinar** e **Finalizar**. Mostra também os produtos e o horário do cliente.
-- **Ocorrência** avisa o supervisor e a entrega continua. **Não entregue** encerra a parada com o motivo.
+- **Faltou produto**, dentro de Finalizar: o motorista acerta a quantidade que ficou com o cliente e diz o motivo. Vira entrega parcial.
+- **Ocorrência** avisa o supervisor e a entrega continua. **Não entregue** encerra a parada com o motivo, quando nada foi entregue.
 - A rota só pode ser concluída quando não houver entrega em aberto.
-- Precisa de internet: sem sinal, o aplicativo avisa e nada é enviado.
+- **Funciona sem internet.** Depois de aberto uma vez com sinal, o dia inteiro fica guardado no celular. Chegada, checklist, fotos, assinatura, conclusão e ponto são guardados com a hora certa e enviados sozinhos, na ordem, quando o sinal volta. Uma faixa no alto mostra quantos registros faltam enviar.
+- Sem internet não funcionam: o comprovante em PDF e a leitura automática da foto do produto (o sistema lê quando a foto chegar).
+- Se o sistema não puder aceitar um registro feito sem sinal, por exemplo porque a entrega saiu da rota, ele vira uma ocorrência para o supervisor.
+- Não desinstale o aplicativo nem limpe os dados do navegador com registros na fila: eles ainda estão só no celular.
 - Ponto, avarias e devoluções aparecem para o supervisor em **Ocorrências & SLA → Registros do motorista**.
 
 ---
@@ -102,11 +115,23 @@ Em **PDVs / Clientes**:
 - **Análise Pós-Rota:** como foi a rota depois de terminada.
 - **Todas as Rotas:** consulta de qualquer data, romaneio em PDF, link de rastreio e replay.
 - **Instruções da IA:** orientações próprias para a análise, como evitar o centro em certo horário.
-- **Configurações:** horário de saída das rotas, distância do check-in e comprovante.
+- **Configurações:** horário de saída das rotas, distância do check-in, comprovante e avisos no WhatsApp.
 
 ---
 
-## 8. Perguntas frequentes
+## 8. Avisos no WhatsApp
+
+Em **Configurações → Avisos no WhatsApp**:
+
+1. Escolha **qual conexão** envia. Sem conexão escolhida, nada é enviado.
+2. Ligue **quem recebe**: motorista (rota pronta ou mudada), cliente (saiu para entrega, com previsão e link) e supervisor (só problemas).
+3. Mande um **teste** para o seu número antes de ligar.
+
+Em **Últimos avisos** aparece o que foi enviado e o que não foi, com o motivo. O cliente só recebe se o cadastro dele tiver um celular. Enquanto o sistema estiver em modo teste, a conexão também precisa estar com o envio liberado em **Conexões**.
+
+---
+
+## 9. Perguntas frequentes
 
 **O motorista do romaneio faltou. E agora?**
 Em Rotas do Dia, troque o motorista. O apelido do romaneio continua ligado à pessoa de sempre.

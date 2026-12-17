@@ -1,5 +1,9 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, useSyncExternalStore, ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { getPos } from "@/lib/driver-utils";
+import { DRIVER_KEY, TOKEN_KEY, netFetch } from "@/lib/driver-net";
+import { clearDay, driverRequest, getSyncState, saveDay, startSync, subscribeSync } from "@/lib/driver-offline";
+import { SyncBar } from "@/components/entregador/SyncBar";
 
 interface Driver { id: string; full_name: string; phone?: string; email?: string; cpf?: string; plate?: string; model?: string; }
 interface Ctx { driver: Driver | null; token: string | null; loading: boolean; login: (login: string, password: string) => Promise<void>; logout: () => void; }
@@ -7,14 +11,20 @@ interface Ctx { driver: Driver | null; token: string | null; loading: boolean; l
 const DriverAuthContext = createContext<Ctx>({} as any);
 export const useDriverAuth = () => useContext(DriverAuthContext);
 
-const TOKEN_KEY = "smartroute_driver_token";
-const DRIVER_KEY = "smartroute_driver";
+/** Situação da internet e da fila de envios. `version` muda quando algo guardado foi enviado: use para recarregar a tela. */
+export const useDriverSync = () => useSyncExternalStore(subscribeSync, getSyncState);
+
 let lastSent = 0;
 
 export function DriverAuthProvider({ children }: { children: ReactNode }) {
   const [driver, setDriver] = useState<Driver | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const qc = useQueryClient();
+  const { version } = useDriverSync();
+
+  useEffect(() => (driver ? startSync() : undefined), [driver]);
+  useEffect(() => { if (version) void qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("sr-stop") }); }, [version, qc]);
 
   useEffect(() => {
     const t = localStorage.getItem(TOKEN_KEY);
@@ -31,7 +41,7 @@ export function DriverAuthProvider({ children }: { children: ReactNode }) {
       if (Date.now() - lastSent < 55000) return;
       lastSent = Date.now();
       const { lat, lng } = await getPos();
-      if (lat != null) driverApi("/api/smartroute/driver/location", { method: "POST", body: { lat, lng } }).catch(() => {});
+      if (lat != null) netFetch("/api/smartroute/driver/location", { method: "POST", body: { lat, lng } }).catch(() => {});
     };
     send();
     const timer = setInterval(send, 60000);
@@ -39,45 +49,22 @@ export function DriverAuthProvider({ children }: { children: ReactNode }) {
   }, [driver]);
 
   const login = async (loginId: string, password: string) => {
-    const data = await driverApi("/api/smartroute/driver/login", { method: "POST", body: { login: loginId.trim(), password } });
+    const data = await netFetch("/api/smartroute/driver/login", { method: "POST", body: { login: loginId.trim(), password } });
+    await clearDay();
     localStorage.setItem(TOKEN_KEY, data.token);
     localStorage.setItem(DRIVER_KEY, JSON.stringify(data.driver));
     setToken(data.token); setDriver(data.driver);
+    void saveDay();
   };
 
   const logout = () => {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(DRIVER_KEY);
+    void clearDay();
     setToken(null); setDriver(null);
   };
 
-  return <DriverAuthContext.Provider value={{ driver, token, loading, login, logout }}>{children}</DriverAuthContext.Provider>;
+  return <DriverAuthContext.Provider value={{ driver, token, loading, login, logout }}>{driver && <SyncBar />}{children}</DriverAuthContext.Provider>;
 }
 
-export async function driverApi<T = any>(path: string, opts: Omit<RequestInit, "body"> & { body?: any } = {}): Promise<T> {
-  const token = localStorage.getItem(TOKEN_KEY);
-  let res: Response;
-  try { res = await fetch(path, {
-    ...opts,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(opts.headers || {}),
-    },
-    body: opts.body != null && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body,
-  }); } catch { throw new Error("Sem internet. Nada foi enviado: tente de novo quando o sinal voltar."); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    // Acesso vencido ou desativado: volta para a entrada
-    if (res.status === 401 && token && !path.endsWith("/login")) {
-      localStorage.removeItem(TOKEN_KEY);
-      localStorage.removeItem(DRIVER_KEY);
-      window.location.replace("/entregador/login");
-    }
-    const err = new Error(data.error || "O sistema não respondeu. Tente de novo em instantes.") as Error & { data?: any; status?: number };
-    err.data = data;
-    err.status = res.status;
-    throw err;
-  }
-  return data;
-}
+export const driverApi = driverRequest;

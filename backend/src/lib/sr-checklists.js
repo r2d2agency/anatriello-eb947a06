@@ -2,7 +2,8 @@
 import { query } from '../db.js';
 
 // Resolve todos os templates aplicáveis para um stop, com snapshot de itens.
-export async function resolveTemplatesForStop(stopId, organizationId) {
+// assumeFreezer: como ficaria se o motorista respondesse sim ou não (o celular guarda as duas para usar sem internet)
+export async function resolveTemplatesForStop(stopId, organizationId, assumeFreezer) {
   const s = await query(
     `SELECT s.id, s.pdv_id, s.order_id, s.template_snapshot_id,
             p.pdv_type, p.channel, p.category, p.region, p.state, p.city,
@@ -13,6 +14,7 @@ export async function resolveTemplatesForStop(stopId, organizationId) {
   );
   const stop = s.rows[0];
   if (!stop) return { templates: [], items: [], ask_freezer: false };
+  if (stop.has_freezer == null && typeof assumeFreezer === 'boolean') stop.has_freezer = assumeFreezer;
 
   const assigns = await query(
     `SELECT a.*, t.name, t.description

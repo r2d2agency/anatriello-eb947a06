@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { MainLayout } from "@/components/layout/MainLayout";
+import { PendingDeliveries } from "@/components/smartroute/PendingDeliveries";
 import { StopDetailBody } from "@/components/smartroute/StopDetailBody";
 import { useSRStopSummary } from "@/hooks/use-smartroute-checklists";
 import { RouteMapPreview } from "@/components/smartroute/RouteMapPreview";
@@ -87,6 +88,15 @@ export default function SmartRouteRotasDoDia() {
             <Button asChild><Link to="/smartroute/importar-romaneio"><Upload className="w-4 h-4 mr-1" /> Importar romaneio</Link></Button>
           </div>
         </div>
+
+        <PendingDeliveries />
+
+        {(data?.redeliveries_waiting.length || 0) > 0 && (
+          <p className="text-sm rounded-lg border p-3">
+            <b>{data!.redeliveries_waiting.length} reentrega(s) marcada(s) para este dia:</b> {data!.redeliveries_waiting.map((x) => x.name).join(", ")}.
+            {" "}Entram na rota do mesmo motorista quando o romaneio for importado. Sem romaneio até as 20h da véspera, o sistema cria uma rota para elas.
+          </p>
+        )}
 
         {routes.length > 0 && (
           <Card>
@@ -288,7 +298,7 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
   const info = rule(s);
   const [detail, setDetail] = useState(false);
   const { data, error } = useSRStopSummary(detail ? s.id : undefined);
-  const done = s.status === "concluida" ? "Entregue" : s.status === "em_atendimento" ? "Em atendimento" : "Não entregue";
+  const done = s.status === "concluida" ? (s.partial ? "Entregue em parte" : "Entregue") : s.status === "em_atendimento" ? "Em atendimento" : "Não entregue";
   return (
     <li ref={setNodeRef} style={{ transform: CSS.Transform.toString(transform), transition }}
       className={`p-2 flex items-center gap-2 bg-card ${isDragging ? "relative z-10 shadow-lg" : ""} ${canEdit ? "" : "bg-muted/40"}`}>
@@ -303,6 +313,8 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
         <div className="text-xs text-muted-foreground break-words">{[s.address, s.city].filter(Boolean).join(" · ")}</div>
         <div className="text-xs">
           {s.status === "pendente" ? <>Chega <b>{hour(s.eta_min)}</b></> : <b>{done}</b>}
+          {s.is_redelivery && <> · <b className="text-blue-700 dark:text-blue-400">reentrega</b></>}
+          {s.redelivery_status && ` · ${{ aguardando: "espera sua decisão", reagendada: "reentrega marcada", devolvida: "devolvido" }[s.redelivery_status]}`}
           {info && ` · ${info}`}{s.order_number && ` · pedido ${s.order_number}`}
         </div>
         {alert && canEdit && <div className="text-xs text-amber-700 dark:text-amber-400">{alert.replace(`${s.name}: `, "")}</div>}
@@ -322,7 +334,7 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
             <Star className={`w-4 h-4 ${urgent ? "fill-amber-400 text-amber-500" : "text-muted-foreground"}`} />
           </Button>
           <Button size="icon" variant="ghost" className="h-9 w-9" disabled={busy || remove.isPending} aria-label={`Tirar ${s.name} da rota`} title="Tirar da rota"
-            onClick={() => { if (confirm(`Tirar ${s.name} desta rota? O pedido volta para a lista de pendentes.`)) remove.mutate({ routeId: route.id, stopId: s.id }, { onError: fail }); }}>
+            onClick={() => { if (confirm(s.is_redelivery ? `Tirar a reentrega de ${s.name} desta rota? Ela volta para o quadro de não entregues.` : `Tirar ${s.name} desta rota? O pedido volta para a lista de pendentes.`)) remove.mutate({ routeId: route.id, stopId: s.id }, { onError: fail }); }}>
             <Trash2 className="w-4 h-4 text-destructive" />
           </Button>
         </div>

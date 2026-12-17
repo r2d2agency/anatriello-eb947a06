@@ -12,6 +12,10 @@ import {
   normalize, routeDateFor, spDate, spMinutes,
 } from '../lib/sr-route-plan.js';
 
+import { decideRedelivery, pendingDecisions, undoRedelivery, waitingForRoute } from '../lib/sr-redelivery.js';
+import { getWhatsappSettings, saveWhatsappSettings, sendTest, usableConnections } from '../lib/sr-notify.js';
+import { isTestMode } from '../lib/test-mode.js';
+
 const router = express.Router();
 
 let ensured = false;
@@ -506,6 +510,59 @@ export async function ensureSmartRouteTables() {
     ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS geocode_precision TEXT;
     ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS geocode_tried_at TIMESTAMPTZ;
     ALTER TABLE smartroute_org_operation_settings ADD COLUMN IF NOT EXISTS route_start_time TIME DEFAULT '08:00';
+
+    -- Entrega parcial e reentrega. redelivery_status: aguardando (supervisor decide) | reagendada | devolvida
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS partial BOOLEAN DEFAULT false;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS partial_reason TEXT;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS delivered_items JSONB;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS missing_items JSONB;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS redelivery_status TEXT;
+    ALTER TABLE smartroute_route_stops ADD COLUMN IF NOT EXISTS redelivery_order_id UUID;
+    CREATE INDEX IF NOT EXISTS idx_sr_stops_redelivery ON smartroute_route_stops(redelivery_status) WHERE redelivery_status='aguardando';
+    ALTER TABLE smartroute_orders ADD COLUMN IF NOT EXISTS redelivery_of UUID;
+    ALTER TABLE smartroute_orders ADD COLUMN IF NOT EXISTS redelivery_driver_id UUID;
+    ALTER TABLE smartroute_orders ADD COLUMN IF NOT EXISTS redelivery_attempt INTEGER;
+    ALTER TABLE smartroute_orders ADD COLUMN IF NOT EXISTS tracking_token TEXT UNIQUE;
+
+    -- Registros do aplicativo: o mesmo envio repetido (internet caindo) só vale uma vez
+    CREATE TABLE IF NOT EXISTS smartroute_driver_ops (
+      driver_id UUID NOT NULL,
+      op_id UUID NOT NULL,
+      done BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (driver_id, op_id)
+    );
+
+    -- Avisos no WhatsApp
+    CREATE TABLE IF NOT EXISTS smartroute_whatsapp_settings (
+      organization_id UUID PRIMARY KEY,
+      connection_id UUID,
+      driver_on BOOLEAN DEFAULT false,
+      customer_on BOOLEAN DEFAULT false,
+      supervisor_on BOOLEAN DEFAULT false,
+      supervisor_phones TEXT,
+      site_url TEXT,
+      texts JSONB DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS smartroute_whatsapp_messages (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL,
+      kind TEXT NOT NULL,
+      key TEXT NOT NULL,
+      phone TEXT, name TEXT,
+      message TEXT NOT NULL,
+      route_id UUID, stop_id UUID,
+      status TEXT NOT NULL DEFAULT 'pendente',
+      error TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      sent_at TIMESTAMPTZ,
+      UNIQUE (organization_id, key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sr_wa_pending ON smartroute_whatsapp_messages(status) WHERE status IN ('pendente','enviando');
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS wa_check_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS wa_driver_id UUID;
+    ALTER TABLE smartroute_routes ADD COLUMN IF NOT EXISTS wa_order TEXT;
 
     -- NULL = ainda não sabemos; o motorista responde na primeira visita
     ALTER TABLE smartroute_pdvs ADD COLUMN IF NOT EXISTS has_freezer BOOLEAN;
@@ -1163,10 +1220,11 @@ router.get('/day-board', async (req, res) => {
         ORDER BY d.full_name NULLS FIRST, r.created_at`, [orgId(req), date])).rows;
     const stops = (await query(
       `SELECT s.id, s.route_id, s.sequence, s.status, s.eta_min, s.locked, p.id AS pdv_id, p.name, p.address, p.city, p.lat, p.lng, p.geocode_precision,
-              p.delivery_window, p.delivery_window_start, p.delivery_window_end, o.order_number, o.value_cents, o.priority
+              p.delivery_window, p.delivery_window_start, p.delivery_window_end, o.order_number, o.value_cents, o.priority,
+              s.partial, s.redelivery_status, o.redelivery_of IS NOT NULL AS is_redelivery
          FROM smartroute_route_stops s LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id LEFT JOIN smartroute_orders o ON o.id=s.order_id
         WHERE s.route_id = ANY($1::uuid[]) ORDER BY s.sequence`, [routes.map((r) => r.id)])).rows;
-    res.json({ date, today: spDate(), past_rule: spMinutes() >= 20 * 60, routes: routes.map((r) => ({ ...r, stops: stops.filter((s) => s.route_id === r.id) })) });
+    res.json({ date, today: spDate(), past_rule: spMinutes() >= 20 * 60, redeliveries_waiting: await waitingForRoute(orgId(req), date), routes: routes.map((r) => ({ ...r, stops: stops.filter((s) => s.route_id === r.id) })) });
   } catch (e) { planFail(res, e, 'smartroute.dayBoard'); }
 });
 
@@ -1192,7 +1250,8 @@ router.put('/routes/:id/plan', async (req, res) => {
         const name = (id) => names.find((d) => d.id === id)?.full_name;
         if (b.driver_id && !name(b.driver_id)) throw new PlanError('Motorista não encontrado');
         await client.query(`UPDATE smartroute_routes SET driver_id=$2 WHERE id=$1`, [route.id, b.driver_id || null]);
-        await log('Trocou o motorista', `${name(route.driver_id) || 'sem motorista'} para ${name(b.driver_id) || 'sem motorista'}`);
+        await logRouteChange(client, { org, routeId: route.id, user: req.user, action: 'Trocou o motorista', from: route.driver_id,
+          detail: `${name(route.driver_id) || 'sem motorista'} para ${name(b.driver_id) || 'sem motorista'}` });
       }
       if (b.vehicle_id !== undefined) {
         const v = b.vehicle_id ? (await client.query(`SELECT plate FROM smartroute_vehicles WHERE organization_id=$1 AND id=$2`, [org, b.vehicle_id])).rows[0] : null;
@@ -1299,8 +1358,10 @@ router.delete('/routes/:id/stops/:stopId', async (req, res) => {
         [req.params.stopId, route.id])).rows[0];
       if (!s) throw new PlanError('Parada não encontrada', 404);
       if (s.status !== 'pendente') throw new PlanError('Esta entrega já foi atendida e não pode sair da rota.');
-      await client.query(`UPDATE smartroute_orders SET status='pendente', route_stop_id=NULL, updated_at=NOW() WHERE id=$1`, [s.order_id]);
       await client.query(`DELETE FROM smartroute_route_stops WHERE id=$1`, [req.params.stopId]);
+      if (!(await undoRedelivery(client, s.order_id))) {
+        await client.query(`UPDATE smartroute_orders SET status='pendente', route_stop_id=NULL, updated_at=NOW() WHERE id=$1`, [s.order_id]);
+      }
       await refreshPlan(client, route.id, org);
       await logRouteChange(client, { org, routeId: route.id, user: req.user, action: 'Tirou uma entrega da rota', detail: s.name });
     });
@@ -1473,6 +1534,36 @@ router.put('/operation-settings', async (req, res) => {
     const { upsertOperationSettings } = await import('../lib/sr-journey.js');
     res.json(await upsertOperationSettings(orgId(req), req.body || {}));
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ============ Entregas que esperam decisão: reentregar ou devolver ============
+router.get('/redeliveries', async (req, res) => {
+  try { res.json(await pendingDecisions(orgId(req))); } catch (e) { planFail(res, e, 'smartroute.redeliveries'); }
+});
+router.post('/redeliveries/:stopId', async (req, res) => {
+  try { res.json(await decideRedelivery(req.params.stopId, orgId(req), req.body || {}, req.user)); } catch (e) { planFail(res, e, 'smartroute.decideRedelivery'); }
+});
+
+// ============ Avisos no WhatsApp ============
+router.get('/whatsapp-settings', async (req, res) => {
+  try {
+    const org = orgId(req);
+    const messages = await query(
+      `SELECT id, kind, name, phone, message, status, error, created_at FROM smartroute_whatsapp_messages WHERE organization_id=$1 ORDER BY created_at DESC LIMIT 30`, [org]);
+    const connections = (await usableConnections(org)).map((c) => ({ id: c.id, name: c.name, connected: c.status === 'connected', released: !!c.liberada_teste }));
+    res.json({ settings: await getWhatsappSettings(org), connections, test_mode: isTestMode, messages: messages.rows });
+  } catch (e) { planFail(res, e, 'smartroute.whatsappSettings'); }
+});
+router.put('/whatsapp-settings', async (req, res) => {
+  try { res.json(await saveWhatsappSettings(orgId(req), req.body || {})); }
+  catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); planFail(res, e, 'smartroute.saveWhatsappSettings'); }
+});
+router.post('/whatsapp-settings/test', async (req, res) => {
+  try {
+    const error = await sendTest(orgId(req), req.body || {});
+    if (error) return res.status(422).json({ error });
+    res.json({ ok: true });
+  } catch (e) { planFail(res, e, 'smartroute.whatsappTest'); }
 });
 
 // ============ CHECKLISTS CONFIGURÁVEIS (Onda 2) ============

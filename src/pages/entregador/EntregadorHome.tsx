@@ -4,8 +4,9 @@ import { Link, Navigate, useNavigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Truck, MapPin, LogOut, Route as RouteIcon, ChevronRight } from "lucide-react";
-import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
+import { Truck, MapPin, LogOut, Route as RouteIcon, ChevronRight, CheckCircle2 } from "lucide-react";
+import { useDriverAuth, useDriverSync, driverApi } from "@/contexts/DriverAuthContext";
+import { toast } from "sonner";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
 import { ROUTE_STATUS } from "@/lib/driver-utils";
 
@@ -16,6 +17,7 @@ export default function EntregadorHome() {
   const [routes, setRoutes] = useState<any[]>([]);
   const [loadingR, setLoadingR] = useState(true);
   const [error, setError] = useState("");
+  const { pending, savedAt, version } = useDriverSync();
 
   useEffect(() => {
     if (!driver) return;
@@ -23,7 +25,13 @@ export default function EntregadorHome() {
     load();
     const id = setInterval(load, 60000);
     return () => clearInterval(id);
-  }, [driver]);
+  }, [driver, version]);
+
+  // Sair com registro na fila deixaria a entrega sem chegar ao supervisor
+  const leave = () => {
+    if (pending) return toast.error("Ainda há registros para enviar. Espere a internet voltar antes de sair.");
+    logout(); nav("/entregador/login");
+  };
 
   if (loading) return null;
   if (!driver) return <Navigate to="/entregador/login" replace />;
@@ -40,7 +48,7 @@ export default function EntregadorHome() {
             </div>
           </div>
           <ScreenInfo className="ml-auto text-white hover:bg-white/10" />
-          <Button size="icon" variant="ghost" aria-label="Sair" className="text-white hover:bg-white/10" onClick={() => { logout(); nav("/entregador/login"); }}>
+          <Button size="icon" variant="ghost" aria-label="Sair" className="text-white hover:bg-white/10" onClick={leave}>
             <LogOut className="w-5 h-5" />
           </Button>
         </div>
@@ -75,6 +83,11 @@ export default function EntregadorHome() {
                 </Link>
               ))}
             </div>
+            {savedAt && routes.length > 0 && (
+              <p className="mt-3 text-xs text-muted-foreground flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Guardado no celular às {new Date(savedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}. Funciona sem internet.
+              </p>
+            )}
           </CardContent>
         </Card>
       </div>

@@ -91,8 +91,9 @@ import pdvBlocksRoutes from './routes/pdv-blocks.js';
 import networkPortalRoutes from './routes/network-portal.js';
 import agencyNetworkRequestsRoutes from './routes/agency-network-requests.js';
 import promoterAccessRoutes from './routes/promoter-access.js';
-import smartrouteRoutes, { runNightlyOptimizer, runCatchupOptimizer } from './routes/smartroute.js';
+import smartrouteRoutes, { ensureSmartRouteTables, runNightlyOptimizer, runCatchupOptimizer } from './routes/smartroute.js';
 import smartrouteDriverRoutes from './routes/smartroute-driver.js';
+import { sendWhatsapp } from './lib/sr-notify.js';
 
 import smartrouteAIRoutes from './routes/smartroute-ai.js';
 import smartroutePublicRoutes from './routes/smartroute-public.js';
@@ -1634,6 +1635,9 @@ initDatabaseWithRetry().then((ok) => {
       catch (error) { console.error('🌙 [CRON] Erro na otimização noturna SmartRoute:', error); }
     }, { timezone: 'America/Sao_Paulo' });
     console.log('🌙 SmartRoute IA nightly optimizer started - runs at 20:00 (America/Sao_Paulo)');
+
+    // SmartRoute - avisos do WhatsApp que ficaram na fila (o envio normal sai na hora)
+    cron.schedule('* * * * *', () => { ensureSmartRouteTables().then(() => sendWhatsapp()).catch((e) => console.error('[CRON] Avisos SmartRoute:', e?.message || e)); });
 
     // SmartRoute IA - catch-up no startup (cobre downtime durante o horário do cron)
     setTimeout(() => {

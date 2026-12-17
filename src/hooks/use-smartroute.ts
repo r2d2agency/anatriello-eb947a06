@@ -173,6 +173,8 @@ export function useSRRemoveStop() {
     mutationFn: ({ routeId, stopId }: { routeId: string; stopId: string }) =>
       api(`${BASE}/routes/${routeId}/stops/${stopId}`, { method: 'DELETE' }),
     onSuccess: (_, { routeId }) => {
+      qc.invalidateQueries({ queryKey: ['sr-day-board'] });
+      qc.invalidateQueries({ queryKey: ['sr-redeliveries'] });
       qc.invalidateQueries({ queryKey: ['sr-route', routeId] });
       qc.invalidateQueries({ queryKey: ['sr-routes'] });
       qc.invalidateQueries({ queryKey: ['sr-orders'] });

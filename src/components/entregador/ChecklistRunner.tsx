@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, Camera, Loader2, MapPin, Refrigerator } from "lucide-react";
 import { useStopChecklist, useSaveChecklistItem, useStopOcr, useAnswerFreezer } from "@/hooks/use-smartroute-journey";
 import { brDate, expiryWarning, getPos, pickPhoto } from "@/lib/driver-utils";
+import { getSyncState } from "@/lib/driver-offline";
 
 const TYPE_LABEL: Record<string, string> = {
   photo: "Foto", video: "Vídeo", text: "Texto", number: "Número",
@@ -116,7 +117,7 @@ function ProductPhoto({ item, busy, onAnswer, onRead }: any) {
         if (!p.batch && !p.expires_at) setNote("Não achei lote nem validade na foto. Tire outra mais de perto ou digite abaixo.");
         else if (!p.batch || !p.expires_at) setNote(`Não achei ${p.batch ? "a validade" : "o lote"} na foto. Digite abaixo se conseguir ver.`);
         if (await onAnswer(item, { ...p, url }, { ocr_json: p })) setForm({ product: p.product || "", batch: p.batch || "", expires_at: p.expires_at || "" });
-      } catch { setNote("Foto guardada. A leitura automática não funcionou agora: digite o lote e a validade."); }
+      } catch { setNote(getSyncState().online ? "Foto guardada. A leitura automática não funcionou agora: digite o lote e a validade." : "Foto guardada. Sem internet não leio a embalagem agora: digite o lote e a validade, ou deixe que eu leio quando o sinal voltar."); }
       finally { setReading(false); }
     } catch (e: any) { toast.error(e.message); }
   };

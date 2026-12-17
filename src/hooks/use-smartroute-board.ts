@@ -9,6 +9,7 @@ export interface BoardStop {
   lat: number | null; geocode_precision: string | null;
   delivery_window: string | null; delivery_window_start: string | null; delivery_window_end: string | null;
   order_number: string | null; value_cents: number | null; priority: number | null;
+  partial: boolean; redelivery_status: "aguardando" | "reagendada" | "devolvida" | null; is_redelivery: boolean;
 }
 export interface RouteReview {
   at: string; order_key: string; nota: number | null; resumo: string | null; pontos: string[];
@@ -22,7 +23,7 @@ export interface BoardRoute {
   optimized_at: string | null; released_at: string | null; created_at: string;
   plan_alerts: { stop_id?: string; type: string; text: string }[] | null; ai_review: RouteReview | null; stops: BoardStop[];
 }
-export interface DayBoard { date: string; today: string; past_rule: boolean; routes: BoardRoute[] }
+export interface DayBoard { date: string; today: string; past_rule: boolean; routes: BoardRoute[]; redeliveries_waiting: { id: string; name: string | null; driver_name: string | null }[] }
 
 // Acabou de importar: o servidor ainda está localizando os clientes no mapa
 export const isPreparing = (r: BoardRoute) => !r.optimized_at && Date.now() - new Date(r.created_at).getTime() < 5 * 60000;
@@ -40,7 +41,7 @@ function useBoardMutation<V>(fn: (v: V) => Promise<any>) {
   return useMutation({
     mutationFn: fn,
     onSettled: () => {
-      for (const key of ['sr-day-board', 'sr-routes', 'sr-route', 'sr-route-geometry', 'sr-route-history', 'sr-orders']) {
+      for (const key of ['sr-day-board', 'sr-routes', 'sr-route', 'sr-route-geometry', 'sr-route-history', 'sr-orders', 'sr-redeliveries']) {
         qc.invalidateQueries({ queryKey: [key] });
       }
     },

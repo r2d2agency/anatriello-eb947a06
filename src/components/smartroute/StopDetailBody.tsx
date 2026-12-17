@@ -1,7 +1,7 @@
 // O que aconteceu em uma entrega: usado na Torre de Controle e no Replay
 import { Badge } from "@/components/ui/badge";
 import { CheckCircle2 } from "lucide-react";
-import { STOP_STATUS, brDate, expiryWarning } from "@/lib/driver-utils";
+import { brDate, expiryWarning, stopStatus } from "@/lib/driver-utils";
 
 const MEDIA_LABEL: Record<string, string> = { facade: "Fachada", invoice: "Nota fiscal", signature: "Assinatura", photo: "Foto" };
 
@@ -46,10 +46,25 @@ export function StopDetailBody({ detail, error }: { detail: any; error?: unknown
         <div className="text-xs text-muted-foreground">{stop.pdv_address} · {stop.pdv_city}</div>
         <div className="text-xs text-muted-foreground mt-1">
           {[stop.driver_name, stop.route_code, stop.checkin_at && `chegou ${hour(stop.checkin_at)}`, stop.checkout_at && `saiu ${hour(stop.checkout_at)}`, stop.receiver_name && `recebido por ${stop.receiver_name}`].filter(Boolean).join(" · ")}
-          <Badge className={`ml-2 ${STOP_STATUS[stop.status]?.color || ""}`}>{STOP_STATUS[stop.status]?.label || stop.status}</Badge>
+          <Badge className={`ml-2 ${stopStatus(stop).color}`}>{stopStatus(stop).label}</Badge>
         </div>
         {stop.notes && <div className="text-xs mt-1">{stop.notes}</div>}
       </div>
+
+      {stop.partial && (
+        <div>
+          <Title>Entrega parcial</Title>
+          <div className="text-xs mb-1">{stop.partial_reason}</div>
+          <ul className="text-xs divide-y border rounded">
+            {(stop.delivered_items || []).map((l: any, i: number) => (
+              <li key={i} className="flex justify-between gap-3 p-2">
+                <span>{l.description}</span>
+                <span className={`shrink-0 ${l.delivered < l.qty ? "text-red-700 font-medium" : ""}`}>{l.delivered} de {l.qty} {l.unit || ""}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {checklist.length > 0 && (
         <div>

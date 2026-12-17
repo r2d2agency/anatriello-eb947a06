@@ -70,6 +70,9 @@ export const STOP_STATUS: Record<string, { label: string; color: string }> = {
   nao_entregue: { label: "Não entregue", color: "bg-red-200 text-red-900 hover:bg-red-200" },
 };
 
+export const stopStatus = (s: { status: string; partial?: boolean }) =>
+  s.status === "concluida" && s.partial ? { label: "Entrega parcial", color: STOP_STATUS.em_atendimento.color } : STOP_STATUS[s.status] || { label: s.status, color: "" };
+
 export const isStopDone = (status?: string) => status === "concluida" || status === "nao_entregue";
 
 /** Regra de horário do cliente em uma linha, ou null se aceita a qualquer hora. */

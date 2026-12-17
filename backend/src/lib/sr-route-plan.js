@@ -7,6 +7,7 @@
 // cliente que não recebe no dia gera aviso, mas nunca é tirado da rota.
 import { query, pool } from '../db.js';
 import { logError } from '../logger.js';
+import { notifyRoute } from './sr-notify.js';
 
 const FUSO = 'America/Sao_Paulo';
 const PADRAO_JANELA = { manha: [null, 12 * 60], tarde: [12 * 60, 18 * 60], noite: [18 * 60, 22 * 60] };
@@ -262,10 +263,10 @@ export class PlanError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
 
-export async function logRouteChange(client, { org, routeId, user, action, detail }) {
+export async function logRouteChange(client, { org, routeId, user, action, detail, from }) {
   await client.query(
     `INSERT INTO smartroute_events (organization_id, route_id, event_type, event_data) VALUES ($1,$2,'route_edited',$3)`,
-    [org, routeId, JSON.stringify({ acao: action, quem: user?.name || user?.email || 'Sistema', user_id: user?.id || null, detalhe: detail || null })]);
+    [org, routeId, JSON.stringify({ acao: action, quem: user?.name || user?.email || 'Sistema', user_id: user?.id || null, detalhe: detail || null, de: from || null })]);
 }
 
 // Trava a rota e confere se dá para mexer. fn recebe o cliente da transação.
@@ -278,6 +279,7 @@ export async function changeRoute(routeId, org, fn) {
     if (['concluida', 'cancelada'].includes(r.status)) throw new PlanError('Esta rota já terminou e não pode mais ser alterada.');
     const out = await fn(client, r);
     await client.query('COMMIT');
+    void notifyRoute(routeId);
     return out;
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
@@ -347,15 +349,21 @@ export async function reorderRoute(routeId, org, { stopIds, movedId = null, user
 }
 
 /** Depois de importar: localiza clientes novos e já deixa uma ordem sugerida. Roda em segundo plano. */
-export function prepareAfterImport(routeId, org, day) {
+export async function prepareAfterImport(routeId, org, day) {
   // Importou depois das 20h (ou para hoje): a regra da noite já passou, então libera agora
   const late = day <= spDate() || (day === spDate(1) && spMinutes() >= 20 * 60);
+  const { placeRedeliveries } = await import('./sr-redelivery.js');
+  await placeRedeliveries(org, day).catch((e) => logError('smartroute.prepareAfterImport', e));
   return organizeRoute(routeId, org, { reason: late ? 'Organizou e liberou após a importação' : 'Sugeriu uma ordem após a importação', release: late })
     .catch((e) => logError('smartroute.prepareAfterImport', e));
 }
 
 /** Rotas de romaneio do dia que ainda não foram liberadas. `after` roda em cada uma (análise da IA). */
 export async function organizeDay(date, reason, after) {
+  // Reentrega que ficou sem rota ganha uma agora
+  const { placeRedeliveries } = await import('./sr-redelivery.js');
+  const waiting = await query(`SELECT DISTINCT organization_id AS org FROM smartroute_orders WHERE delivery_date=$1 AND redelivery_of IS NOT NULL AND status='pendente' AND route_stop_id IS NULL`, [date]);
+  for (const w of waiting.rows) await placeRedeliveries(w.org, date, { createMissing: true });
   const r = await query(
     `SELECT r.id, r.organization_id FROM smartroute_routes r
       WHERE r.planned_date=$1 AND r.status='planejada' AND r.released_at IS NULL AND COALESCE(r.is_template,false)=false AND r.romaneio_number IS NOT NULL
