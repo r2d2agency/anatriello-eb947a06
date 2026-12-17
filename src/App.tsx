@@ -171,6 +171,7 @@ import SmartRouteChecklists from "./pages/smartroute/SmartRouteChecklists";
 import SmartRouteDocumentacao from "./pages/smartroute/SmartRouteDocumentacao";
 import SmartRouteMonitoramento from "./pages/smartroute/SmartRouteMonitoramento";
 import SmartRouteOcorrencias from "./pages/smartroute/SmartRouteOcorrencias";
+import SmartRouteDevolucoes from "./pages/smartroute/SmartRouteDevolucoes";
 import SmartRoutePosAnalise from "./pages/smartroute/SmartRoutePosAnalise";
 import SmartRoutePrompts from "./pages/smartroute/SmartRoutePrompts";
 import SmartRoutePlanejador from "./pages/smartroute/SmartRoutePlanejador";
@@ -580,6 +581,7 @@ const App = () => (
             <Route path="/smartroute/checklists" element={<ProtectedRoute><SmartRouteChecklists /></ProtectedRoute>} />
             <Route path="/smartroute/documentacao" element={<ProtectedRoute><SmartRouteDocumentacao /></ProtectedRoute>} />
             <Route path="/smartroute/monitoramento" element={<ProtectedRoute><SmartRouteMonitoramento /></ProtectedRoute>} />
+            <Route path="/smartroute/devolucoes" element={<ProtectedRoute><SmartRouteDevolucoes /></ProtectedRoute>} />
             <Route path="/smartroute/ocorrencias" element={<ProtectedRoute><SmartRouteOcorrencias /></ProtectedRoute>} />
             <Route path="/smartroute/pos-analise" element={<ProtectedRoute><SmartRoutePosAnalise /></ProtectedRoute>} />
             <Route path="/smartroute/planejador" element={<ProtectedRoute><SmartRoutePlanejador /></ProtectedRoute>} />

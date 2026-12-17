@@ -103,6 +103,7 @@ export default function EntregadorRota() {
                     {s.eta_min != null && s.status === "pendente" && <div className="mt-1 text-xs font-bold">Chegada prevista {hm(s.eta_min)}</div>}
                     {s.order_number && <div className="mt-1 text-xs text-muted-foreground">Pedido {s.order_number}</div>}
                     {s.is_redelivery && <div className="mt-1 text-xs font-medium text-blue-700">Reentrega</div>}
+                    {s.is_exchange && <div className="mt-1 text-xs font-medium text-blue-700">Troca: levar produto novo</div>}
                   </div>
                   <Badge className={`shrink-0 ${st.color}`}>{st.label}</Badge>
                 </div>

@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import SignatureCanvas from "react-signature-canvas";
 import {
   ArrowLeft, MapPin, Phone, Navigation, Camera, CheckCircle2, Circle, XCircle,
-  AlertTriangle, FileText, PenLine, Eraser, Package, Clock, ShieldCheck, Download, IdCard, Loader2, Info,
+  AlertTriangle, FileText, PenLine, Eraser, Package, Clock, ShieldCheck, Download, IdCard, Loader2, Info, RotateCcw,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,8 @@ import {
 } from "@/hooks/use-smartroute-journey";
 import { ChecklistRunner } from "@/components/entregador/ChecklistRunner";
 import { OccurrenceDialog, NotDeliveredDialog } from "@/components/entregador/StopProblemDialogs";
+import { ReturnDialog } from "@/components/entregador/ReturnForm";
+import { useMyReturns } from "@/hooks/use-smartroute-journey";
 import { PartialDelivery, itemName, itemQty, type OrderItem } from "@/components/entregador/PartialDelivery";
 import { getPos, isStopDone, pickPhoto, stopStatus, windowText } from "@/lib/driver-utils";
 
@@ -46,6 +48,8 @@ function Entrega({ id }: { id: string }) {
   const [busy, setBusy] = useState(false);
   const [occOpen, setOccOpen] = useState(false);
   const [failOpen, setFailOpen] = useState(false);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const { data: myReturns = [] } = useMyReturns();
   const [showItems, setShowItems] = useState(false);
   const [receiver, setReceiver] = useState("");
   const [receiverDoc, setReceiverDoc] = useState("");
@@ -96,6 +100,14 @@ function Entrega({ id }: { id: string }) {
       .replace(/^(\d{3})\.(\d{3})(\d)/, "$1.$2.$3")
       .replace(/\.(\d{3})(\d)/, ".$1-$2");
   };
+
+  const here = myReturns.filter((r) => r.stop_id === id);
+  const returnButton = (
+    <div className="space-y-1">
+      <Button variant="outline" className="w-full h-11" onClick={() => setReturnOpen(true)}><RotateCcw className="w-4 h-4 mr-2 text-purple-600" /> Devolução ou troca</Button>
+      {here.map((r) => <p key={r.id} className="text-xs text-emerald-700">{r.kind === "troca" ? "Troca registrada" : "Devolução registrada"}: {r.items.map((i) => `${i.qty} × ${i.description}`).join("; ")}</p>)}
+    </div>
+  );
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -224,6 +236,7 @@ function Entrega({ id }: { id: string }) {
             {win && <div className="flex gap-2 text-amber-700 font-medium"><Clock className="w-4 h-4 mt-0.5 shrink-0" />{win}</div>}
             {stop.pdv_notes && <div className="flex gap-2"><Info className="w-4 h-4 mt-0.5 shrink-0 text-blue-600" />{stop.pdv_notes}</div>}
             {stop.is_redelivery && <div className="text-blue-700 font-medium">Reentrega: confira o que faltou da outra vez.</div>}
+            {stop.is_exchange && <div className="text-blue-700 font-medium">Troca: entregue o produto novo.</div>}
             {items.length > 0 && (
               <div className="border-t pt-2">
                 <button type="button" className="flex items-center gap-2 font-medium py-1 w-full text-left" onClick={() => setShowItems(!showItems)} aria-expanded={showItems}>
@@ -262,6 +275,7 @@ function Entrega({ id }: { id: string }) {
                 </Button>
               )}
               <Button className="w-full h-11" onClick={goOn}>Continuar a rota</Button>
+              {returnButton}
             </CardContent>
           </Card>
         ) : (
@@ -382,10 +396,12 @@ function Entrega({ id }: { id: string }) {
               <Button variant="outline" className="h-11 px-2" onClick={() => setOccOpen(true)}><AlertTriangle className="w-4 h-4 mr-1 text-amber-600" /> Ocorrência</Button>
               <Button variant="outline" className="h-11 px-2" onClick={() => setFailOpen(true)}><XCircle className="w-4 h-4 mr-1 text-red-600" /> Não entregue</Button>
             </div>
+            {returnButton}
           </>
         )}
       </div>
 
+      <ReturnDialog stopId={id} items={items} open={returnOpen} onOpenChange={setReturnOpen} />
       <OccurrenceDialog stopId={id} open={occOpen} onOpenChange={setOccOpen} />
       <NotDeliveredDialog stopId={id} open={failOpen} onOpenChange={setFailOpen} onDone={goOn} />
 

@@ -50,7 +50,6 @@ export function ChecklistRunner({ stopId }: { stopId: string }) {
     try {
       const pos = await getPos();
       await save.mutateAsync({ itemId: item.id, value, ...pos, ...extra });
-      toast.success("Registrado");
       return true;
     } catch (e: any) { toast.error(e?.message || "Falha ao salvar"); return false; }
     finally { setBusy(null); }

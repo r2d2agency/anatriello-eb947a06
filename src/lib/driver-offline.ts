@@ -108,7 +108,7 @@ function apply(key: string, d: Json, o: Op) {
     if (r) r.status = action === "start" ? "em_andamento" : "concluida";
   } else if (kind === "timeclock" && key === "/timeclock/today") d.push({ id: o.op, kind: b.kind, punched_at: iso(o), lat: b.lat });
   else if (kind === "damages" && key === "/damages/mine") d.unshift({ id: o.op, ...b, created_at: iso(o) });
-  else if (kind === "returns" && key === "/returns/mine") d.unshift({ id: o.op, ...b, created_at: iso(o) });
+  else if (kind === "returns" && key === "/returns/mine") d.unshift({ id: o.op, ...b, photos: undefined, created_at: iso(o) });
 }
 
 function overlay(key: string, data: Json, except?: Op) {
@@ -204,7 +204,7 @@ const keep = (o: Op) => store("queue", "readwrite", (s) => { s.put(o); }).catch(
 const LABEL: Record<string, string> = {
   checkin: "Chegada", media: "Foto", signature: "Assinatura", checkout: "Conclusão da entrega", fail: "Não entregue", occurrence: "Ocorrência",
   checklist: "Checklist", freezer: "Resposta do freezer", start: "Início da rota", finish: "Fim da rota",
-  timeclock: "Ponto", damages: "Avaria", returns: "Devolução",
+  timeclock: "Ponto", damages: "Avaria", returns: "Devolução ou troca",
 };
 
 // O servidor recusou algo que a pessoa já tinha como feito: tira da fila o que era da mesma entrega e avisa o supervisor
@@ -216,7 +216,7 @@ async function giveUp(o: Op, reason: string) {
   await drop(group);
   const report: Op = {
     op: crypto.randomUUID(), driver: o.driver, path: `${BASE}/sync-problem`, at: o.at, tries: 0, deferred: true,
-    body: { stop_id: kind === "stops" ? id : null, what: what || LABEL[action], error: reason },
+    body: { stop_id: kind === "stops" ? id : o.body?.stop_id || null, what: what || LABEL[action], error: reason },
   };
   report.id = (await store<IDBValidKey>("queue", "readwrite", (s) => s.add(report)).catch(() => undefined)) as number | undefined;
   ops.push(report);

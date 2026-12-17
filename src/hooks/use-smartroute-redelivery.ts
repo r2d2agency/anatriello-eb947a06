@@ -18,7 +18,7 @@ export function useDecideRedelivery() {
   return useMutation({
     mutationFn: ({ id, ...body }: { id: string; action: 'reentregar' | 'devolver'; date?: string }) =>
       api<{ ok: boolean; waiting?: boolean }>(`${BASE}/redeliveries/${id}`, { method: 'POST', body }),
-    onSettled: () => { for (const k of ['sr-redeliveries', 'sr-day-board']) qc.invalidateQueries({ queryKey: [k] }); },
+    onSettled: () => { for (const k of ['sr-redeliveries', 'sr-day-board', 'sr-returns']) qc.invalidateQueries({ queryKey: [k] }); },
   });
 }
 

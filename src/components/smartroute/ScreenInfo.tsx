@@ -11,7 +11,8 @@ const TEXTS: Record<string, string[]> = {
   "/smartroute/rotas": ["Consulta das rotas de qualquer data, com romaneio em PDF, link de rastreio e o replay do caminho feito.", "Para trocar motorista e ordem, use Rotas do Dia."],
   "/smartroute/replay": ["O caminho que o motorista fez nesta rota. Toque em uma parada no mapa para ver fotos, assinatura e checklist."],
   "/smartroute/monitoramento": ["Acompanhamento ao vivo: onde está cada motorista, alertas e os últimos acontecimentos.", "A posição só aparece com o aplicativo aberto no celular do motorista."],
-  "/smartroute/ocorrencias": ["Problemas avisados pelos motoristas, com prazo para resolver.", "Em Registros do motorista ficam ponto, avarias e devoluções. Em Catálogo você define os tipos e se exigem foto."],
+  "/smartroute/devolucoes": ["Tudo o que voltou do cliente. O caso fecha sozinho quando não falta nada.", "O depósito confere a chegada. Na troca, escolha o dia de levar o produto novo: ele entra sozinho na rota. Na devolução, diga se há desconto."],
+  "/smartroute/ocorrencias": ["Problemas avisados pelos motoristas, com prazo para resolver.", "Em Registros do motorista ficam ponto e avarias. Em Catálogo você define os tipos e se exigem foto."],
   "/smartroute/pos-analise": ["Depois que a rota termina, a IA avalia como foi: o que atrasou, o que deu certo e o que melhorar.", "Precisa da IA configurada."],
   "/smartroute/pdvs": ["Cadastro dos clientes que recebem entrega e as regras de cada um: horário, dias, tempo de descarga e se tem freezer.", "Com freezer \"Sim\", o checklist do freezer aparece sozinho para o motorista."],
   "/smartroute/checklists": ["As perguntas e fotos que o motorista responde na entrega. As obrigatórias travam a conclusão enquanto não forem respondidas.", "Em Para quais clientes você define onde cada checklist aparece."],
@@ -34,7 +35,7 @@ const TEXTS: Record<string, string[]> = {
   "/entregador/entrega": ["Siga as abas da esquerda para a direita: chegar, checklist, fotos, assinar e finalizar. O próximo passo abre sozinho.", "Faltou algum produto? Em Finalizar, toque em Faltou produto e acerte a quantidade. Se nada foi entregue, toque em Não entregue."],
   "/entregador/ponto": ["Registre entrada, pausa, retorno e saída. O próximo registro já aparece no botão maior."],
   "/entregador/avaria": ["Para produto danificado na carga. Precisa de pelo menos uma foto. O supervisor vê o registro."],
-  "/entregador/devolucao": ["Para o que voltou do cliente. Escolha a rota e a parada, o motivo e os itens."],
+  "/entregador/devolucao": ["Para o que volta do cliente, mesmo de entrega antiga. Na troca, diga se já deixou o produto novo.", "É o mesmo registro do botão Devolução ou troca, dentro da entrega. Entregue o produto no depósito ao voltar."],
   "/entregador/historico": ["Suas últimas entregas, pontos, avarias e devoluções."],
 };
 TEXTS["/entregador/home"] = TEXTS["/entregador"];

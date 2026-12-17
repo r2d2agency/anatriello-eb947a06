@@ -7,13 +7,14 @@ import { Clock, PackageCheck, PackageX, RotateCcw, History as HistoryIcon } from
 import { useDriverAuth, driverApi } from "@/contexts/DriverAuthContext";
 import DriverBottomNav from "@/components/entregador/DriverBottomNav";
 
-type Row = { id: string; kind: "entrega" | "ponto" | "avaria" | "devolucao"; subtype: string; at: string; description?: string };
+type Row = { id: string; kind: "entrega" | "ponto" | "avaria" | "devolucao" | "troca"; subtype: string; at: string; description?: string };
 
 const meta: Record<string, { Icon: any; color: string; label: string }> = {
   entrega:   { Icon: PackageCheck, color: "text-emerald-600 bg-emerald-50", label: "Entrega" },
   ponto:     { Icon: Clock,     color: "text-blue-600 bg-blue-50",     label: "Ponto" },
   avaria:    { Icon: PackageX,  color: "text-orange-600 bg-orange-50", label: "Avaria" },
   devolucao: { Icon: RotateCcw, color: "text-purple-600 bg-purple-50", label: "Devolução" },
+  troca:     { Icon: RotateCcw, color: "text-purple-600 bg-purple-50", label: "Troca" },
 };
 
 export default function EntregadorHistorico() {

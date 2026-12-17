@@ -1,4 +1,4 @@
-// Ponto, avarias e devoluções registrados pelo app do motorista
+// Ponto e avarias registrados pelo app do motorista
 import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -30,7 +30,7 @@ export function DriverRecords() {
           <SelectItem value="1">Hoje</SelectItem><SelectItem value="7">Últimos 7 dias</SelectItem><SelectItem value="30">Últimos 30 dias</SelectItem>
         </SelectContent>
       </Select>
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader><CardTitle className="text-base">Avarias ({data.damages.length})</CardTitle></CardHeader>
           <CardContent className="space-y-2 max-h-[600px] overflow-y-auto">
@@ -40,20 +40,6 @@ export function DriverRecords() {
                 <div className="flex justify-between gap-2"><b>{d.damage_type}</b><Badge variant="outline" className="capitalize">{d.severity}</Badge></div>
                 <div className="text-xs text-muted-foreground">{[d.driver_name, when(d.at), d.route_code].filter(Boolean).join(" · ")}</div>
                 {d.description && <div className="text-xs mt-1">{d.description}</div>}
-                <Photos list={d.photos} />
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-base">Devoluções ({data.returns.length})</CardTitle></CardHeader>
-          <CardContent className="space-y-2 max-h-[600px] overflow-y-auto">
-            {!data.returns.length && <Empty />}
-            {data.returns.map((d: any) => (
-              <div key={d.id} className="border rounded p-3 text-sm">
-                <b>{d.reason}</b>
-                <div className="text-xs text-muted-foreground">{[d.driver_name, when(d.at), d.pdv_name, d.route_code].filter(Boolean).join(" · ")}</div>
-                {(d.items || []).map((it: any, i: number) => <div key={i} className="text-xs mt-1">{it.quantidade} × {it.descricao}</div>)}
                 <Photos list={d.photos} />
               </div>
             ))}

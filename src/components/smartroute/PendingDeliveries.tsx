@@ -66,7 +66,7 @@ function Row({ x, nextDay }: { x: PendingDelivery; nextDay: string }) {
           </span>
         ) : <Button size="sm" variant="outline" disabled={decide.isPending} onClick={() => setOther(true)}>Outro dia</Button>}
         <Button size="sm" variant="outline" disabled={decide.isPending}
-          onClick={() => { if (confirm(`Devolver de vez o pedido de ${x.name}? Ele não será reentregue.`)) go("devolver"); }}>Devolver</Button>
+          onClick={() => { if (confirm(`Devolver de vez o pedido de ${x.name}? Ele não será reentregue e passa para Devoluções e Trocas, até o depósito conferir.`)) go("devolver"); }}>Devolver</Button>
       </div>
       <Dialog open={detail} onOpenChange={setDetail}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">

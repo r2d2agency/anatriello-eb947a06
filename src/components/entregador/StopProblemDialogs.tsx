@@ -18,7 +18,7 @@ const FAIL_REASONS = [
   { code: "outro", label: "Outro motivo" },
 ];
 
-function PhotoField({ photo, onChange, required }: { photo: string | null; onChange: (p: string | null) => void; required?: boolean }) {
+export function PhotoField({ photo, onChange, required }: { photo: string | null; onChange: (p: string | null) => void; required?: boolean }) {
   const take = async () => {
     try { const p = await pickPhoto(); if (p) onChange(p); } catch (e: any) { toast.error(e.message); }
   };

@@ -96,6 +96,26 @@ export function useOccurrenceCatalog(enabled = true) {
   });
 }
 
+export interface MyReturn {
+  id: string; stop_id: string | null; kind: 'devolucao' | 'troca'; reason: string; items: Array<{ description: string; qty: number }>; pdv_name?: string | null;
+  needs_receipt?: boolean; received_at?: string | null; closed_at?: string | null; created_at: string;
+}
+export const useMyReturns = () => useQuery<MyReturn[]>({ ...ANY_NET, queryKey: ['sr-stop-returns'], queryFn: () => driverApi(`${BASE}/returns/mine`) });
+export const useProductNames = () => useQuery<string[]>({ ...ANY_NET, queryKey: ['sr-driver-products'], queryFn: () => driverApi(`${BASE}/products`), staleTime: 3600000 });
+
+/** Devolução ou troca. Vale com a entrega aberta ou já finalizada. */
+export function useCreateReturn() {
+  const qc = useQueryClient();
+  return useMutation({
+    ...ANY_NET,
+    mutationFn: (body: {
+      stop_id: string; kind: string; reason: string; note?: string; items: Array<{ description: string; unit?: string; qty: number }>;
+      photos: string[]; replaced_now: boolean; lat?: number; lng?: number;
+    }) => driverApi(`${BASE}/returns`, { method: 'POST', body }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['sr-stop-returns'] }),
+  });
+}
+
 export function useStopFail(stopId: string) {
   const qc = useQueryClient();
   return useMutation({

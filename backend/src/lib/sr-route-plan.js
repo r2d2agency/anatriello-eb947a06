@@ -362,7 +362,7 @@ export async function prepareAfterImport(routeId, org, day) {
 export async function organizeDay(date, reason, after) {
   // Reentrega que ficou sem rota ganha uma agora
   const { placeRedeliveries } = await import('./sr-redelivery.js');
-  const waiting = await query(`SELECT DISTINCT organization_id AS org FROM smartroute_orders WHERE delivery_date=$1 AND redelivery_of IS NOT NULL AND status='pendente' AND route_stop_id IS NULL`, [date]);
+  const waiting = await query(`SELECT DISTINCT organization_id AS org FROM smartroute_orders WHERE delivery_date=$1 AND COALESCE(redelivery_of,return_id) IS NOT NULL AND status='pendente' AND route_stop_id IS NULL`, [date]);
   for (const w of waiting.rows) await placeRedeliveries(w.org, date, { createMissing: true });
   const r = await query(
     `SELECT r.id, r.organization_id FROM smartroute_routes r

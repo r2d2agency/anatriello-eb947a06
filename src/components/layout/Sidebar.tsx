@@ -74,6 +74,7 @@ import {
   Target as TargetIcon,
   Star,
   Phone,
+  RotateCcw,
 } from "lucide-react";
 import { API_URL, getAuthToken } from "@/lib/api";
 import { useAuth } from "@/contexts/AuthContext";
@@ -222,6 +223,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Dashboard", href: "/smartroute", icon: LayoutDashboard, pageKey: 'sr_dashboard' },
       { name: "Importar Romaneio", href: "/smartroute/importar-romaneio", icon: FileUp, pageKey: 'sr_rotas' },
       { name: "Rotas do Dia", href: "/smartroute/rotas-do-dia", icon: RouteIcon, pageKey: 'sr_rotas' },
+      { name: "Devoluções e Trocas", href: "/smartroute/devolucoes", icon: RotateCcw, pageKey: 'sr_devolucoes' },
       { name: "Todas as Rotas", href: "/smartroute/rotas", icon: RouteIcon, pageKey: 'sr_rotas' },
       { name: "Mapa ao Vivo", href: "/smartroute/mapa", icon: Map, pageKey: 'sr_mapa' },
       { name: "Torre de Controle", href: "/smartroute/monitoramento", icon: Radio, pageKey: 'sr_mapa' },

@@ -10,6 +10,7 @@ import {
   logEvent, buildNavLink, effectivePodDocument,
 } from '../lib/sr-journey.js';
 import { resolveTemplatesForStop, ocrProductImage, cleanProduct, isoDate } from '../lib/sr-checklists.js';
+import { createReturn, productNames } from '../lib/sr-returns.js';
 import { splitDelivery, missingText } from '../lib/sr-redelivery.js';
 import { notifyCustomers, notifySupervisor } from '../lib/sr-notify.js';
 import { PlanError, spDate } from '../lib/sr-route-plan.js';
@@ -123,7 +124,7 @@ async function myRoutes(driverId) {
 const STOP_FIELDS = `s.*, p.name AS pdv_name, p.address AS pdv_address, p.city AS pdv_city,
   p.lat AS pdv_lat, p.lng AS pdv_lng, p.geocode_precision, p.contact_name, p.contact_phone,
   p.delivery_window, p.delivery_window_start, p.delivery_window_end, p.notes AS pdv_notes, p.has_freezer,
-  o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes, o.redelivery_of IS NOT NULL AS is_redelivery`;
+  o.order_number, o.weight_kg, o.volume_m3, o.value_cents, o.items, o.notes AS order_notes, o.redelivery_of IS NOT NULL AS is_redelivery, o.return_id IS NOT NULL AS is_exchange`;
 
 async function routeDetail(id, driverId) {
   const r = (await query(
@@ -204,7 +205,8 @@ router.get('/offline', async (req, res) => {
   try {
     const org = req.organizationId;
     const routes = await myRoutes(req.driverId);
-    const files = { '/my-routes': routes, '/occurrence-types': await occurrenceTypes(org), '/timeclock/today': await punchesOf(req.driverId, spDate()) };
+    const files = { '/my-routes': routes, '/occurrence-types': await occurrenceTypes(org), '/timeclock/today': await punchesOf(req.driverId, spDate()),
+      '/returns/mine': await myReturns(req.driverId), '/products': await productNames(org) };
     for (const x of routes.filter((r) => r.status !== 'concluida')) {
       const r = await routeDetail(x.id, req.driverId);
       if (!r) continue;
@@ -821,36 +823,40 @@ router.get('/damages/mine', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// -------- Devoluções --------
+// -------- Devoluções e trocas --------
+const myReturns = async (driverId) => (await query(
+  `SELECT x.id, x.stop_id, x.kind, x.reason, x.items, x.replaced_now, x.needs_receipt, x.received_at, x.closed_at, x.created_at, p.name AS pdv_name
+     FROM smartroute_delivery_returns x LEFT JOIN smartroute_pdvs p ON p.id=x.pdv_id WHERE x.driver_id=$1 ORDER BY x.created_at DESC LIMIT 60`, [driverId])).rows;
+
 router.post('/returns', async (req, res) => {
   try {
-    const { stop_id, route_id, reason, items, photos, receiver_name, lat, lng } = req.body || {};
-    if (!reason) return res.status(400).json({ error: 'reason obrigatório' });
-    const r = await query(
-      `INSERT INTO smartroute_delivery_returns
-        (organization_id, driver_id, route_id, stop_id, reason, items, photos, receiver_name, lat, lng, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11) RETURNING *`,
-      [req.organizationId, req.driverId, route_id || null, stop_id || null,
-       reason, JSON.stringify(items || []), JSON.stringify(photos || []),
-       receiver_name || null, lat, lng, req.at]);
-    try {
-      await logEvent({
-        routeId: route_id || null, stopId: stop_id || null, driverId: req.driverId, at: req.at,
-        organizationId: req.organizationId, eventType: 'delivery_return',
-        payload: { reason, items_count: (items || []).length }, lat, lng,
-      });
-    } catch { /* noop */ }
-    res.json(r.rows[0]);
-  } catch (e) { logError('driver.returns.create', e); res.status(500).json({ error: e.message }); }
+    const b = req.body || {};
+    const s = b.stop_id ? (await query(
+      `SELECT s.id, s.route_id, s.pdv_id, r.driver_id FROM smartroute_route_stops s JOIN smartroute_routes r ON r.id=s.route_id WHERE s.id::text=$1 AND r.organization_id=$2`,
+      [String(b.stop_id), req.organizationId])).rows[0] : null;
+    if (b.stop_id && (!s || (s.driver_id !== req.driverId && !req.offline))) return res.status(403).json({ error: 'Esta entrega não está mais na sua rota.' });
+    if (b.kind && !s) return res.status(400).json({ error: 'Escolha o cliente' });
+    const who = (await query(`SELECT full_name FROM smartroute_drivers WHERE id=$1`, [req.driverId])).rows[0]?.full_name;
+    const r = await createReturn({ query }, req.organizationId, {
+      kind: b.kind, driverId: req.driverId, routeId: s?.route_id, stopId: s?.id, pdvId: s?.pdv_id, items: b.items, reason: b.reason, note: b.note, photos: b.photos,
+      receiver: b.receiver_name, replacedNow: b.replaced_now, lat: b.lat, lng: b.lng, at: req.at, by: who, strict: !!b.kind });
+    await logEvent({
+      routeId: s?.route_id || null, stopId: s?.id || null, driverId: req.driverId, at: req.at, organizationId: req.organizationId, eventType: 'delivery_return',
+      payload: { kind: r.kind, reason: r.reason, items_count: r.items.length }, lat: b.lat, lng: b.lng,
+    }).catch(() => {});
+    res.json(r);
+  } catch (e) {
+    if (e instanceof PlanError) return res.status(e.status).json({ error: e.message });
+    logError('driver.returns.create', e); res.status(500).json({ error: e.message });
+  }
 });
 
 router.get('/returns/mine', async (req, res) => {
-  try {
-    const r = await query(
-      `SELECT * FROM smartroute_delivery_returns WHERE driver_id=$1 ORDER BY created_at DESC LIMIT 100`,
-      [req.driverId]);
-    res.json(r.rows);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  try { res.json(await myReturns(req.driverId)); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/products', async (req, res) => {
+  try { res.json(await productNames(req.organizationId)); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // O celular guardou um registro sem internet e o sistema não pôde aceitar: ninguém fica sem saber
@@ -888,7 +894,7 @@ router.get('/history', async (req, res) => {
       query(`SELECT id, 'avaria'::text AS kind, damage_type AS subtype, created_at AS at, description
              FROM smartroute_cargo_damages WHERE driver_id=$1
              ORDER BY created_at DESC LIMIT 30`, [req.driverId]),
-      query(`SELECT id, 'devolucao'::text AS kind, reason AS subtype, created_at AS at, NULL::text AS description
+      query(`SELECT id, COALESCE(kind,'devolucao') AS kind, reason AS subtype, created_at AS at, (SELECT name FROM smartroute_pdvs WHERE id=smartroute_delivery_returns.pdv_id) AS description
              FROM smartroute_delivery_returns WHERE driver_id=$1
              ORDER BY created_at DESC LIMIT 30`, [req.driverId]),
     ]);

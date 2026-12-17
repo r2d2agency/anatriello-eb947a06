@@ -91,9 +91,15 @@ export default function SmartRouteRotasDoDia() {
 
         <PendingDeliveries />
 
+        {(data?.returns_open || 0) > 0 && (
+          <Link to="/smartroute/devolucoes" className="block text-sm rounded-lg border p-3 hover:bg-muted">
+            <b>{data!.returns_open} {data!.returns_open === 1 ? "devolução ou troca" : "devoluções e trocas"} em aberto.</b> <span className="underline">Ver o que falta</span>
+          </Link>
+        )}
+
         {(data?.redeliveries_waiting.length || 0) > 0 && (
           <p className="text-sm rounded-lg border p-3">
-            <b>{data!.redeliveries_waiting.length} reentrega(s) marcada(s) para este dia:</b> {data!.redeliveries_waiting.map((x) => x.name).join(", ")}.
+            <b>{data!.redeliveries_waiting.length} reentrega(s) ou troca(s) marcada(s) para este dia:</b> {data!.redeliveries_waiting.map((x) => x.name).join(", ")}.
             {" "}Entram na rota do mesmo motorista quando o romaneio for importado. Sem romaneio até as 20h da véspera, o sistema cria uma rota para elas.
           </p>
         )}
@@ -314,6 +320,7 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
         <div className="text-xs">
           {s.status === "pendente" ? <>Chega <b>{hour(s.eta_min)}</b></> : <b>{done}</b>}
           {s.is_redelivery && <> · <b className="text-blue-700 dark:text-blue-400">reentrega</b></>}
+          {s.is_exchange && <> · <b className="text-blue-700 dark:text-blue-400">troca</b></>}
           {s.redelivery_status && ` · ${{ aguardando: "espera sua decisão", reagendada: "reentrega marcada", devolvida: "devolvido" }[s.redelivery_status]}`}
           {info && ` · ${info}`}{s.order_number && ` · pedido ${s.order_number}`}
         </div>
@@ -334,7 +341,7 @@ function StopRow({ route, stop: s, index, canEdit, canUp, canDown, busy, alert, 
             <Star className={`w-4 h-4 ${urgent ? "fill-amber-400 text-amber-500" : "text-muted-foreground"}`} />
           </Button>
           <Button size="icon" variant="ghost" className="h-9 w-9" disabled={busy || remove.isPending} aria-label={`Tirar ${s.name} da rota`} title="Tirar da rota"
-            onClick={() => { if (confirm(s.is_redelivery ? `Tirar a reentrega de ${s.name} desta rota? Ela volta para o quadro de não entregues.` : `Tirar ${s.name} desta rota? O pedido volta para a lista de pendentes.`)) remove.mutate({ routeId: route.id, stopId: s.id }, { onError: fail }); }}>
+            onClick={() => { if (confirm(s.is_redelivery ? `Tirar a reentrega de ${s.name} desta rota? Ela volta para o quadro de não entregues.` : s.is_exchange ? `Tirar a troca de ${s.name} desta rota? Ela volta para Devoluções e Trocas, para escolher outra data.` : `Tirar ${s.name} desta rota? O pedido volta para a lista de pendentes.`)) remove.mutate({ routeId: route.id, stopId: s.id }, { onError: fail }); }}>
             <Trash2 className="w-4 h-4 text-destructive" />
           </Button>
         </div>

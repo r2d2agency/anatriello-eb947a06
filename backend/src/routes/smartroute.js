@@ -12,6 +12,7 @@ import {
   normalize, routeDateFor, spDate, spMinutes,
 } from '../lib/sr-route-plan.js';
 
+import { countOpenReturns, listReturns, returnPhotos, stepReturn } from '../lib/sr-returns.js';
 import { decideRedelivery, pendingDecisions, undoRedelivery, waitingForRoute } from '../lib/sr-redelivery.js';
 import { getWhatsappSettings, saveWhatsappSettings, sendTest, usableConnections } from '../lib/sr-notify.js';
 import { isTestMode } from '../lib/test-mode.js';
@@ -611,6 +612,23 @@ export async function ensureSmartRouteTables() {
     );
     CREATE INDEX IF NOT EXISTS idx_srdr_driver ON smartroute_delivery_returns(driver_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_srdr_org ON smartroute_delivery_returns(organization_id, created_at DESC);
+    -- Devolução e troca como um caso que fica aberto até resolver (lib/sr-returns.js)
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS kind TEXT;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS pdv_id UUID;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS note TEXT;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS replaced_now BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS replacement_order_id UUID;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS needs_receipt BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS received_by TEXT;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS destination TEXT;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS finance TEXT;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+    ALTER TABLE smartroute_delivery_returns ADD COLUMN IF NOT EXISTS history JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE smartroute_orders ADD COLUMN IF NOT EXISTS return_id UUID;
+    -- Registros feitos antes de existir acompanhamento entram como resolvidos
+    UPDATE smartroute_delivery_returns x SET kind='devolucao', closed_at=created_at, pdv_id=COALESCE(pdv_id,(SELECT pdv_id FROM smartroute_route_stops WHERE id=x.stop_id)) WHERE kind IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_srdr_open ON smartroute_delivery_returns(organization_id) WHERE closed_at IS NULL;
 
     CREATE INDEX IF NOT EXISTS idx_sr_rday ON smartroute_route_days(route_id, date);
     CREATE INDEX IF NOT EXISTS idx_sr_orders_route_date ON smartroute_orders(route_id, delivery_date, sequence);
@@ -1221,10 +1239,10 @@ router.get('/day-board', async (req, res) => {
     const stops = (await query(
       `SELECT s.id, s.route_id, s.sequence, s.status, s.eta_min, s.locked, p.id AS pdv_id, p.name, p.address, p.city, p.lat, p.lng, p.geocode_precision,
               p.delivery_window, p.delivery_window_start, p.delivery_window_end, o.order_number, o.value_cents, o.priority,
-              s.partial, s.redelivery_status, o.redelivery_of IS NOT NULL AS is_redelivery
+              s.partial, s.redelivery_status, o.redelivery_of IS NOT NULL AS is_redelivery, o.return_id IS NOT NULL AS is_exchange
          FROM smartroute_route_stops s LEFT JOIN smartroute_pdvs p ON p.id=s.pdv_id LEFT JOIN smartroute_orders o ON o.id=s.order_id
         WHERE s.route_id = ANY($1::uuid[]) ORDER BY s.sequence`, [routes.map((r) => r.id)])).rows;
-    res.json({ date, today: spDate(), past_rule: spMinutes() >= 20 * 60, redeliveries_waiting: await waitingForRoute(orgId(req), date), routes: routes.map((r) => ({ ...r, stops: stops.filter((s) => s.route_id === r.id) })) });
+    res.json({ date, today: spDate(), past_rule: spMinutes() >= 20 * 60, returns_open: await countOpenReturns(orgId(req)), redeliveries_waiting: await waitingForRoute(orgId(req), date), routes: routes.map((r) => ({ ...r, stops: stops.filter((s) => s.route_id === r.id) })) });
   } catch (e) { planFail(res, e, 'smartroute.dayBoard'); }
 });
 
@@ -1542,6 +1560,17 @@ router.get('/redeliveries', async (req, res) => {
 });
 router.post('/redeliveries/:stopId', async (req, res) => {
   try { res.json(await decideRedelivery(req.params.stopId, orgId(req), req.body || {}, req.user)); } catch (e) { planFail(res, e, 'smartroute.decideRedelivery'); }
+});
+
+// ============ Devoluções e trocas ============
+router.get('/returns', async (req, res) => {
+  try { res.json(await listReturns(orgId(req), { closed: req.query.closed === '1', search: req.query.q })); } catch (e) { planFail(res, e, 'smartroute.returns'); }
+});
+router.get('/returns/:id/photos', async (req, res) => {
+  try { res.json(await returnPhotos(req.params.id, orgId(req))); } catch (e) { planFail(res, e, 'smartroute.returnPhotos'); }
+});
+router.post('/returns/:id', async (req, res) => {
+  try { res.json(await stepReturn(req.params.id, orgId(req), req.body || {}, req.user)); } catch (e) { planFail(res, e, 'smartroute.stepReturn'); }
 });
 
 // ============ Avisos no WhatsApp ============
@@ -1978,7 +2007,7 @@ export async function ensureDefaultOccurrenceTypes(org) {
   }
 }
 
-// O que o motorista registrou pelo app: ponto, avarias e devoluções
+// O que o motorista registrou pelo app: ponto e avarias (devoluções e trocas têm tela própria)
 router.get('/driver-records', async (req, res) => {
   try {
     const org = orgId(req);
@@ -1991,12 +2020,11 @@ router.get('/driver-records', async (req, res) => {
         ORDER BY x.${at} DESC LIMIT 300`, [org, from]);
     const extra = `x.photos, (SELECT code FROM smartroute_routes WHERE id=x.route_id) AS route_code,
       (SELECT p.name FROM smartroute_route_stops s JOIN smartroute_pdvs p ON p.id=s.pdv_id WHERE s.id=x.stop_id) AS pdv_name`;
-    const [timeclock, damages, returns] = await Promise.all([
+    const [timeclock, damages] = await Promise.all([
       list('smartroute_driver_timeclock', 'x.kind', 'punched_at'),
       list('smartroute_cargo_damages', `x.damage_type, x.severity, x.description, ${extra}`, 'created_at'),
-      list('smartroute_delivery_returns', `x.reason, x.items, x.receiver_name, ${extra}`, 'created_at'),
     ]);
-    res.json({ timeclock: timeclock.rows, damages: damages.rows, returns: returns.rows });
+    res.json({ timeclock: timeclock.rows, damages: damages.rows });
   } catch (e) { logError('sr.driver-records', e); res.status(500).json({ error: e.message }); }
 });
 

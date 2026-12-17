@@ -54,7 +54,7 @@ A ordem pode ser mudada mesmo com o motorista na rua. Entrega já atendida não 
 Entrega não feita ou feita em parte aparece no alto de Rotas do Dia, em **Não entregues: o que fazer?**. Para cada uma, escolha:
 
 - **Reentregar** no próximo dia, ou em **Outro dia**. Só o que faltou entra, sozinho, na rota do mesmo motorista. Se ele não tiver rota naquele dia, a regra das 20h cria uma só de reentregas.
-- **Devolver**: encerra o pedido.
+- **Devolver**: encerra o pedido e abre um caso em **Devoluções e Trocas**, para o depósito conferir.
 
 Se tirar uma reentrega da rota, ela volta para este quadro.
 
@@ -98,13 +98,14 @@ Em **PDVs / Clientes**:
 - Mostra a ordem e a hora prevista de chegada. Se o supervisor mudar a ordem, a tela se atualiza sozinha.
 - Em cada entrega, na ordem: **Chegar** (mapa e check-in pelo GPS), **Checklist** (quando houver), **Fotos**, **Assinar** e **Finalizar**. Mostra também os produtos e o horário do cliente.
 - **Faltou produto**, dentro de Finalizar: o motorista acerta a quantidade que ficou com o cliente e diz o motivo. Vira entrega parcial.
+- **Devolução ou troca**: motivo, produto, quantidade e foto. Serve também para produto de entrega antiga, como vencido ou estufado. Na troca, o motorista diz se já deixou o produto novo ou se é para levar depois. Também funciona sem internet.
 - **Ocorrência** avisa o supervisor e a entrega continua. **Não entregue** encerra a parada com o motivo, quando nada foi entregue.
 - A rota só pode ser concluída quando não houver entrega em aberto.
 - **Funciona sem internet.** Depois de aberto uma vez com sinal, o dia inteiro fica guardado no celular. Chegada, checklist, fotos, assinatura, conclusão e ponto são guardados com a hora certa e enviados sozinhos, na ordem, quando o sinal volta. Uma faixa no alto mostra quantos registros faltam enviar.
 - Sem internet não funcionam: o comprovante em PDF e a leitura automática da foto do produto (o sistema lê quando a foto chegar).
 - Se o sistema não puder aceitar um registro feito sem sinal, por exemplo porque a entrega saiu da rota, ele vira uma ocorrência para o supervisor.
 - Não desinstale o aplicativo nem limpe os dados do navegador com registros na fila: eles ainda estão só no celular.
-- Ponto, avarias e devoluções aparecem para o supervisor em **Ocorrências & SLA → Registros do motorista**.
+- Ponto e avarias aparecem para o supervisor em **Ocorrências & SLA → Registros do motorista**.
 
 ---
 
@@ -119,7 +120,21 @@ Em **PDVs / Clientes**:
 
 ---
 
-## 8. Avisos no WhatsApp
+## 8. Devoluções e Trocas
+
+Cada registro fica **em aberto** até resolver tudo, e mostra só o que falta:
+
+1. **Depósito:** alguém confere a chegada do produto e diz se vai para descarte ou volta ao estoque.
+2. **Produto novo**, na troca que não foi feita na hora: escolha o dia. A entrega entra sozinha na rota do mesmo motorista e, quando for entregue, o passo se completa.
+3. **Desconto**, na devolução: diga se o cliente precisa. Se precisar, o caso fica aberto até alguém marcar que foi feito.
+
+Sem nada faltando, o caso vai sozinho para **Resolvidos**. Em **Ver** ficam a foto e o histórico de quem fez cada passo. Caso aberto há 3 dias ou mais fica destacado.
+
+Para dar acesso só a esta tela a quem trabalha no depósito, marque **Devoluções e Trocas** no perfil de permissão da pessoa.
+
+---
+
+## 9. Avisos no WhatsApp
 
 Em **Configurações → Avisos no WhatsApp**:
 
@@ -131,7 +146,7 @@ Em **Últimos avisos** aparece o que foi enviado e o que não foi, com o motivo.
 
 ---
 
-## 9. Perguntas frequentes
+## 10. Perguntas frequentes
 
 **O motorista do romaneio faltou. E agora?**
 Em Rotas do Dia, troque o motorista. O apelido do romaneio continua ligado à pessoa de sempre.
