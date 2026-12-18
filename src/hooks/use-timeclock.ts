@@ -462,6 +462,15 @@ export function useTimeBankStatement(employee_id?: string, start?: string, end?:
   });
 }
 
+export function useRecalcPeriod() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { start: string; end: string; company_id?: string; employee_id?: string }) =>
+      api<{ ok: boolean; employees: number; recalculated: number; failures: any[] }>('/api/timeclock/recalc', { method: 'POST', body }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['timeclock'] }),
+  });
+}
+
 export async function downloadTimeclockCsv(endpoint: string, filename: string) {
   const token = localStorage.getItem('auth_token') || localStorage.getItem('promotor_token');
   const url = `${(import.meta.env.VITE_API_URL || '').replace(/\/$/, '')}${endpoint}`;

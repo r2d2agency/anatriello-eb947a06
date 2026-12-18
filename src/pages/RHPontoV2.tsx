@@ -17,7 +17,7 @@ import {
   useTimeBankSummary, useTimeBankEntries, useAddTimeBankManual,
   useHolidays, useCreateHoliday, useDeleteHoliday, useImportNationalHolidays,
   useAdjustmentRequests, useReviewAdjustmentRequest,
-  useReportSummary, useReportAbsencesLates, useTimeBankStatement, downloadTimeclockCsv,
+  useReportSummary, useReportAbsencesLates, useTimeBankStatement, downloadTimeclockCsv, useRecalcPeriod,
   useClosings, useCreateClosing, useDeleteClosing,
 } from '@/hooks/use-timeclock';
 import { useCompanies } from '@/hooks/use-companies';
@@ -37,6 +37,7 @@ const STATUS_COLORS: Record<string, string> = {
   falta: 'bg-red-500/10 text-red-700 dark:text-red-300',
   feriado: 'bg-purple-500/10 text-purple-700 dark:text-purple-300',
   folga: 'bg-muted text-muted-foreground',
+  sem_controle: 'bg-muted text-muted-foreground',
 };
 
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
@@ -605,6 +606,7 @@ function RelatoriosTab() {
   const [start, setStart] = useState(() => format(startOfMonth(new Date()), 'yyyy-MM-dd'));
   const [end, setEnd] = useState(() => format(endOfMonth(new Date()), 'yyyy-MM-dd'));
   const [sub, setSub] = useState<'consolidado' | 'faltas' | 'banco'>('consolidado');
+  const recalcMut = useRecalcPeriod();
 
   const filters = {
     start, end,
@@ -631,6 +633,25 @@ function RelatoriosTab() {
   const buildQs = () => new URLSearchParams(
     Object.entries(filters).filter(([, v]) => v) as [string, string][]
   ).toString();
+
+  const runRecalc = async () => {
+    if (!start || !end) { toast({ title: 'Informe o período', variant: 'destructive' }); return; }
+    if (!confirm(`Recalcular o ponto de ${start} a ${end}${employeeId !== 'all' ? ' para o colaborador selecionado' : ' para todos os colaboradores ativos'}?`)) return;
+    try {
+      const r = await recalcMut.mutateAsync({
+        start, end,
+        company_id: companyId !== 'all' ? companyId : undefined,
+        employee_id: employeeId !== 'all' ? employeeId : undefined,
+      });
+      toast({
+        title: 'Período recalculado',
+        description: `${r.recalculated}/${r.employees} colaboradores atualizados${r.failures?.length ? ` · ${r.failures.length} com erro` : ''}.`,
+        ...(r.failures?.length ? { variant: 'destructive' as const } : {}),
+      });
+    } catch (e: any) {
+      toast({ title: 'Erro ao recalcular', description: e?.message || 'Falha', variant: 'destructive' });
+    }
+  };
 
   const totals = useMemo(() => {
     if (!summary?.rows) return null;
@@ -682,6 +703,12 @@ function RelatoriosTab() {
             <div className="flex items-end">
               <Button className="w-full" variant="outline" onClick={() => runCsv(`/api/timeclock/reports/payroll.csv?${buildQs()}`, `folha-${start}_${end}.csv`)}>
                 <Download className="h-4 w-4 mr-1" /> CSV Folha
+              </Button>
+            </div>
+            <div className="flex items-end md:col-span-5">
+              <Button className="w-full md:w-auto" variant="secondary" onClick={runRecalc} disabled={recalcMut.isPending}>
+                <History className="h-4 w-4 mr-1" />
+                {recalcMut.isPending ? 'Recalculando…' : 'Recalcular período'}
               </Button>
             </div>
           </div>
