@@ -501,6 +501,7 @@ const EXTENDED_EMPLOYEE_COLS = [
   'probation_extension_end','reinstatement_date','previous_registration',
   'work_regime','shift_type','weekly_rest','journey_type','journey_description',
   'work_schedule_desc','night_shift','monthly_hours','weekly_hours','daily_hours',
+  'timeclock_start_date',
   'punch_card_number','record_sheet','record_book','record_folio',
   'insalubrity_percent','insalubrity_incidence','periculosity_percent','periculosity_incidence',
   'night_shift_percent','night_shift_incidence','private_pension_value','private_pension_13',

@@ -119,6 +119,7 @@ const EMPTY_FORM = {
   registration_number: "",
   worker_profile: "operacional", employment_type: "clt", position: "", salary: "",
   admission_date: "", company_id: "", department_id: "", branch_id: "", direct_manager_id: "",
+  timeclock_start_date: "",
   work_schedule: { ...DEFAULT_SCHEDULE, days: { ...DEFAULT_SCHEDULE.days } },
   bank_name: "", bank_agency: "", bank_account: "", bank_account_type: "", pix_key: "", pix_key_type: "",
   ctps_number: "", pis_pasep: "", cnpj: "", company_name: "", status: "ativo",
@@ -291,6 +292,7 @@ export default function RHColaboradores() {
       salary: emp.salary || "",
       birth_date: emp.birth_date?.slice(0, 10) || "",
       admission_date: emp.admission_date?.slice(0, 10) || "",
+      timeclock_start_date: emp.timeclock_start_date?.slice(0, 10) || "",
       work_schedule: parseSchedule(emp.work_schedule),
       salary_items: emp.salary_items || [],
       benefits: emp.benefits || [],
@@ -913,6 +915,13 @@ export default function RHColaboradores() {
                 </div>
 
                 <div><Label>Data de Admissão</Label><Input type="date" value={form.admission_date} onChange={e => setField("admission_date", e.target.value)} /></div>
+                <div>
+                  <Label>Início do controle de ponto</Label>
+                  <Input type="date" value={form.timeclock_start_date || ""} onChange={e => setField("timeclock_start_date", e.target.value)} />
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Dias anteriores a esta data não contam como falta nem débito. Deixe vazio para controlar todo o período.
+                  </p>
+                </div>
                 <div><Label>Supervisor / Responsável</Label>
                   <Select value={form.direct_manager_id || "__none__"} onValueChange={v => setField("direct_manager_id", v === "__none__" ? "" : v)}>
                     <SelectTrigger><SelectValue placeholder="Selecionar supervisor" /></SelectTrigger>

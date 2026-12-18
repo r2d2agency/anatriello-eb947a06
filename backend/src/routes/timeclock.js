@@ -169,6 +169,8 @@ const SCHEMA_STATEMENTS = [
     )`,
   `CREATE INDEX IF NOT EXISTS idx_ws_org ON work_schedules(organization_id)`,
   `ALTER TABLE employees ADD COLUMN IF NOT EXISTS work_schedule_id UUID REFERENCES work_schedules(id) ON DELETE SET NULL`,
+  // Início do controle de ponto: dias anteriores não geram falta/débito
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS timeclock_start_date DATE`,
 
   // ==== FASE 6: Banco de Horas com Compensação e Expiração ====
   `ALTER TABLE time_bank_entries ADD COLUMN IF NOT EXISTS expires_at DATE`,
@@ -1748,6 +1750,36 @@ router.get('/reports/summary', async (req, res) => {
     const rows = await buildEmployeesReport({ orgId, companyId: company_id, start, end, employeeId: employee_id });
     res.json({ start, end, rows });
   } catch (err) { logError('reports.summary', err); res.status(500).json({ error: 'Erro ao gerar relatório' }); }
+});
+
+// Recalcular período em lote (ex.: após definir início do controle de ponto)
+router.post('/recalc', async (req, res) => {
+  try {
+    const orgId = await resolveOrgId(req);
+    const { start, end, employee_id, company_id } = req.body || {};
+    if (!orgId || !start || !end) return res.status(400).json({ error: 'Período obrigatório' });
+    if (start > end) return res.status(400).json({ error: 'Período inválido' });
+
+    const params = [orgId];
+    let sql = `SELECT id, full_name FROM employees WHERE organization_id = $1 AND status = 'ativo'`;
+    let i = 2;
+    if (company_id) { sql += ` AND company_id = $${i++}`; params.push(company_id); }
+    if (employee_id) { sql += ` AND id = $${i++}`; params.push(employee_id); }
+    sql += ` ORDER BY full_name`;
+    const employees = (await query(sql, params)).rows;
+
+    let recalculated = 0;
+    const failures = [];
+    for (const emp of employees) {
+      try {
+        await recalcEmployeePeriod({ organizationId: orgId, employeeId: emp.id, startDate: start, endDate: end });
+        recalculated++;
+      } catch (e) {
+        failures.push({ employee_id: emp.id, full_name: emp.full_name, error: e.message || String(e) });
+      }
+    }
+    res.json({ ok: true, start, end, employees: employees.length, recalculated, failures });
+  } catch (err) { logError('timeclock.recalc', err); res.status(500).json({ error: 'Erro ao recalcular período' }); }
 });
 
 // Faltas e atrasos detalhado

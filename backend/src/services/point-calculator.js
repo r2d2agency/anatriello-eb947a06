@@ -301,6 +301,7 @@ export async function recalcEmployeePeriod({ organizationId, employeeId, startDa
   try {
     emp = await query(
       `SELECT e.id, e.work_schedule, e.work_schedule_id, e.company_id,
+              e.timeclock_start_date,
               ws.schedule_json, ws.kind AS ws_kind, ws.cycle_pattern, ws.cycle_start_date,
               ws.tolerance_minutes AS ws_tol, ws.night_bonus_pct, ws.sunday_bonus_pct,
               ws.holiday_bonus_pct, ws.overtime_weekday_pct, ws.overtime_weekend_pct,
@@ -377,12 +378,30 @@ export async function recalcEmployeePeriod({ organizationId, employeeId, startDa
   }
 
   // Iterar dias
+  // Dias anteriores ao início do controle de ponto não entram como falta nem
+  // débito: o colaborador ainda não batia ponto no sistema.
+  const timeclockStart = normalizeCivilDate(row.timeclock_start_date);
   const days = [];
   const start = new Date(startDate + 'T12:00:00');
   const end = new Date(endDate + 'T12:00:00');
   for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
     const dateStr = d.toISOString().slice(0, 10);
     const dow = d.getDay();
+    if (timeclockStart && dateStr < timeclockStart) {
+      days.push({
+        date: dateStr, dow,
+        entry1: null, exit1: null, entry2: null, exit2: null, entry3: null, exit3: null,
+        total_worked_min: 0, total_worked: fromMin(0),
+        expected_min: 0, expected: fromMin(0),
+        balance_min: 0, balance: fromMin(0), credit_min: 0, credit: fromMin(0),
+        debit_min: 0, debit: fromMin(0), overtime_min: 0, overtime: fromMin(0),
+        overtime_bonus_min: 0, overtime_bonus: fromMin(0), night_min: 0, night: fromMin(0),
+        night_bonus_min: 0, night_bonus: fromMin(0),
+        status: 'sem_controle', is_holiday: false, is_sunday: dow === 0, is_day_off: false,
+        odd_punch: false, punch_count: 0, punches: [],
+      });
+      continue;
+    }
     const schedule = parseWorkSchedule(workScheduleData, dow, dateStr);
     const punches = byDate.get(dateStr) || [];
     const isHoliday = holidaySet.has(dateStr);
@@ -408,13 +427,28 @@ export async function recalcEmployeePeriod({ organizationId, employeeId, startDa
     }
     for (const [, wkDays] of weeks) {
       const hasAbsence = wkDays.some(d => d.status === 'falta');
-      const sunday = wkDays.find(d => d.dow === 0);
+      const sunday = wkDays.find(d => d.dow === 0 && d.status !== 'sem_controle');
       if (hasAbsence && sunday) sunday.dsr_lost = true;
     }
   }
 
   // Persistir time_records + time_bank_entries
   for (const day of days) {
+    // Dias anteriores ao início do controle: não gravar nada e limpar o que o
+    // cálculo automático já tinha gravado (faltas falsas de antes da ativação).
+    if (day.status === 'sem_controle') {
+      await query(
+        `DELETE FROM time_bank_entries WHERE employee_id = $1 AND entry_date = $2 AND source = 'auto'`,
+        [employeeId, day.date]
+      ).catch(() => {});
+      await query(
+        `DELETE FROM time_records WHERE employee_id = $1 AND record_date = $2
+           AND entry1 IS NULL AND exit1 IS NULL AND entry2 IS NULL AND exit2 IS NULL
+           AND entry3 IS NULL AND exit3 IS NULL`,
+        [employeeId, day.date]
+      ).catch(() => {});
+      continue;
+    }
     await query(
       `INSERT INTO time_records (organization_id, employee_id, record_date, entry1, exit1, entry2, exit2, entry3, exit3, total_hours, overtime_hours, status)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
